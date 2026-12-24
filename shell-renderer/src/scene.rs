@@ -465,6 +465,134 @@ pub fn proof_favorites() -> Vec<(String, PathBuf)> {
     ]
 }
 
+/// Live widget data injected into `launcher_live_full`. Live root populates
+/// only real sources (CPU from /proc/stat, Calendar date from localtime);
+/// weather and media stay `None` until live providers exist. Proof mode
+/// passes `WidgetSnapshot::proof_fixtures()` explicitly.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CpuWidget { pub percent: u8 }
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CalendarWidget { pub date_label: String, pub events: Vec<(String, String)> }
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WeatherWidget { pub temp: String, pub city: String, pub condition: String, pub high_low: String }
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaWidget { pub artist: String, pub title: String }
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WidgetSnapshot {
+    pub cpu: Option<CpuWidget>,
+    pub calendar: Option<CalendarWidget>,
+    pub weather: Option<WeatherWidget>,
+    pub media: Option<MediaWidget>,
+}
+
+impl WidgetSnapshot {
+    pub fn any(&self) -> bool {
+        self.card_count() > 0
+    }
+    pub fn card_count(&self) -> usize {
+        self.cpu.is_some() as usize
+            + self.calendar.is_some() as usize
+            + self.weather.is_some() as usize
+            + self.media.is_some() as usize
+    }
+    /// Explicit proof-only fixtures (never used by live root).
+    pub fn proof_fixtures() -> Self {
+        Self {
+            cpu: Some(CpuWidget { percent: 51 }),
+            calendar: Some(CalendarWidget {
+                date_label: "24 Dec".into(),
+                events: vec![("Christmas Eve".into(), "All day".into())],
+            }),
+            weather: Some(WeatherWidget {
+                temp: "16°".into(),
+                city: "Albuquerque".into(),
+                condition: "Clear".into(),
+                high_low: "H:38° L:13°".into(),
+            }),
+            media: Some(MediaWidget {
+                artist: "reziee".into(),
+                title: "This Open-Sour…".into(),
+            }),
+        }
+    }
+}
+
+/// Shared root launcher vertical layout so render, keyboard navigation,
+/// and pointer hit-testing always agree (including empty/whitespace query
+/// and variable widget counts).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RootLayout {
+    pub has_widgets: bool,
+    pub widgets_y: f32,
+    pub widgets_h: f32,
+    pub favs_header_y: f32,
+    pub favs_start_y: f32,
+    pub fav_shown: usize,
+    pub sugg_header_y: f32,
+    pub sugg_start_y: f32,
+    pub row_h: f32,
+    pub row_pitch: f32,
+    pub footer_y: f32,
+    pub visible_rows: usize,
+    pub total_visible: usize,
+}
+
+/// Shared footer geometry on launcher root and sub-pages.
+pub const FOOTER_Y: f32 = LAUNCHER_H - 48.0;
+pub const FOOTER_MENU_RECT: Rect = Rect { x: 22.0, y: FOOTER_Y, w: 36.0, h: 36.0 };
+pub const FOOTER_PRIMARY_RECT: Rect = Rect { x: LAUNCHER_W - 12.0 - 130.0 - 8.0 - 144.0, y: FOOTER_Y, w: 144.0, h: 36.0 };
+pub const FOOTER_ACTIONS_RECT: Rect = Rect { x: LAUNCHER_W - 12.0 - 130.0, y: FOOTER_Y, w: 130.0, h: 36.0 };
+
+pub fn root_layout(query_empty: bool, has_widgets: bool, fav_count: usize, row_count: usize) -> RootLayout {
+    let row_h = 44.0;
+    let row_pitch = 48.0;
+    let widgets_y = 88.0;
+    let show_widgets = query_empty && has_widgets;
+    let widgets_h = if show_widgets { 76.0 } else { 0.0 };
+    let mut y = if show_widgets { widgets_y + widgets_h + 16.0 } else { 88.0 };
+    let favs_header_y = y;
+    let mut fav_shown = 0usize;
+    let mut favs_start_y = y;
+    if query_empty && fav_count > 0 {
+        y += 28.0;
+        favs_start_y = y;
+        for _ in 0..fav_count.min(3) {
+            if y > LAUNCHER_H - 170.0 { break; }
+            y += row_pitch;
+            fav_shown += 1;
+        }
+    }
+    let sugg_header_y = y;
+    y += 28.0;
+    let sugg_start_y = y;
+    let mut visible_rows = 0usize;
+    let mut ry = y;
+    for _ in 0..row_count {
+        if ry + row_h > LAUNCHER_H - 56.0 { break; }
+        ry += row_pitch;
+        visible_rows += 1;
+    }
+    RootLayout {
+        has_widgets: show_widgets,
+        widgets_y,
+        widgets_h,
+        favs_header_y,
+        favs_start_y,
+        fav_shown,
+        sugg_header_y,
+        sugg_start_y,
+        row_h,
+        row_pitch,
+        footer_y: FOOTER_Y,
+        visible_rows,
+        total_visible: fav_shown + visible_rows,
+    }
+}
+
 /// Launcher: Raycast language. One search field, quiet sections, favorites
 /// row (real icons + names), airy two-line rows (default density), flat
 /// selection wash, footer with one primary action + subtle Mod+K hint
@@ -476,13 +604,13 @@ pub fn launcher(
     first_screen: bool,
     solid: bool,
 ) -> Surface {
-    launcher_live(rows, selected, favorites, first_screen, solid, "", "Open",
-                  if first_screen { Some("Mod+K") } else { None })
+    let fixtures = WidgetSnapshot::proof_fixtures();
+    launcher_live_full(rows, selected, favorites, first_screen, solid, "", true,
+                       "Open", if first_screen { Some("Mod+K") } else { None },
+                       Some(&fixtures), None)
 }
 
-/// Live launcher: query text in search field, footer primary action,
-/// Mod+K label only when caller says so (first screen subtle, then
-/// per-page actions label inside pages, never everywhere).
+/// Compatibility wrapper: no proof widget data injected.
 #[allow(clippy::too_many_arguments)]
 pub fn launcher_live(
     rows: &[LauncherRow],
@@ -494,6 +622,57 @@ pub fn launcher_live(
     footer_action: &str,
     modk_label: Option<&str>,
 ) -> Surface {
+    launcher_live_full(rows, selected, favorites, first_screen, solid, query,
+                       query.trim().is_empty(), footer_action, modk_label,
+                       None, None)
+}
+
+/// Non-overlapping header prompt distinguishing editable capture from
+/// read-only confirmation prompts (never shows a fake caret or "Enter saves").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderPrompt<'a> {
+    Edit(&'a str, &'a str),
+    Confirm(&'a str),
+}
+
+/// Live launcher with explicit widget snapshot, normalized `query_empty`,
+/// optional inline capture/confirmation prompt, and optional non-editable status banner.
+#[allow(clippy::too_many_arguments)]
+pub fn launcher_live_full(
+    rows: &[LauncherRow],
+    selected: usize,
+    favorites: &[(String, PathBuf)],
+    first_screen: bool,
+    solid: bool,
+    query: &str,
+    query_empty: bool,
+    footer_action: &str,
+    modk_label: Option<&str>,
+    widgets: Option<&WidgetSnapshot>,
+    capture: Option<(&str, &str)>,
+) -> Surface {
+    launcher_live_with_prompt(
+        rows, selected, favorites, first_screen, solid, query, query_empty,
+        footer_action, modk_label, widgets,
+        capture.map(|(p, b)| HeaderPrompt::Edit(p, b)), None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launcher_live_with_prompt(
+    rows: &[LauncherRow],
+    selected: usize,
+    favorites: &[(String, PathBuf)],
+    first_screen: bool,
+    solid: bool,
+    query: &str,
+    query_empty: bool,
+    footer_action: &str,
+    modk_label: Option<&str>,
+    widgets: Option<&WidgetSnapshot>,
+    prompt: Option<HeaderPrompt<'_>>,
+    status: Option<&str>,
+) -> Surface {
     let panel = Rect::new(0.0, 0.0, LAUNCHER_W, LAUNCHER_H);
     let mut s = Surface { logical_size: (LAUNCHER_W, LAUNCHER_H), exclusive_zone: -1,
         input_regions: vec![panel], ..Default::default() };
@@ -501,73 +680,107 @@ pub fn launcher_live(
     s.quads.push(Quad::new(panel, 24.0, glass_color(solid), QuadKind::Glass));
     // Search header directly on glass, Raycast rhythm, Matcha mark left
     s.icons.push(IconItem::new(Rect::new(24.0, 22.0, 32.0, 32.0), owned_icon("launcher.svg")).headroom(2.0));
-    if query.is_empty() {
-        s.quads.push(Quad::new(Rect::new(68.0, 26.0, 2.0, 24.0), 1.0, accent(), QuadKind::Solid));
-        s.texts.push(TextItem::new(76.0, 27.0, 700.0, "Search for apps or commands...", 20.0, secondary().with_alpha(0.8)));
-    } else {
-        s.texts.push(TextItem::new(68.0, 27.0, 760.0, query, 20.0, primary()).weight(500));
+    match prompt {
+        Some(HeaderPrompt::Edit(label_prompt, buffer)) => {
+            let label = format!("{label_prompt}: {buffer}");
+            s.texts.push(TextItem::new(68.0, 28.0, 580.0, &label, 18.0, primary()).weight(500));
+            let cx = (68.0 + label.chars().count() as f32 * 9.6 + 4.0).min(650.0);
+            s.quads.push(Quad::new(Rect::new(cx, 26.0, 2.0, 24.0), 1.0, accent(), QuadKind::Solid));
+            s.texts.push(TextItem::new(LAUNCHER_W - 224.0, 31.0, 200.0,
+                                       "Enter saves · Esc cancels", 12.0, secondary()).right());
+        }
+        Some(HeaderPrompt::Confirm(msg)) => {
+            s.texts.push(TextItem::new(68.0, 28.0, 580.0, msg, 18.0, primary()).weight(500));
+            s.texts.push(TextItem::new(LAUNCHER_W - 224.0, 31.0, 200.0,
+                                       "Enter confirms · Esc cancels", 12.0, secondary()).right());
+        }
+        None if query.is_empty() => {
+            s.quads.push(Quad::new(Rect::new(68.0, 26.0, 2.0, 24.0), 1.0, accent(), QuadKind::Solid));
+            s.texts.push(TextItem::new(76.0, 27.0, 700.0, "Search for apps or commands...", 20.0, secondary().with_alpha(0.8)));
+        }
+        None => {
+            s.texts.push(TextItem::new(68.0, 27.0, 760.0, query, 20.0, primary()).weight(500));
+        }
     }
     s.quads.push(Quad::new(Rect::new(0.0, 76.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
-    let mut y = 88.0;
-    // Widget cards only on root screen, optional/configurable in Settings.
-    // Raycast grammar (Brayan ref 2026-12-24): near-transparent glass wash,
-    // no colored slabs, no icon plates. Data is the identity: ring gauge,
-    // event rows, H/L, real cover art. Overflow dots top-right per card.
-    if query.is_empty() {
-        let (cw, ch, gap) = (205.0f32, 76.0f32, 12.0f32);
-        let card_x = |i: usize| 12.0 + i as f32 * (cw + gap); // flush with selection column
-        for i in 0..4 {
-            let x = card_x(i);
-            s.quads.push(Quad::new(Rect::new(x, y, cw, ch), 16.0,
-                                   Color::hex(0xffffff, 0.045), QuadKind::Solid));
-            // overflow dots: CPU + calendar only (Raycast ref)
-            for d in 0..if i < 2 { 3 } else { 0 } {
-                s.quads.push(Quad::new(Rect::new(x + cw - 13.0, y + 30.0 + d as f32 * 8.0, 3.0, 3.0),
-                                       1.5, secondary().with_alpha(0.55), QuadKind::Dot));
+    let has_widgets = widgets.map(|w| w.any()).unwrap_or(false);
+    let lay = root_layout(query_empty, has_widgets, favorites.len(), rows.len());
+    // Widget cards only on root screen, only for present real sources (or proof fixtures).
+    if lay.has_widgets {
+        if let Some(ws) = widgets {
+            let n = ws.card_count();
+            let (ch, gap) = (lay.widgets_h, 12.0f32);
+            let cw = (LAUNCHER_W - 24.0 - gap * (n.saturating_sub(1)) as f32) / n.max(1) as f32;
+            let y = lay.widgets_y;
+            let mut slot = 0usize;
+            let mut next_x = |s: &mut Surface| {
+                let x = 12.0 + slot as f32 * (cw + gap);
+                slot += 1;
+                s.quads.push(Quad::new(Rect::new(x, y, cw, ch), 16.0,
+                                       Color::hex(0xffffff, 0.045), QuadKind::Solid));
+                x
+            };
+            if let Some(cpu) = &ws.cpu {
+                let x = next_x(&mut s);
+                let pct_val = cpu.percent.min(100);
+                let pct = format!("{pct_val}%");
+                s.texts.push(TextItem::new(x + 14.0, y + 12.0, 120.0, &pct, 24.0, primary()).weight(600));
+                s.texts.push(TextItem::new(x + 14.0, y + 46.0, 90.0, "CPU", 12.0, secondary()).weight(500));
+                let ring = Rect::new(x + cw - 62.0, y + 14.0, 48.0, 48.0);
+                s.quads.push(Quad::ring_track(ring, 3.8, Color::hex(0xffffff, 0.14)));
+                if pct_val > 0 {
+                    s.quads.push(Quad::ring_arc(ring, 3.8, pct_val as f32 / 100.0,
+                                                Color::hex(0x8fce9f, 1.0)));
+                }
+            }
+            if let Some(cal) = &ws.calendar {
+                let x = next_x(&mut s);
+                s.texts.push(TextItem::new(x + 14.0, y + 10.0, 56.0, "Today", 13.0, primary()).weight(600));
+                s.texts.push(TextItem::new(x + 62.0, y + 10.0, (cw - 76.0).max(40.0),
+                                           &cal.date_label, 13.0, secondary()));
+                if cal.events.is_empty() {
+                    s.texts.push(TextItem::new(x + 14.0, y + 38.0, cw - 28.0,
+                                               "No calendar source", 12.5, secondary().with_alpha(0.75)));
+                } else {
+                    for (r, (title, when)) in cal.events.iter().take(2).enumerate() {
+                        let ry = y + 32.0 + r as f32 * 21.0;
+                        let mark = if r == 0 { "widget-cal-ring.svg" } else { "widget-cal-check.svg" };
+                        s.icons.push(IconItem::new(Rect::new(x + 14.0, ry + 1.0, 14.0, 14.0),
+                                                   owned_icon(mark)).headroom(2.0));
+                        s.texts.push(TextItem::new(x + 34.0, ry, (cw - 102.0).max(40.0),
+                                                   title, 13.0, primary()).weight(500));
+                        s.texts.push(TextItem::new(x + cw - 64.0, ry + 1.0, 50.0,
+                                                   when, 12.0, secondary()).right());
+                    }
+                }
+            }
+            if let Some(wx) = &ws.weather {
+                let x = next_x(&mut s);
+                s.texts.push(TextItem::new(x + 14.0, y + 10.0, 90.0, &wx.temp, 26.0, primary()).weight(600));
+                s.texts.push(TextItem::new(x + 14.0, y + 48.0, 110.0, &wx.city, 13.0, primary()).weight(500));
+                s.icons.push(IconItem::new(Rect::new(x + cw - 32.0, y + 10.0, 18.0, 18.0),
+                                           owned_icon("widget-moon.svg")).headroom(2.0));
+                s.texts.push(TextItem::new(x + cw - 86.0, y + 32.0, 68.0, &wx.condition, 13.0, primary()).weight(500).right());
+                s.texts.push(TextItem::new(x + cw - 98.0, y + 50.0, 80.0, &wx.high_low, 12.0, secondary()).right());
+            }
+            if let Some(media) = &ws.media {
+                let x = next_x(&mut s);
+                s.icons.push(IconItem::new(Rect::new(x + 14.0, y + 12.0, 20.0, 20.0),
+                                           owned_icon("widget-play.svg")).headroom(2.0));
+                s.texts.push(TextItem::new(x + 14.0, y + 36.0, 108.0, &media.artist, 12.0, secondary()).weight(500));
+                s.texts.push(TextItem::new(x + 14.0, y + 52.0, 104.0, &media.title, 13.0, primary()).weight(500));
+                s.icons.push(IconItem::new(Rect::new(x + cw - 68.0, y + 12.0, 56.0, 56.0),
+                                           owned_icon("widget-media.svg")).headroom(2.0));
             }
         }
-        // CPU: value + label left, ring gauge right
-        let x = card_x(0);
-        s.texts.push(TextItem::new(x + 14.0, y + 12.0, 90.0, "51%", 24.0, primary()).weight(600));
-        s.texts.push(TextItem::new(x + 14.0, y + 46.0, 90.0, "CPU", 12.0, secondary()).weight(500));
-        s.icons.push(IconItem::new(Rect::new(x + cw - 76.0, y + 14.0, 48.0, 48.0),
-                                   owned_icon("widget-cpu-ring.svg")).headroom(2.0));
-        // Calendar: Today header, two event rows, All day right
-        let x = card_x(1);
-        s.texts.push(TextItem::new(x + 14.0, y + 10.0, 60.0, "Today", 13.0, primary()).weight(600));
-        s.texts.push(TextItem::new(x + 62.0, y + 10.0, 70.0, "24 Dec", 13.0, secondary()));
-        for (r, mark) in ["widget-cal-ring.svg", "widget-cal-check.svg"].iter().enumerate() {
-            let ry = y + 32.0 + r as f32 * 21.0;
-            s.icons.push(IconItem::new(Rect::new(x + 14.0, ry + 1.0, 14.0, 14.0),
-                                       owned_icon(mark)).headroom(2.0));
-            s.texts.push(TextItem::new(x + 34.0, ry, 104.0, "Christmas Eve", 13.0, primary()).weight(500));
-            s.texts.push(TextItem::new(x + cw - 66.0, ry + 1.0, 48.0, "All day", 12.0, secondary()).right());
-        }
-        // Weather: temp + city left, condition + H/L right
-        let x = card_x(2);
-        s.texts.push(TextItem::new(x + 14.0, y + 10.0, 90.0, "16°", 26.0, primary()).weight(600));
-        s.texts.push(TextItem::new(x + 14.0, y + 48.0, 110.0, "Albuquerque", 13.0, primary()).weight(500));
-        s.icons.push(IconItem::new(Rect::new(x + cw - 32.0, y + 10.0, 18.0, 18.0),
-                                   owned_icon("widget-moon.svg")).headroom(2.0));
-        s.texts.push(TextItem::new(x + cw - 86.0, y + 32.0, 68.0, "Clear", 13.0, primary()).weight(500).right());
-        s.texts.push(TextItem::new(x + cw - 98.0, y + 50.0, 80.0, "H:38° L:13°", 12.0, secondary()).right());
-        // Media: play + artist/title left, cover art right (real art in prod)
-        let x = card_x(3);
-        s.icons.push(IconItem::new(Rect::new(x + 14.0, y + 12.0, 20.0, 20.0),
-                                   owned_icon("widget-play.svg")).headroom(2.0));
-        s.texts.push(TextItem::new(x + 14.0, y + 36.0, 108.0, "reziee", 12.0, secondary()).weight(500));
-        s.texts.push(TextItem::new(x + 14.0, y + 52.0, 104.0, "This Open-Sour…", 13.0, primary()).weight(500));
-        s.icons.push(IconItem::new(Rect::new(x + cw - 68.0, y + 12.0, 56.0, 56.0),
-                                   owned_icon("widget-media.svg")).headroom(2.0));
-        y += ch + 16.0;
     }
-    // Favorites as Raycast rows (icon, title, subtitle, type right)
-    let row_h = 44.0;
+    let mut y = lay.favs_header_y;
+    let row_h = lay.row_h;
     let mut idx = 0usize;
-    if !favorites.is_empty() && query.is_empty() {
+    if lay.fav_shown > 0 {
         s.texts.push(TextItem::new(24.0, y, 200.0, "Favorites", 12.0, secondary()).weight(600));
-        y += 28.0;
-        for (name, icon) in favorites.iter().take(3) {
+        y = lay.favs_start_y;
+        for (name, icon) in favorites.iter().take(lay.fav_shown) {
             let r = Rect::new(12.0, y, LAUNCHER_W - 24.0, row_h);
             if idx == selected {
                 s.quads.push(Quad::new(r, 12.0, Color::hex(0xffffff, 0.11), QuadKind::Selection));
@@ -575,54 +788,61 @@ pub fn launcher_live(
             s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 32.0, 32.0), icon.clone()).headroom(2.0));
             s.texts.push(TextItem::new(68.0, y + 13.0, 300.0, name, 14.0, primary()).weight(500));
             s.texts.push(TextItem::new(LAUNCHER_W - 180.0, y + 14.0, 156.0, "Application", 12.0, secondary()).right());
-            y += row_h + 4.0; idx += 1;
-            if y > LAUNCHER_H - 170.0 { break; }
+            y += lay.row_pitch; idx += 1;
         }
     }
-    s.texts.push(TextItem::new(24.0, y, 300.0, if query.is_empty() { "Suggestions" } else { "Results" }, 12.0, secondary()).weight(600));
-    y += 28.0;
-    for row in rows.iter() {
-        if y + row_h > LAUNCHER_H - 56.0 { break; }
+    s.texts.push(TextItem::new(24.0, lay.sugg_header_y, 300.0,
+                               if query_empty { "Suggestions" } else { "Results" },
+                               12.0, secondary()).weight(600));
+    y = lay.sugg_start_y;
+    for row in rows.iter().take(lay.visible_rows) {
         let rw = if row.action == "matcha-extra-row" { 520.0 } else { LAUNCHER_W - 24.0 };
         let r = Rect::new(12.0, y, rw, row_h);
         if idx == selected {
             s.quads.push(Quad::new(r, 12.0, Color::hex(0xffffff, 0.11), QuadKind::Selection));
         }
         s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 32.0, 32.0), row.icon.clone()).headroom(2.0));
-        // Raycast single-line rhythm: title 14.5/500, subtitle 13/400
-        // inline muted, alias pill, type 12.5 right. One baseline y+13.
-        let title_w = row.title.chars().count() as f32 * 7.6 + 12.0;
-        s.texts.push(TextItem::new(68.0, y + 13.0, 420.0, &row.title, 14.0, primary()).weight(500));
-        let mut tx = 68.0 + title_w;
-        if !row.subtitle.is_empty() {
-            s.texts.push(TextItem::new(tx, y + 14.0, 300.0, &row.subtitle, 13.0, secondary()));
-            tx += row.subtitle.chars().count() as f32 * 6.8 + 14.0;
+        let kind_reserve = if row.action == "matcha-extra-row" { 16.0 } else { 132.0 };
+        let content_right = rw - kind_reserve;
+        let title_w = row.title.chars().count() as f32 * 7.8 + 14.0;
+        let alias_w = row.alias.as_ref()
+            .map(|a| (a.chars().count() as f32 * 7.0 + 18.0).max(40.0))
+            .unwrap_or(0.0);
+        let alias_x = content_right - alias_w;
+        let text_right = if alias_w > 0.0 { alias_x - 18.0 } else { content_right };
+        s.texts.push(TextItem::new(68.0, y + 13.0, (text_right - 68.0).max(60.0),
+                                   &row.title, 14.0, primary()).weight(500));
+        let tx = 68.0 + title_w;
+        if !row.subtitle.is_empty() && tx < text_right - 24.0 {
+            let max_sub = ((text_right - tx) / 6.9).max(0.0) as usize;
+            let sub = if row.subtitle.chars().count() > max_sub && max_sub > 1 {
+                row.subtitle.chars().take(max_sub - 1).collect::<String>() + "…"
+            } else { row.subtitle.clone() };
+            s.texts.push(TextItem::new(tx, y + 14.0, (text_right - tx).max(20.0),
+                                       &sub, 13.0, secondary()));
         }
         if let Some(alias) = &row.alias {
-            let pw = alias.chars().count() as f32 * 6.4 + 16.0;
-            s.quads.push(Quad::new(Rect::new(tx, y + 12.0, pw, 20.0), 6.0,
-                                   Color::hex(0xffffff, 0.08), QuadKind::Solid));
-            s.texts.push(TextItem::new(tx, y + 15.0, pw, alias, 11.0, secondary()).weight(500).center());
+            if alias_x >= tx + 18.0 || row.subtitle.is_empty() {
+                s.quads.push(Quad::new(Rect::new(alias_x, y + 11.0, alias_w, 22.0), 6.0,
+                                       Color::hex(0xffffff, 0.08), QuadKind::Solid));
+                s.texts.push(TextItem::new(alias_x, y + 15.0, alias_w, alias, 11.5,
+                                           primary().with_alpha(0.84)).weight(500).center());
+            }
         }
         if row.action != "matcha-extra-row" {
-            s.texts.push(TextItem::new(LAUNCHER_W - 180.0, y + 14.0, 156.0, &row.kind, 12.0, secondary()).right());
+            s.texts.push(TextItem::new(LAUNCHER_W - 140.0, y + 14.0, 116.0, &row.kind,
+                                       12.0, secondary()).right());
         }
-        y += row_h + 4.0; idx += 1;
+        y += lay.row_pitch; idx += 1;
     }
-    if let Some(row) = rows.get(selected.saturating_sub(idx.saturating_sub(rows.len()))) {
+    if let Some(row) = rows.get(selected.saturating_sub(lay.fav_shown)) {
         if row.action == "matcha-extra-row" {
-            // Raycast split card: expression | result, one baseline,
-            // label pills on one y. Card sized to content, no void.
-            // No card slab: preview sits directly on panel glass
-            // (Brayan: weird background). Hairline divider only.
             let card = Rect::new(556.0, 118.0, 300.0, 128.0);
             let half = card.w / 2.0;
             s.quads.push(Quad::new(Rect::new(card.x + half, card.y + 16.0, 1.0, card.h - 32.0), 0.0,
                                    edge_color().with_alpha(0.35), QuadKind::Hairline));
             let expr_size = if row.subtitle.chars().count() > 12 { 17.0 } else { 22.0 };
             let ans_size = if row.title.chars().count() > 10 { 22.0 } else { 30.0 };
-            // Baseline-locked primary slot: both numbers share y=card.y+52
-            // top with size-compensated offsets so baselines coincide.
             s.texts.push(TextItem::new(card.x + 12.0, card.y + 52.0 + (30.0 - expr_size), half - 24.0,
                                        &row.subtitle, expr_size, primary()).weight(500).center());
             s.texts.push(TextItem::new(card.x + half + 12.0, card.y + 52.0 + (30.0 - ans_size), half - 24.0,
@@ -635,22 +855,36 @@ pub fn launcher_live(
             }
         }
     }
-    // Footer action pill
-    let fy = LAUNCHER_H - 48.0;
+    // Footer: circular Actions button left, optional status toast, split Primary + Actions pills right.
+    let fy = FOOTER_Y;
     s.quads.push(Quad::new(Rect::new(0.0, fy - 12.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
-    // Bottom-left: circular menu button only, no name text (Raycast).
-    s.quads.push(Quad::new(Rect::new(22.0, fy, 36.0, 36.0), 18.0,
+    s.quads.push(Quad::new(FOOTER_MENU_RECT, 18.0,
                            Color::hex(0xffffff, 0.09), QuadKind::Dot));
-    s.icons.push(IconItem::new(Rect::new(31.0, fy + 9.0, 18.0, 18.0),
-                               owned_icon("launcher-menu.svg")).tinted(primary()).headroom(2.0));
-    s.input_regions.push(Rect::new(12.0, fy - 2.0, 40.0, 40.0));
-    let pill = Rect::new(LAUNCHER_W - 12.0 - 264.0, fy, 264.0, 36.0);
-    s.quads.push(Quad::new(pill, 18.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
-    s.texts.push(TextItem::new(pill.x + 16.0, fy + 9.0, 110.0, footer_action, 13.0, primary()).weight(500));
-    s.texts.push(TextItem::new(pill.x + 120.0, fy + 9.0, 24.0, "↵", 13.0, secondary()).center());
+    s.icons.push(IconItem::new(Rect::new(FOOTER_MENU_RECT.x + 9.0, fy + 9.0, 18.0, 18.0),
+                               owned_icon("cc-overview.svg")).tinted(primary()).headroom(2.0));
+    s.input_regions.push(FOOTER_MENU_RECT);
+    if let Some(msg) = status.filter(|m| !m.is_empty()) {
+        let max_w = FOOTER_PRIMARY_RECT.x - FOOTER_MENU_RECT.right() - 24.0;
+        let tw = (msg.chars().count() as f32 * 6.9 + 24.0).clamp(120.0, max_w.max(120.0));
+        let pill = Rect::new(FOOTER_MENU_RECT.right() + 12.0, fy + 2.0, tw, 32.0);
+        s.quads.push(Quad::new(pill, 16.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+        s.texts.push(TextItem::new(pill.x + 12.0, pill.y + 8.0, pill.w - 24.0,
+                                   msg, 12.0, primary().with_alpha(0.92)).weight(500));
+    }
+    if !footer_action.is_empty() {
+        let primary_rect = FOOTER_PRIMARY_RECT;
+        s.quads.push(Quad::new(primary_rect, 18.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+        s.texts.push(TextItem::new(primary_rect.x + 14.0, fy + 10.0, primary_rect.w - 42.0,
+                                   footer_action, 13.0, primary()).weight(500));
+        s.texts.push(TextItem::new(primary_rect.right() - 28.0, fy + 10.0, 20.0,
+                                   "↵", 13.0, secondary()).center());
+    }
     if let Some(label) = modk_label {
+        let actions_rect = FOOTER_ACTIONS_RECT;
+        s.quads.push(Quad::new(actions_rect, 18.0, Color::hex(0xffffff, 0.06), QuadKind::Solid));
         let label = if label.contains("Actions") { label.to_string() } else { format!("Actions {label}") };
-        s.texts.push(TextItem::new(pill.x + 148.0, fy + 9.0, 100.0, &label, 12.0, secondary()).right());
+        s.texts.push(TextItem::new(actions_rect.x + 8.0, fy + 10.0, actions_rect.w - 16.0,
+                                   &label, 12.0, secondary()).center());
     }
     let _ = first_screen;
     s
@@ -859,5 +1093,24 @@ mod tests {
         assert_eq!(dock_icon.raster_px(2.0), 135);
         let row_icon = IconItem::new(Rect::new(0.0, 0.0, 40.0, 40.0), "x.svg").headroom(1.4);
         assert_eq!(row_icon.raster_px(2.0), 112);
+    }
+    #[test]
+    fn cpu_ring_arc_reflects_percentage() {
+        let widgets_low = WidgetSnapshot {
+            cpu: Some(CpuWidget { percent: 15 }),
+            ..Default::default()
+        };
+        let widgets_high = WidgetSnapshot {
+            cpu: Some(CpuWidget { percent: 85 }),
+            ..Default::default()
+        };
+        let s_low = launcher_live_with_prompt(&[], 0, &[], true, false, "", true,
+                                              "Open", Some("Mod+K"), Some(&widgets_low), None, None);
+        let s_high = launcher_live_with_prompt(&[], 0, &[], true, false, "", true,
+                                               "Open", Some("Mod+K"), Some(&widgets_high), None, None);
+        let arc_low = s_low.quads.iter().find(|q| q.kind == QuadKind::RingArc).unwrap();
+        let arc_high = s_high.quads.iter().find(|q| q.kind == QuadKind::RingArc).unwrap();
+        assert!((arc_low.progress - 0.15).abs() < 1e-4);
+        assert!((arc_high.progress - 0.85).abs() < 1e-4);
     }
 }

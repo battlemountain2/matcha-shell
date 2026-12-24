@@ -101,6 +101,7 @@ pub enum GridEffect {
 pub struct AppGrid {
     apps: Vec<AppEntry>,
     favorites: Vec<String>, // ids, in pinned order
+    max_favorites: usize,
     query: String,
     filtered: Vec<usize>, // indices into apps, ranked
     selected: usize,      // index into filtered
@@ -110,9 +111,13 @@ pub struct AppGrid {
 
 impl AppGrid {
     pub fn new(apps: Vec<AppEntry>, favorites: Vec<String>) -> Self {
+        Self::with_capacity(apps, favorites, MAX_FAVORITES)
+    }
+    pub fn with_capacity(apps: Vec<AppEntry>, favorites: Vec<String>, max_favorites: usize) -> Self {
         let mut g = AppGrid {
             apps,
             favorites: Vec::new(),
+            max_favorites,
             query: String::new(),
             filtered: Vec::new(),
             selected: 0,
@@ -124,6 +129,21 @@ impl AppGrid {
         }
         g.refilter();
         g
+    }
+    pub fn max_favorites(&self) -> usize {
+        self.max_favorites
+    }
+    pub fn set_favorites(&mut self, favorites: Vec<String>) {
+        self.favorites.clear();
+        for id in favorites {
+            if self.apps.iter().any(|a| a.id == id)
+                && !self.favorites.contains(&id)
+                && self.favorites.len() < self.max_favorites
+            {
+                self.favorites.push(id);
+            }
+        }
+        self.refilter_keep_selection();
     }
 
     pub fn query(&self) -> &str {
@@ -182,7 +202,7 @@ impl AppGrid {
         if self.is_favorite(id) {
             return Ok(());
         }
-        if self.favorites.len() >= MAX_FAVORITES {
+        if self.favorites.len() >= self.max_favorites {
             return Err(PinError::Full);
         }
         self.favorites.push(id.to_string());

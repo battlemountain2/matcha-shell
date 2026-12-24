@@ -57,7 +57,7 @@ impl Color {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QuadKind { Glass, Solid, Icon, Dot, Selection, Hairline, TextBar }
+pub enum QuadKind { Glass, Solid, Icon, Dot, Selection, Hairline, TextBar, RingTrack, RingArc }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quad {
@@ -65,10 +65,23 @@ pub struct Quad {
     pub radius: f32,
     pub color: Color,
     pub kind: QuadKind,
+    /// Stroke thickness in logical px for `RingTrack`/`RingArc` (0 for boxes).
+    pub thickness: f32,
+    /// Arc sweep progress in `0.0..=1.0` for `RingArc` (unused for boxes).
+    pub progress: f32,
 }
 impl Quad {
     pub fn new(rect: Rect, radius: f32, color: Color, kind: QuadKind) -> Self {
-        Self { rect, radius: radius.min(rect.w / 2.0).min(rect.h / 2.0), color, kind }
+        Self { rect, radius: radius.min(rect.w / 2.0).min(rect.h / 2.0), color, kind,
+               thickness: 0.0, progress: 0.0 }
+    }
+    pub fn ring_track(rect: Rect, thickness: f32, color: Color) -> Self {
+        Self { rect, radius: 0.0, color, kind: QuadKind::RingTrack,
+               thickness: thickness.max(1.0), progress: 1.0 }
+    }
+    pub fn ring_arc(rect: Rect, thickness: f32, progress: f32, color: Color) -> Self {
+        Self { rect, radius: 0.0, color, kind: QuadKind::RingArc,
+               thickness: thickness.max(1.0), progress: progress.clamp(0.0, 1.0) }
     }
 }
 
@@ -85,6 +98,7 @@ pub struct TextItem {
     pub size: f32,
     pub weight: u16, // 400 regular, 500 medium, 600 semibold
     pub mono: bool,  // Maple Mono (numbers/clock) vs Geist UI
+    pub emoji: bool, // Prefer color emoji font family when installed
     pub color: Color,
     pub align_right: bool,
     pub align_center: bool,
@@ -92,10 +106,11 @@ pub struct TextItem {
 impl TextItem {
     pub fn new(x: f32, y: f32, w: f32, text: &str, size: f32, color: Color) -> Self {
         Self { x, y, w, text: text.to_string(), size, weight: 400, mono: false,
-               color, align_right: false, align_center: false }
+               emoji: false, color, align_right: false, align_center: false }
     }
     pub fn weight(mut self, w: u16) -> Self { self.weight = w; self }
     pub fn mono(mut self) -> Self { self.mono = true; self }
+    pub fn emoji(mut self) -> Self { self.emoji = true; self }
     pub fn right(mut self) -> Self { self.align_right = true; self }
     pub fn center(mut self) -> Self { self.align_center = true; self }
 }
@@ -182,6 +197,7 @@ struct VsIn {
   @location(0) rect: vec4<f32>,   // x, y, w, h logical px
   @location(1) color: vec4<f32>,
   @location(2) radius: f32,
+  @location(3) params: vec3<f32>, // mode (0 box, 1 ring track, 2 ring arc), thickness, progress
 }
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -189,6 +205,7 @@ struct VsOut {
   @location(1) half: vec2<f32>,
   @location(2) color: vec4<f32>,
   @location(3) radius: f32,
+  @location(4) params: vec3<f32>,
 }
 @vertex fn vs_main(in: VsIn, @builtin(vertex_index) vi: u32) -> VsOut {
   var corners = array<vec2<f32>, 6>(
@@ -203,14 +220,41 @@ struct VsOut {
   out.half = in.rect.zw * 0.5;
   out.color = in.color;
   out.radius = in.radius;
+  out.params = in.params;
   return out;
 }
 fn sd_round_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
   let q = abs(p) - b + r;
   return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
+fn sd_ring(p: vec2<f32>, half: vec2<f32>, thickness: f32, progress: f32, is_arc: bool) -> f32 {
+  let half_t = thickness * 0.5;
+  let r = min(half.x, half.y) - half_t;
+  let dist_ring = abs(length(p) - r) - half_t;
+  if (!is_arc || progress >= 0.999) {
+    return dist_ring;
+  }
+  if (progress <= 0.001) {
+    return 1e5;
+  }
+  let tau = 6.2831853;
+  let sweep = clamp(progress, 0.0, 1.0) * tau;
+  var ang = atan2(p.x, -p.y);
+  if (ang < 0.0) { ang = ang + tau; }
+  if (ang <= sweep) {
+    return dist_ring;
+  }
+  let cap0 = vec2(0.0, -r);
+  let cap1 = vec2(sin(sweep) * r, -cos(sweep) * r);
+  return min(length(p - cap0), length(p - cap1)) - half_t;
+}
 @fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let d = sd_round_box(in.local, in.half, in.radius);
+  var d: f32;
+  if (in.params.x < 0.5) {
+    d = sd_round_box(in.local, in.half, in.radius);
+  } else {
+    d = sd_ring(in.local, in.half, in.params.y, in.params.z, in.params.x > 1.5);
+  }
   let aa = fwidth(d);
   let cover = 1.0 - smoothstep(-aa, aa, d);
   if (cover <= 0.0) { discard; }

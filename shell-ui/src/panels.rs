@@ -11,7 +11,7 @@
 use matcha_launcher_extras::grid::AppGrid;
 use matcha_launcher_extras::modk::Action;
 use matcha_launcher_extras::rows::{extra_row, Row, Today};
-use matcha_render::scene::{owned_icon, LauncherRow};
+use matcha_render::scene::{owned_icon, HeaderPrompt, LauncherRow};
 use matcha_render::{edge_color, glass_color, Color, IconItem, Quad, QuadKind, Rect, Surface, TextItem};
 use matcha_settings_ui::lock::LockScreen;
 use matcha_settings_ui::model::SettingsWindow;
@@ -180,6 +180,17 @@ pub fn control_center(cc: &ControlCenter, solid: bool) -> Surface {
 
 /// Notifications 380x560: daemon items newest first, DND pill.
 pub fn notifications(items: &[(u64, String, String)], dnd: bool, selected: usize, solid: bool) -> Surface {
+    notifications_with_prompt(items, dnd, selected, solid, None, None)
+}
+
+pub fn notifications_with_prompt(
+    items: &[(u64, String, String)],
+    dnd: bool,
+    selected: usize,
+    solid: bool,
+    prompt: Option<HeaderPrompt<'_>>,
+    status: Option<&str>,
+) -> Surface {
     let (w, h) = (380.0, 560.0);
     let mut s = panel_surface(w, h, solid, 24.0);
     header(&mut s, "Notifications", w);
@@ -190,6 +201,21 @@ pub fn notifications(items: &[(u64, String, String)], dnd: bool, selected: usize
                                    Color::hex(0x1c2018, 1.0)).weight(600).center());
     }
     let mut y = 60.0;
+    if let Some(HeaderPrompt::Confirm(msg)) = prompt {
+        let box_r = Rect::new(16.0, y, w - 32.0, 62.0);
+        s.quads.push(Quad::new(box_r, 14.0, Color::hex(0xec877d, 0.16), QuadKind::Solid));
+        s.texts.push(TextItem::new(box_r.x + 14.0, box_r.y + 10.0, box_r.w - 28.0,
+                                   &trunc(msg, 42), 13.0, Color::hex(0xec877d, 1.0)).weight(600));
+        s.texts.push(TextItem::new(box_r.x + 14.0, box_r.y + 34.0, box_r.w - 28.0,
+                                   "Enter confirms · Esc cancels", 12.0, secondary()));
+        y += 74.0;
+    } else if let Some(msg) = status.filter(|m| !m.is_empty()) {
+        let box_r = Rect::new(16.0, y, w - 32.0, 34.0);
+        s.quads.push(Quad::new(box_r, 12.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+        s.texts.push(TextItem::new(box_r.x + 12.0, box_r.y + 9.0, box_r.w - 24.0,
+                                   &trunc(msg, 44), 12.0, primary().with_alpha(0.92)).weight(500));
+        y += 44.0;
+    }
     if items.is_empty() {
         s.texts.push(TextItem::new(24.0, y + 8.0, w - 48.0, "No notifications", 14.0, secondary()));
         s.texts.push(TextItem::new(24.0, y + 32.0, w - 48.0,
@@ -214,8 +240,8 @@ pub fn notifications(items: &[(u64, String, String)], dnd: bool, selected: usize
                                    &trunc(title, 38), 14.0, primary()));
         y += 86.0;
     }
-    s.texts.push(TextItem::new(24.0, h - 34.0, 300.0,
-                               "Mod+K  Dismiss \u{b7} Clear", 11.0,
+    s.texts.push(TextItem::new(24.0, h - 34.0, w - 48.0,
+                               "Mod+K  Copy \u{b7} Dismiss \u{b7} Clear", 11.0,
                                secondary().with_alpha(0.65)).mono());
     s
 }
@@ -407,6 +433,15 @@ pub fn lock(lock: &LockScreen, w: f32, h: f32) -> Surface {
 
 /// App grid 880x620: search, paged icons (real app icons), page dots.
 pub fn app_grid(grid: &AppGrid, icon_of: &dyn Fn(&str) -> PathBuf, solid: bool) -> Surface {
+    app_grid_with_status(grid, icon_of, solid, None)
+}
+
+pub fn app_grid_with_status(
+    grid: &AppGrid,
+    icon_of: &dyn Fn(&str) -> PathBuf,
+    solid: bool,
+    status: Option<&str>,
+) -> Surface {
     let (w, h) = (880.0, 620.0);
     let mut s = panel_surface(w, h, solid, 24.0);
     s.quads.push(Quad::new(Rect::new(240.0, 24.0, 400.0, 44.0), 14.0,
@@ -439,6 +474,13 @@ pub fn app_grid(grid: &AppGrid, icon_of: &dyn Fn(&str) -> PathBuf, solid: bool) 
     }
     if grid.result_count() == 0 {
         s.texts.push(TextItem::new(0.0, 200.0, w, "No apps match", 15.0, secondary()).center());
+    }
+    if let Some(msg) = status.filter(|m| !m.is_empty()) {
+        let tw = (msg.chars().count() as f32 * 6.9 + 28.0).clamp(140.0, 420.0);
+        let pill = Rect::new((w - tw) / 2.0, h - 68.0, tw, 28.0);
+        s.quads.push(Quad::new(pill, 14.0, Color::hex(0xffffff, 0.09), QuadKind::Solid));
+        s.texts.push(TextItem::new(pill.x + 12.0, pill.y + 7.0, pill.w - 24.0,
+                                   msg, 12.0, primary().with_alpha(0.92)).weight(500).center());
     }
     let pages = grid.page_count();
     if pages > 1 {
@@ -511,55 +553,786 @@ pub fn overview(windows: &[WindowInfo], workspace: u32, source: &str,
     s
 }
 
+/// Composite a layered overlay surface (e.g. `modk_menu`) above `base`.
+/// Because `matcha-render` paints quads, then icons, then texts for a
+/// single `Surface`, base icons/texts overlapping the overlay rect are
+/// culled so nothing bleeds through layered glass level 2.
+pub fn composite_overlay(base: &mut Surface, overlay: Surface) {
+    if let Some(mask) = overlay.input_regions.first().copied() {
+        base.icons.retain(|ic| {
+            ic.rect.right() <= mask.x
+                || ic.rect.x >= mask.right()
+                || ic.rect.bottom() <= mask.y
+                || ic.rect.y >= mask.bottom()
+        });
+        base.texts.retain_mut(|t| {
+            let ty_bottom = t.y + t.size * 1.4;
+            let vert_overlap = ty_bottom > mask.y && t.y < mask.bottom();
+            if !vert_overlap {
+                return true;
+            }
+            if t.x >= mask.x {
+                return false;
+            }
+            if t.align_right || t.align_center {
+                return t.x + t.w <= mask.x;
+            }
+            let est_w = t.text.chars().count() as f32 * t.size * 0.56;
+            if t.x + est_w <= mask.x {
+                return true;
+            }
+            let room = mask.x - 8.0 - t.x;
+            if room < 36.0 {
+                return false;
+            }
+            let keep = (room / (t.size * 0.56)).floor().max(0.0) as usize;
+            t.text = trunc(&t.text, keep);
+            t.w = room;
+            true
+        });
+    }
+    base.quads.extend(overlay.quads);
+    base.icons.extend(overlay.icons);
+    base.texts.extend(overlay.texts);
+}
+
+/// Shared Mod+K layout so rendering and pointer hit-testing agree.
+pub struct ModkLayout {
+    pub rect: Rect,
+    pub start: usize,
+    pub row_rects: Vec<(usize, Rect)>,
+    pub can_scroll_up: bool,
+    pub can_scroll_down: bool,
+}
+
+pub fn modk_layout(actions: &[Action], selected: usize, panel_w: f32, panel_h: f32) -> ModkLayout {
+    let w = 380.0;
+    let row_h = 40.0;
+    let shown = actions.len().min(8);
+    let start = if shown == 0 {
+        0
+    } else {
+        selected.saturating_sub(shown / 2).min(actions.len().saturating_sub(shown))
+    };
+    let h = shown as f32 * row_h + 96.0;
+    let dx = panel_w - w - 12.0;
+    let dy = (panel_h - 60.0 - h).max(84.0);
+    let mut row_rects = Vec::with_capacity(shown);
+    for vi in 0..shown {
+        let i = start + vi;
+        let y = dy + 42.0 + vi as f32 * row_h;
+        row_rects.push((i, Rect::new(dx + 12.0, y, w - 24.0, row_h - 4.0)));
+    }
+    ModkLayout {
+        rect: Rect::new(dx, dy, w, h),
+        start,
+        row_rects,
+        can_scroll_up: start > 0,
+        can_scroll_down: start + shown < actions.len(),
+    }
+}
+
+pub fn rect_contains(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+}
+
+pub fn is_destructive_action(a: &Action) -> bool {
+    matches!(a.safety, matcha_launcher_extras::modk::Safety::Confirm
+                     | matcha_launcher_extras::modk::Safety::Undo)
+        || matches!(a.id, "delete" | "delete-clip" | "clear-history" | "clear-calc"
+                        | "clear-notifications" | "dismiss-notification" | "close-window" | "disable")
+}
+
+fn modk_action_icon(id: &str) -> &'static str {
+    match id {
+        "copy" | "copy-expression" | "copy-link" | "copy-keep-open" | "copy-path"
+        | "copy-notification" | "duplicate" | "page:clipboard" => "cc-clipboard.svg",
+        "page:calculator" => "cc-calculator.svg",
+        "page:windows" | "fn:overview" | "app-grid" | "maximize" | "minimize"
+        | "fullscreen" | "page:tools" | "page:functions" => "cc-overview.svg",
+        "page:extensions" | "edit" | "set-alias" | "configure" | "settings"
+        | "fn:settings" | "reset-overlay" => "cc-edit.svg",
+        "page:emoji" | "favorite" | "unfavorite" | "pin" | "unpin" => "cc-location.svg",
+        "tool:translate" | "swap" => "cc-translate.svg",
+        "page:quicklinks" | "open" | "primary" => "cc-next.svg",
+        "hide-root" | "show-root" => "cc-dark.svg",
+        "create" | "save-snippet" | "page:snippets" => "cc-color-picker.svg",
+        "delete" | "delete-clip" | "clear-history" | "clear-calc"
+        | "clear-notifications" | "dismiss-notification" | "close-window" | "disable" => "cc-screenshot.svg",
+        _ => "cc-edit.svg",
+    }
+}
+
+fn shortcut_pill_width(shortcut: &str) -> f32 {
+    (shortcut.chars().count() as f32 * 7.2 + 18.0).clamp(44.0, 96.0)
+}
+
 /// Mod+K actions menu card, drawn over the panel's bottom-right.
 /// Coordinates are panel-local; caller composites.
 pub fn modk_menu(actions: &[Action], selected: usize, panel_w: f32, panel_h: f32, solid: bool) -> Surface {
-    // Layered glass level 2 over launcher: lighter fill, bright edge,
-    // context header, action rows with shortcut pills, search footer.
-    // Animation spec (shell-ui): spring fade+scale 0.97->1, 160ms,
-    // origin bottom-right; selection pill slides 100ms. No bounce.
-    let w = 380.0;
-    let row_h = 44.0;
-    let shown = actions.len().min(5); let h = shown as f32 * row_h + 96.0;
+    modk_menu_titled(actions, selected, panel_w, panel_h, solid, None)
+}
+
+pub fn modk_menu_titled(actions: &[Action], selected: usize, panel_w: f32, panel_h: f32,
+                        solid: bool, heading: Option<&str>) -> Surface {
+    let lay = modk_layout(actions, selected, panel_w, panel_h);
+    let Rect { x: dx, y: dy, w, h } = lay.rect;
     let mut s = panel_surface(w, h, solid, 20.0);
-    // Layered glass level 2 is near-opaque: row type labels behind the
-    // menu must not bleed through (Brayan screenshot).
     if let Some(g) = s.quads.first_mut() { g.color.3 = if solid { 1.0 } else { 0.97 }; }
     s.logical_size = (panel_w, panel_h);
-    let dx = panel_w - w - 12.0;
-    // Bottom-safe: menu sits 8px above the 52px footer zone, never
-    // covering the footer action pill (Brayan screenshot overlap).
-    let dy = (panel_h - 60.0 - h).max(84.0);
     s.offset(dx, dy);
-    s.input_regions = vec![Rect::new(dx, dy, w, h)];
-    s.blur_regions = if solid { vec![] } else { vec![Rect::new(dx + 3.0, dy + 3.0, w - 6.0, h - 6.0)] };
-    s.quads.push(Quad::new(Rect::new(dx, dy, w, h), 20.0, Color::hex(0xffffff, 0.045), QuadKind::Solid));
-    s.texts.push(TextItem::new(dx + 24.0, dy + 16.0, w - 48.0, "Actions", 12.0, secondary()).weight(600));
-    let mut y = dy + 42.0;
-    for (i, a) in actions.iter().take(5).enumerate() {
-        if a.separator_before && i > 0 {
+    s.input_regions = vec![lay.rect];
+    s.blur_regions = if solid { vec![] } else { vec![lay.rect.inset(3.0)] };
+    s.quads.push(Quad::new(lay.rect, 20.0, Color::hex(0xffffff, 0.045), QuadKind::Solid));
+    let title = heading.filter(|t| !t.is_empty()).unwrap_or("Actions");
+    s.texts.push(TextItem::new(dx + 24.0, dy + 16.0, w - 120.0, &trunc(title, 30), 12.0, secondary()).weight(600));
+    if lay.can_scroll_up || lay.can_scroll_down {
+        let up = if lay.can_scroll_up { "▲" } else { " " };
+        let dn = if lay.can_scroll_down { "▼" } else { " " };
+        let ind = format!("{}/{} {up}{dn}", selected.min(actions.len().saturating_sub(1)) + 1, actions.len());
+        s.texts.push(TextItem::new(dx + w - 96.0, dy + 16.0, 72.0, &ind, 11.0,
+                                   secondary().with_alpha(0.75)).mono().right());
+    }
+    let danger = Color::hex(0xec877d, 1.0);
+    for (i, row_rect) in &lay.row_rects {
+        let a = &actions[*i];
+        let y = row_rect.y;
+        if a.separator_before && *i > lay.start {
             s.quads.push(Quad::new(Rect::new(dx + 16.0, y - 2.0, w - 32.0, 1.0), 0.0,
                                    edge_color().with_alpha(0.3), QuadKind::Hairline));
         }
-        if i == selected {
-            s.quads.push(Quad::new(Rect::new(dx + 12.0, y, w - 24.0, row_h - 4.0), 12.0,
-                                   Color::hex(0xffffff, 0.11), QuadKind::Selection));
+        let is_danger = is_destructive_action(a);
+        if *i == selected {
+            let fill = if is_danger {
+                Color::hex(0xec877d, 0.16)
+            } else {
+                Color::hex(0xffffff, 0.11)
+            };
+            s.quads.push(Quad::new(*row_rect, 12.0, fill, QuadKind::Selection));
         }
-        s.icons.push(IconItem::new(Rect::new(dx + 24.0, y + 10.0, 20.0, 20.0),
-                                   owned_icon("launcher-command.svg")).tinted(primary()).headroom(2.0));
-        s.texts.push(TextItem::new(dx + 56.0, y + 11.0, w - 170.0,
-                                   &trunc(&a.label, 32), 14.0, primary()).weight(500));
+        let icon_color = if is_danger { danger } else { secondary() };
+        let label_color = if is_danger { danger } else { primary() };
+        let icon_file = modk_action_icon(a.id);
+        s.icons.push(IconItem::new(Rect::new(dx + 24.0, y + 10.0, 18.0, 18.0),
+                                   owned_icon(icon_file)).tinted(icon_color).headroom(2.0));
+        let pill_reserve = a.shortcut.map(shortcut_pill_width).unwrap_or(0.0);
+        let label_w = (w - 84.0 - pill_reserve - 12.0).max(80.0);
+        s.texts.push(TextItem::new(dx + 52.0, y + 10.0, label_w,
+                                   &trunc(&a.label, 34), 14.0, label_color).weight(500));
         if let Some(shortcut) = a.shortcut {
-            let pill = Rect::new(dx + w - 104.0, y + 8.0, 84.0, 24.0);
+            let pw = shortcut_pill_width(shortcut);
+            let pill = Rect::new(dx + w - 20.0 - pw, y + 7.0, pw, 22.0);
             s.quads.push(Quad::new(pill, 7.0, Color::hex(0xffffff, 0.07), QuadKind::Solid));
-            s.texts.push(TextItem::new(pill.x, pill.y + 5.0, pill.w, shortcut, 11.0,
+            s.texts.push(TextItem::new(pill.x, pill.y + 4.5, pill.w, shortcut, 11.0,
                                        secondary()).mono().center());
         }
-        y += row_h;
     }
     s.quads.push(Quad::new(Rect::new(dx, dy + h - 48.0, w, 1.0), 0.0,
                            edge_color().with_alpha(0.3), QuadKind::Hairline));
+    let hint = if lay.can_scroll_down {
+        "Type to jump · Scroll for more"
+    } else {
+        "Type a letter to jump"
+    };
     s.texts.push(TextItem::new(dx + 24.0, dy + h - 34.0, w - 48.0,
-                               "Search for actions...", 13.0, secondary().with_alpha(0.8)));
+                               hint, 12.5, secondary().with_alpha(0.8)));
     s
+}
+
+// ------------------------------------------------------- launcher pages
+/// Unified sub-page scene (Vicinae/Raycast page family): back + title,
+/// filter chips, search field, rows (or emoji grid), detail pane,
+/// footer primary pill. One geometry for every page so symmetry and
+/// typography cannot drift per page: 24px side pads both sides,
+/// chips end flush at x=856, list text at x=68 like root rows,
+/// title 14/500 + subtitle 13 secondary on one baseline, glass 0.88.
+/// Widgets stay root-only; sub-pages are list + detail, no cards.
+pub const PAGE_W: f32 = 880.0;
+pub const PAGE_H: f32 = 560.0;
+pub const PAGE_LIST_TOP: f32 = 144.0;
+pub const PAGE_ROW_H: f32 = 44.0;
+pub const PAGE_ROW_PITCH: f32 = 48.0;
+pub const PAGE_FOOTER_Y: f32 = PAGE_H - 48.0;
+pub const EMOJI_COLS: usize = 10;
+pub const EMOJI_CELL: f32 = 76.0;
+pub const EMOJI_GAP: f32 = 8.0;
+pub const EMOJI_PITCH: f32 = 78.0;
+
+use matcha_launcher_extras::pages::{spec, DetailKind, PageId, PageRow};
+
+pub fn page_has_detail(page: PageId) -> bool {
+    let d = spec(page).detail;
+    d != DetailKind::None && d != DetailKind::Grid
+}
+
+pub fn page_visible_rows(page: PageId) -> usize {
+    if page == PageId::Emoji {
+        EMOJI_COLS * 4
+    } else {
+        7
+    }
+}
+
+pub fn page_window_start(page: PageId, rows_len: usize, selected: usize) -> usize {
+    let visible = page_visible_rows(page);
+    if page == PageId::Emoji {
+        if selected >= visible {
+            ((selected / EMOJI_COLS) * EMOJI_COLS).saturating_sub(EMOJI_COLS * 3)
+        } else {
+            0
+        }
+    } else {
+        selected.saturating_sub(visible - 1).min(rows_len.saturating_sub(visible))
+    }
+}
+
+pub fn page_row_rect(page: PageId, vi: usize) -> Rect {
+    let list_w = if page_has_detail(page) { 500.0 } else { PAGE_W - 24.0 };
+    Rect::new(12.0, PAGE_LIST_TOP + vi as f32 * PAGE_ROW_PITCH, list_w, PAGE_ROW_H)
+}
+
+pub fn emoji_cell_rect(vi: usize) -> Rect {
+    let col = (vi % EMOJI_COLS) as f32;
+    let r = (vi / EMOJI_COLS) as f32;
+    Rect::new(24.0 + col * (EMOJI_CELL + EMOJI_GAP),
+              PAGE_LIST_TOP + r * EMOJI_PITCH, EMOJI_CELL, EMOJI_CELL - 6.0)
+}
+
+/// Exact row/cell hit-test shared by pointer input and tests. Excludes
+/// gutters, row gaps, dividers, detail pane, and empty slots.
+pub fn page_row_hit(page: PageId, rows_len: usize, selected: usize, lx: f32, ly: f32) -> Option<usize> {
+    let visible = page_visible_rows(page);
+    let start = page_window_start(page, rows_len, selected);
+    let count = rows_len.saturating_sub(start).min(visible);
+    for vi in 0..count {
+        let r = if page == PageId::Emoji {
+            emoji_cell_rect(vi)
+        } else {
+            page_row_rect(page, vi)
+        };
+        if rect_contains(r, lx, ly) {
+            return Some(start + vi);
+        }
+    }
+    None
+}
+
+/// Exact root row hit-test using the shared `RootLayout`.
+pub fn root_row_hit(lay: &matcha_render::scene::RootLayout, lx: f32, ly: f32) -> Option<usize> {
+    use matcha_render::scene::LAUNCHER_W;
+    for fi in 0..lay.fav_shown {
+        let r = Rect::new(12.0, lay.favs_start_y + fi as f32 * lay.row_pitch,
+                          LAUNCHER_W - 24.0, lay.row_h);
+        if rect_contains(r, lx, ly) {
+            return Some(fi);
+        }
+    }
+    for ri in 0..lay.visible_rows {
+        let r = Rect::new(12.0, lay.sugg_start_y + ri as f32 * lay.row_pitch,
+                          LAUNCHER_W - 24.0, lay.row_h);
+        if rect_contains(r, lx, ly) {
+            return Some(lay.fav_shown + ri);
+        }
+    }
+    None
+}
+
+fn wrap_chars(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for para in text.lines() {
+        let mut cur = String::new();
+        for ch in para.chars() {
+            if cur.chars().count() >= max_chars {
+                lines.push(std::mem::take(&mut cur));
+                if lines.len() >= max_lines { return lines; }
+            }
+            cur.push(ch);
+        }
+        lines.push(cur);
+        if lines.len() >= max_lines { return lines; }
+    }
+    lines
+}
+
+/// Filter chip rects, right-aligned to the 24px pad. Shared with the
+/// shell's click handler so drawn chips and hitboxes cannot drift.
+pub fn chip_rects(page: PageId) -> Vec<Rect> {
+    let filters = spec(page).filters;
+    let widths: Vec<f32> = filters.iter()
+        .map(|f| f.chars().count() as f32 * 6.8 + 24.0).collect();
+    let total: f32 = widths.iter().sum::<f32>()
+        + (filters.len().saturating_sub(1) as f32) * 8.0;
+    let mut x = PAGE_W - 24.0 - total;
+    widths.iter().map(|w| {
+        let r = Rect::new(x, 24.0, *w, 28.0);
+        x += w + 8.0;
+        r
+    }).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launcher_page(page: PageId, rows: &[PageRow], selected: usize,
+                     query: &str, filter_idx: usize, solid: bool,
+                     capture: Option<(&str, &str)>) -> Surface {
+    launcher_page_with_prompt(
+        page, rows, selected, query, filter_idx, solid,
+        capture.map(|(p, b)| HeaderPrompt::Edit(p, b)), None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launcher_page_with_prompt(
+    page: PageId,
+    rows: &[PageRow],
+    selected: usize,
+    query: &str,
+    filter_idx: usize,
+    solid: bool,
+    prompt: Option<HeaderPrompt<'_>>,
+    status: Option<&str>,
+) -> Surface {
+    let sp = spec(page);
+    let panel = Rect::new(0.0, 0.0, PAGE_W, PAGE_H);
+    let mut s = Surface { logical_size: (PAGE_W, PAGE_H), exclusive_zone: -1,
+        input_regions: vec![panel], ..Default::default() };
+    if !solid { s.blur_regions.push(panel.inset(3.0)); }
+    s.quads.push(Quad::new(panel, 24.0, glass_color(solid), QuadKind::Glass));
+    // Header: back chevron + title left, filter chips right (flush pads).
+    s.quads.push(Quad::new(Rect::new(24.0, 22.0, 32.0, 32.0), 16.0,
+                           Color::hex(0xffffff, 0.07), QuadKind::Dot));
+    s.texts.push(TextItem::new(24.0, 28.0, 32.0, "\u{2190}", 15.0, secondary()).center());
+    s.texts.push(TextItem::new(68.0, 27.0, 320.0, sp.title, 17.0, primary()).weight(600));
+    for (i, (chip, label)) in chip_rects(page).iter().zip(sp.filters).enumerate() {
+        let on = i == filter_idx;
+        s.quads.push(Quad::new(*chip, 14.0,
+            Color::hex(0xffffff, if on { 0.14 } else { 0.055 }), QuadKind::Solid));
+        s.texts.push(TextItem::new(chip.x, chip.y + 7.0, chip.w, label, 12.5,
+            if on { primary() } else { secondary() }).weight(500).center());
+    }
+    // Search field (or inline capture / confirmation prompt).
+    let field = Rect::new(24.0, 68.0, PAGE_W - 48.0, 44.0);
+    s.quads.push(Quad::new(field, 14.0, Color::hex(0xffffff, 0.06), QuadKind::Solid));
+    s.icons.push(IconItem::new(Rect::new(40.0, 80.0, 20.0, 20.0),
+                               owned_icon("launcher-search.svg")).headroom(2.0));
+    match prompt {
+        Some(HeaderPrompt::Edit(label_prompt, buffer)) => {
+            let label = format!("{label_prompt}: {buffer}");
+            s.texts.push(TextItem::new(72.0, 80.0, 700.0, &label, 16.0, primary()).weight(500));
+            let cx = 72.0 + label.chars().count() as f32 * 9.2 + 4.0;
+            s.quads.push(Quad::new(Rect::new(cx.min(820.0), 78.0, 2.0, 24.0), 1.0,
+                                   accent(), QuadKind::Solid));
+            s.texts.push(TextItem::new(PAGE_W - 224.0, 83.0, 200.0, "Enter saves · Esc cancels",
+                                       12.0, secondary()).right());
+        }
+        Some(HeaderPrompt::Confirm(msg)) => {
+            s.texts.push(TextItem::new(72.0, 80.0, 560.0, msg, 16.0, primary()).weight(500));
+            s.texts.push(TextItem::new(PAGE_W - 224.0, 83.0, 200.0, "Enter confirms · Esc cancels",
+                                       12.0, secondary()).right());
+        }
+        None if query.is_empty() => {
+            s.quads.push(Quad::new(Rect::new(72.0, 78.0, 2.0, 24.0), 1.0,
+                                   accent(), QuadKind::Solid));
+            s.texts.push(TextItem::new(82.0, 80.0, 700.0, sp.placeholder, 16.0,
+                                       secondary().with_alpha(0.8)));
+        }
+        None => {
+            s.texts.push(TextItem::new(72.0, 80.0, 760.0, query, 16.0, primary()).weight(500));
+        }
+    }
+    s.quads.push(Quad::new(Rect::new(0.0, 128.0, PAGE_W, 1.0), 0.0,
+                           edge_color().with_alpha(0.3), QuadKind::Hairline));
+
+    let has_detail = page_has_detail(page);
+    if has_detail {
+        s.quads.push(Quad::new(Rect::new(536.0, 128.0, 1.0, PAGE_FOOTER_Y - 140.0), 0.0,
+                               edge_color().with_alpha(0.3), QuadKind::Hairline));
+    }
+    if rows.is_empty() {
+        // Empty state optically centered in the content area.
+        let cy = PAGE_LIST_TOP + 140.0;
+        s.texts.push(TextItem::new(24.0, cy, PAGE_W - 48.0, sp.empty_title, 15.0,
+                                   primary()).weight(600).center());
+        s.texts.push(TextItem::new(24.0, cy + 26.0, PAGE_W - 48.0, sp.empty_subtitle, 13.0,
+                                   secondary()).center());
+    } else if sp.detail == DetailKind::Grid {
+        let visible = page_visible_rows(page);
+        let start = page_window_start(page, rows.len(), selected);
+        for (vi, row) in rows.iter().skip(start).take(visible).enumerate() {
+            let i = start + vi;
+            let cell = emoji_cell_rect(vi);
+            if i == selected {
+                s.quads.push(Quad::new(cell, 14.0, Color::hex(0xffffff, 0.11),
+                                       QuadKind::Selection));
+            }
+            let glyph = row.copy_text.as_deref().unwrap_or("");
+            s.texts.push(TextItem::new(cell.x, cell.y + 18.0, cell.w, glyph, 32.0,
+                                       primary()).emoji().center());
+            if row.pinned {
+                s.quads.push(Quad::new(Rect::new(cell.right() - 12.0, cell.y + 8.0, 6.0, 6.0),
+                                       3.0, accent(), QuadKind::Dot));
+            }
+        }
+        // Dedicated preview strip shows the selected emoji's full name + category + custom keyword.
+        if let Some(row) = rows.get(selected) {
+            let name = row.title.split("  ").nth(1).unwrap_or(&row.title);
+            let cat = row.detail.iter().find(|(k, _)| k == "Category")
+                .map(|(_, v)| v.as_str()).unwrap_or("");
+            let kw = row.alias.as_deref().map(|a| format!("  ·  Keyword: {a}")).unwrap_or_default();
+            let preview_y = PAGE_FOOTER_Y - 40.0;
+            let glyph = row.copy_text.as_deref().unwrap_or("");
+            s.texts.push(TextItem::new(24.0, preview_y - 2.0, 30.0, glyph, 18.0, primary()).emoji());
+            s.texts.push(TextItem::new(56.0, preview_y, PAGE_W - 80.0,
+                                       &format!("{name}  ·  {cat}{kw}"), 13.0, primary()).weight(500));
+        }
+    } else {
+        let visible = page_visible_rows(page);
+        let start = page_window_start(page, rows.len(), selected);
+        let list_w = if has_detail { 500.0 } else { PAGE_W - 24.0 };
+        for (vi, row) in rows.iter().skip(start).take(visible).enumerate() {
+            let i = start + vi;
+            let row_rect = page_row_rect(page, vi);
+            let y = row_rect.y;
+            if i == selected {
+                s.quads.push(Quad::new(row_rect, 12.0,
+                                       Color::hex(0xffffff, 0.11), QuadKind::Selection));
+            }
+            if row.icon.starts_with("cc-") {
+                s.quads.push(Quad::new(Rect::new(24.0, y + 6.0, 32.0, 32.0), 8.0,
+                                       Color::hex(0xffffff, 0.14), QuadKind::Solid));
+                s.quads.push(Quad::new(Rect::new(24.75, y + 6.75, 30.5, 30.5), 7.25,
+                                       Color::hex(0x3a3d3a, 1.0), QuadKind::Solid));
+                s.icons.push(IconItem::new(Rect::new(30.0, y + 12.0, 20.0, 20.0),
+                                           owned_icon(&row.icon)).tinted(Color::hex(0xe6eae3, 1.0)).headroom(2.0));
+            } else {
+                s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 32.0, 32.0),
+                                           owned_icon(&row.icon)).headroom(2.0));
+            }
+            let pin_reserve = if row.pinned { 16.0 } else { 0.0 };
+            let content_right = if has_detail { 12.0 + list_w - 14.0 - pin_reserve } else { PAGE_W - 140.0 - pin_reserve };
+            let alias_w = row.alias.as_ref()
+                .map(|a| (a.chars().count() as f32 * 6.9 + 18.0).max(42.0))
+                .unwrap_or(0.0);
+            let alias_x = content_right - alias_w;
+            let text_right = if alias_w > 0.0 { alias_x - 18.0 } else { content_right };
+            let max_title_chars = ((text_right - 68.0) / 7.8).max(8.0) as usize;
+            let title = trunc(&row.title, max_title_chars.min(if has_detail { 28 } else { 44 }));
+            s.texts.push(TextItem::new(68.0, y + 13.0, (text_right - 68.0).max(60.0),
+                                       &title, 14.0, primary()).weight(500));
+            let tx = 68.0 + title.chars().count() as f32 * 7.8 + 14.0;
+            if !row.subtitle.is_empty() && tx < text_right - 28.0 {
+                let avail = text_right - tx;
+                let sub = trunc(&row.subtitle, (avail / 6.9).max(4.0) as usize);
+                s.texts.push(TextItem::new(tx, y + 14.0, avail.max(20.0), &sub, 13.0, secondary()));
+            }
+            if let Some(alias) = &row.alias {
+                if alias_x >= 68.0 + 40.0 {
+                    s.quads.push(Quad::new(Rect::new(alias_x, y + 11.0, alias_w, 22.0), 6.0,
+                                           Color::hex(0xffffff, 0.08), QuadKind::Solid));
+                    s.texts.push(TextItem::new(alias_x, y + 15.0, alias_w, alias, 11.5,
+                                               primary().with_alpha(0.84)).weight(500).center());
+                }
+            }
+            if row.pinned {
+                s.quads.push(Quad::new(Rect::new(row_rect.right() - 14.0, y + 19.0, 6.0, 6.0),
+                                       3.0, accent(), QuadKind::Dot));
+            }
+            if !has_detail {
+                s.texts.push(TextItem::new(PAGE_W - 140.0, y + 14.0, 116.0, &row.kind,
+                                           12.0, secondary()).right());
+            }
+        }
+        if has_detail {
+            if let Some(row) = rows.get(selected) {
+                let dx = 560.0;
+                let dw = PAGE_W - 24.0 - dx;
+                if row.icon.starts_with("cc-") {
+                    s.quads.push(Quad::new(Rect::new(dx, PAGE_LIST_TOP, 48.0, 48.0), 12.0,
+                                           Color::hex(0xffffff, 0.14), QuadKind::Solid));
+                    s.quads.push(Quad::new(Rect::new(dx + 1.0, PAGE_LIST_TOP + 1.0, 46.0, 46.0), 11.0,
+                                           Color::hex(0x3a3d3a, 1.0), QuadKind::Solid));
+                    s.icons.push(IconItem::new(Rect::new(dx + 10.0, PAGE_LIST_TOP + 10.0, 28.0, 28.0),
+                                               owned_icon(&row.icon)).tinted(Color::hex(0xe6eae3, 1.0)).headroom(2.0));
+                } else {
+                    s.icons.push(IconItem::new(Rect::new(dx, PAGE_LIST_TOP, 48.0, 48.0),
+                                               owned_icon(&row.icon)).headroom(2.0));
+                }
+                let mut my = match page {
+                    PageId::Calculator => {
+                        s.texts.push(TextItem::new(dx, PAGE_LIST_TOP + 60.0, dw,
+                            &trunc(&row.title, 22), 30.0, primary()).weight(600).mono());
+                        PAGE_LIST_TOP + 118.0
+                    }
+                    PageId::Clipboard => {
+                        let preview = row.copy_text.as_deref().unwrap_or(&row.title);
+                        let lines = wrap_chars(preview, 36, 5);
+                        let mut py = PAGE_LIST_TOP + 60.0;
+                        for line in &lines {
+                            s.texts.push(TextItem::new(dx, py, dw, line, 14.0, primary()).weight(500));
+                            py += 20.0;
+                        }
+                        (py + 18.0).max(PAGE_LIST_TOP + 118.0)
+                    }
+                    PageId::Quicklinks => {
+                        s.texts.push(TextItem::new(dx, PAGE_LIST_TOP + 60.0, dw,
+                            &trunc(&row.title, 34), 16.0, primary()).weight(600));
+                        let mut py = PAGE_LIST_TOP + 88.0;
+                        if let Some(url) = &row.copy_text {
+                            for line in wrap_chars(url, 38, 4) {
+                                s.texts.push(TextItem::new(dx, py, dw, &line, 12.5, secondary()).mono());
+                                py += 18.0;
+                            }
+                        }
+                        (py + 16.0).max(PAGE_LIST_TOP + 132.0)
+                    }
+                    PageId::Snippets => {
+                        s.texts.push(TextItem::new(dx, PAGE_LIST_TOP + 60.0, dw,
+                            &trunc(&row.title, 34), 16.0, primary()).weight(600));
+                        let mut py = PAGE_LIST_TOP + 88.0;
+                        if let Some(body) = &row.copy_text {
+                            for line in wrap_chars(body, 38, 5) {
+                                s.texts.push(TextItem::new(dx, py, dw, &line, 13.0, primary()));
+                                py += 19.0;
+                            }
+                        }
+                        (py + 16.0).max(PAGE_LIST_TOP + 132.0)
+                    }
+                    _ => {
+                        s.texts.push(TextItem::new(dx, PAGE_LIST_TOP + 60.0, dw,
+                            &trunc(&row.title, 34), 16.0, primary()).weight(600));
+                        s.texts.push(TextItem::new(dx, PAGE_LIST_TOP + 84.0, dw,
+                            &trunc(&row.subtitle, 40), 13.0, secondary()));
+                        PAGE_LIST_TOP + 126.0
+                    }
+                };
+                for (k, v) in &row.detail {
+                    if my + 28.0 > PAGE_FOOTER_Y - 16.0 { break; }
+                    s.texts.push(TextItem::new(dx, my, 108.0, k, 13.0, secondary()));
+                    s.texts.push(TextItem::new(dx + 108.0, my, dw - 108.0,
+                        &trunc(v, 24), 13.0, primary()).right());
+                    s.quads.push(Quad::new(Rect::new(dx, my + 24.0, dw, 1.0), 0.0,
+                        edge_color().with_alpha(0.22), QuadKind::Hairline));
+                    my += 36.0;
+                }
+            }
+        }
+    }
+    // Footer: circular Actions button left, optional status pill, split Primary + Actions pills right.
+    let fy = PAGE_FOOTER_Y;
+    s.quads.push(Quad::new(Rect::new(0.0, fy - 12.0, PAGE_W, 1.0), 0.0,
+                           edge_color().with_alpha(0.3), QuadKind::Hairline));
+    let menu_btn = matcha_render::scene::FOOTER_MENU_RECT;
+    s.quads.push(Quad::new(menu_btn, 18.0,
+                           Color::hex(0xffffff, 0.09), QuadKind::Dot));
+    s.icons.push(IconItem::new(Rect::new(menu_btn.x + 9.0, fy + 9.0, 18.0, 18.0),
+                               owned_icon("cc-overview.svg")).tinted(primary()).headroom(2.0));
+    let primary_rect = matcha_render::scene::FOOTER_PRIMARY_RECT;
+    let actions_rect = matcha_render::scene::FOOTER_ACTIONS_RECT;
+    if let Some(msg) = status.filter(|m| !m.is_empty()) {
+        let max_w = primary_rect.x - menu_btn.right() - 24.0;
+        let tw = (msg.chars().count() as f32 * 6.9 + 24.0).clamp(120.0, max_w.max(120.0));
+        let pill = Rect::new(menu_btn.right() + 12.0, fy + 2.0, tw, 32.0);
+        s.quads.push(Quad::new(pill, 16.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+        s.texts.push(TextItem::new(pill.x + 12.0, pill.y + 8.0, pill.w - 24.0,
+                                   msg, 12.0, primary().with_alpha(0.92)).weight(500));
+    }
+    let can_act = rows.get(selected)
+        .map(|r| page != PageId::Windows || r.controllable)
+        .unwrap_or(false);
+    if can_act {
+        s.quads.push(Quad::new(primary_rect, 18.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+        s.texts.push(TextItem::new(primary_rect.x + 14.0, fy + 10.0, primary_rect.w - 42.0,
+                                   sp.primary_action, 13.0, primary()).weight(500));
+        s.texts.push(TextItem::new(primary_rect.right() - 28.0, fy + 10.0, 20.0,
+                                   "↵", 13.0, secondary()).center());
+    }
+    s.quads.push(Quad::new(actions_rect, 18.0, Color::hex(0xffffff, 0.06), QuadKind::Solid));
+    s.texts.push(TextItem::new(actions_rect.x + 8.0, fy + 10.0, actions_rect.w - 16.0,
+                               "Actions Mod+K", 12.0, secondary()).center());
+    s
+}
+
+#[cfg(test)]
+mod page_scene_tests {
+    use super::*;
+    use matcha_launcher_extras::pages::{rows_for, PageData, PageStore};
+
+    #[test]
+    fn menu_scrolls_to_last_action_above_footer() {
+        let actions: Vec<_> = (0..12).map(|i| Action::simple("primary", format!("Item {i}"), None)).collect();
+        let s = modk_menu(&actions, 11, PAGE_W, PAGE_H, false);
+        assert_eq!(s.icons.len(), 8);
+        assert!(s.texts.iter().any(|t| t.text == "Item 11"));
+        assert!(s.input_regions[0].bottom() <= PAGE_FOOTER_Y - 12.0);
+        assert_eq!(s.quads.iter().filter(|q| q.kind == QuadKind::Selection).count(), 1);
+    }
+
+    #[test]
+    fn menu_shows_exact_eight_and_handles_empty() {
+        let actions: Vec<_> = (0..8).map(|i| Action::simple("primary", format!("Act {i}"), None)).collect();
+        let s = modk_menu(&actions, 0, PAGE_W, PAGE_H, false);
+        assert_eq!(s.icons.len(), 8);
+        assert!(s.texts.iter().any(|t| t.text == "Act 0"));
+        assert!(s.texts.iter().any(|t| t.text == "Act 7"));
+        assert!(s.input_regions[0].bottom() <= PAGE_FOOTER_Y - 12.0);
+
+        let empty = modk_menu(&[], 0, PAGE_W, PAGE_H, false);
+        assert_eq!(empty.icons.len(), 0);
+    }
+
+    #[test]
+    fn composite_overlay_culls_occluded_base_items() {
+        let store = PageStore::default();
+        let today = matcha_launcher_extras::rows::Today { year: 2026, month: 12, day: 24 };
+        let rows = rows_for(PageId::Quicklinks, "", "All", &store, &PageData::default(), today);
+        let mut base = launcher_page(PageId::Quicklinks, &rows, 0, "", 0, false, None);
+        let actions = matcha_launcher_extras::pages::page_actions(PageId::Quicklinks, rows.first(), &store);
+        let overlay = modk_menu(&actions, actions.len() - 1, PAGE_W, PAGE_H, false);
+        let mask = overlay.input_regions[0];
+        composite_overlay(&mut base, overlay);
+        // No base icon remains strictly inside the menu panel except the menu's own 8 icons.
+        let icons_in_mask = base.icons.iter().filter(|ic| {
+            ic.rect.right() > mask.x && ic.rect.x < mask.right()
+                && ic.rect.bottom() > mask.y && ic.rect.y < mask.bottom()
+        }).count();
+        assert_eq!(icons_in_mask, 8);
+        // Detail heading "Type" must not bleed onto the menu.
+        assert!(!base.texts.iter().any(|t| t.text == "Type"));
+        // Footer pill stays visible below the menu.
+        assert!(base.texts.iter().any(|t| t.text == "Open Link"));
+        assert!(base.texts.iter().any(|t| t.text.contains("Mod+K")));
+    }
+
+    #[test]
+    fn hit_test_excludes_detail_gutters_gaps_and_empty_slots() {
+        // Detail pane (x >= 536) never hits a row even at row Y.
+        assert_eq!(page_row_hit(PageId::Functions, 7, 0, 620.0, PAGE_LIST_TOP + 10.0), None);
+        // Left gutter (x < 12) and gap between rows (y = 144 + 45) never hit.
+        assert_eq!(page_row_hit(PageId::Functions, 7, 0, 4.0, PAGE_LIST_TOP + 10.0), None);
+        assert_eq!(page_row_hit(PageId::Functions, 7, 0, 100.0, PAGE_LIST_TOP + 45.0), None);
+        // Valid hit inside first row.
+        assert_eq!(page_row_hit(PageId::Functions, 7, 0, 100.0, PAGE_LIST_TOP + 10.0), Some(0));
+        // Empty slot below actual rows (only 2 rows) never hits.
+        assert_eq!(page_row_hit(PageId::Functions, 2, 0, 100.0, PAGE_LIST_TOP + 3.0 * PAGE_ROW_PITCH + 10.0), None);
+        // Emoji grid gap between col 0 and col 1 never hits.
+        assert_eq!(page_row_hit(PageId::Emoji, 20, 0, 24.0 + EMOJI_CELL + 4.0, PAGE_LIST_TOP + 10.0), None);
+        assert_eq!(page_row_hit(PageId::Emoji, 20, 0, 24.0 + 10.0, PAGE_LIST_TOP + 10.0), Some(0));
+        // Root layout with 0 widgets shifts favorites up and locks hit-test to draw.
+        let lay = matcha_render::scene::root_layout(true, false, 2, 5);
+        assert!(!lay.has_widgets);
+        assert_eq!(root_row_hit(&lay, 100.0, lay.favs_start_y + 10.0), Some(0));
+        assert_eq!(root_row_hit(&lay, 4.0, lay.favs_start_y + 10.0), None);
+        assert_eq!(root_row_hit(&lay, 100.0, lay.sugg_start_y + 45.0), None);
+        assert_eq!(root_row_hit(&lay, 100.0, lay.sugg_start_y + 10.0), Some(2));
+        // Mod+K layout maps exact menu row rects and rejects outside points.
+        let acts: Vec<_> = (0..10).map(|i| Action::simple("primary", format!("Act {i}"), None)).collect();
+        let ml = modk_layout(&acts, 9, PAGE_W, PAGE_H);
+        assert!(ml.can_scroll_up && !ml.can_scroll_down);
+        let (last_i, last_r) = ml.row_rects.last().copied().unwrap();
+        assert_eq!(last_i, 9);
+        assert!(rect_contains(last_r, last_r.x + 10.0, last_r.y + 10.0));
+        assert!(!rect_contains(ml.rect, 100.0, 200.0));
+    }
+
+    #[test]
+    fn every_page_scene_is_symmetric_glass_with_footer() {
+        let mut store = PageStore::default();
+        store.snippets.push(matcha_launcher_extras::pages::SnippetEntry::new(
+            "s1", "Sig", "sig", "Best", false));
+        store.calc.record("2 x 2", "4");
+        let data = PageData {
+            clipboard: vec![matcha_launcher_extras::pages::ClipEntry {
+                id: "1".into(), text: "hello".into(), pinned: false }],
+            windows: vec![matcha_launcher_extras::pages::WindowEntry {
+                handle_id: Some("w1".into()), app_id: "term".into(), title: "shell".into(),
+                minimized: false, activated: true, fullscreen: false }],
+        };
+        let today = matcha_launcher_extras::rows::Today { year: 2026, month: 12, day: 24 };
+        for sp in matcha_launcher_extras::pages::PAGES.iter().skip(1) {
+            let filter = sp.filters.first().copied().unwrap_or("All");
+            let rows = rows_for(sp.id, "", filter, &store, &data, today);
+            let s = launcher_page(sp.id, &rows, 0, "", 0, false, None);
+            let glass = &s.quads[0];
+            assert_eq!(glass.kind, QuadKind::Glass, "{}", sp.title);
+            assert!((glass.color.3 - 0.88).abs() < 1e-6, "{} glass 0.88", sp.title);
+            assert_eq!(glass.radius, 24.0);
+            assert_eq!(s.blur_regions.len(), 1);
+            // Chips flush to the right 24px pad; footer pill matches root.
+            let chips = chip_rects(sp.id);
+            assert!((chips.last().unwrap().right() - (PAGE_W - 24.0)).abs() < 0.01,
+                    "{} chips symmetric", sp.title);
+            assert!(s.texts.iter().any(|t| t.text == sp.title), "{} title", sp.title);
+            assert!(s.texts.iter().any(|t| t.text == sp.primary_action),
+                    "{} footer primary", sp.title);
+            assert!(s.texts.iter().any(|t| t.text.contains("Mod+K")));
+            assert!(!s.texts.iter().any(|t| t.text.contains("Ctrl+K")), "never Ctrl+K");
+            // Nothing drawn outside the panel.
+            assert!(s.texts.iter().all(|t| t.x >= 0.0 && t.x < PAGE_W && t.y < PAGE_H));
+        }
+    }
+
+    #[test]
+    fn empty_page_shows_spec_empty_state() {
+        let s = launcher_page(PageId::Snippets, &[], 0, "", 0, false, None);
+        assert!(s.texts.iter().any(|t| t.text == "No snippets yet"));
+        assert!(s.texts.iter().any(|t| t.text == "Create one for text you type often"));
+    }
+
+    #[test]
+    fn status_banner_has_no_fake_caret_or_enter_saves_hint() {
+        let s = launcher_page_with_prompt(
+            PageId::Snippets, &[], 0, "", 0, false, None, Some("Copy failed (wl-copy unavailable)"),
+        );
+        assert!(s.texts.iter().any(|t| t.text.contains("Copy failed")));
+        assert!(!s.texts.iter().any(|t| t.text.contains("Enter saves")));
+    }
+
+    #[test]
+    fn notifications_renders_confirmation_prompt_visibly() {
+        let items = vec![(1, "Matcha".into(), "Hello".into())];
+        let s = notifications_with_prompt(
+            &items, false, 0, false,
+            Some(HeaderPrompt::Confirm("Clear all notifications?")),
+            None,
+        );
+        assert!(s.texts.iter().any(|t| t.text == "Clear all notifications?"));
+        assert!(s.texts.iter().any(|t| t.text.contains("Enter confirms")));
+        assert!(!s.texts.iter().any(|t| t.text.contains("Enter saves")));
+    }
+
+    #[test]
+    fn readonly_window_hides_focus_window_footer() {
+        let ro = PageRow {
+            id: "window-ro:0".into(),
+            title: "Docs".into(),
+            subtitle: "ardia · Open".into(),
+            kind: "Window".into(),
+            icon: "launcher-window.svg".into(),
+            alias: None,
+            copy_text: None,
+            pinned: false,
+            controllable: false,
+            match_tier: 0,
+            detail: Vec::new(),
+            score: 0,
+        };
+        let s = launcher_page(PageId::Windows, &[ro], 0, "", 0, false, None);
+        assert!(!s.texts.iter().any(|t| t.text == "Focus Window"));
+    }
+
+    #[test]
+    fn alias_badges_maintain_minimum_gap_and_consistent_column() {
+        let store = PageStore::default();
+        let today = matcha_launcher_extras::rows::Today { year: 2026, month: 12, day: 24 };
+        let rows = rows_for(PageId::Functions, "", "All", &store, &PageData::default(), today);
+        let s = launcher_page(PageId::Functions, &rows, 0, "", 0, false, None);
+        // All alias pills must share the exact same right edge (content_right = 498).
+        let pill_rights: Vec<f32> = s.quads.iter()
+            .filter(|q| q.radius == 6.0 && q.rect.h == 22.0)
+            .map(|q| q.rect.right())
+            .collect();
+        assert!(!pill_rights.is_empty());
+        for r in &pill_rights {
+            assert!((r - pill_rights[0]).abs() < 0.01, "alias badges misaligned: {pill_rights:?}");
+        }
+    }
 }

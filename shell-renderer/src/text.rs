@@ -19,6 +19,7 @@ pub struct TextEngine {
     pub swash: SwashCache,
     geist_present: bool,
     maple_present: bool,
+    emoji_family: Option<&'static str>,
     /// Shaped+rasterized text sprites: hover frames blit, never reshape.
     sprites: std::collections::HashMap<SpriteKey, std::sync::Arc<Sprite>>,
     pub sprite_hits: u64,
@@ -32,6 +33,7 @@ struct SpriteKey {
     size_bits: u32,
     weight: u16,
     mono: bool,
+    emoji: bool,
     color: [u32; 4],
     align: u8,
     scale_bits: u32,
@@ -56,11 +58,19 @@ impl TextEngine {
             .any(|f| f.families.iter().any(|(fam, _)| fam.eq_ignore_ascii_case(name)));
         let (geist_present, maple_present) =
             (has(matcha_theme::FONT_UI), has(matcha_theme::FONT_MONO));
-        Self { font_system, swash: SwashCache::new(), geist_present, maple_present,
+        let emoji_family = ["Noto Color Emoji", "Apple Color Emoji", "Twemoji Mozilla", "Segoe UI Emoji"]
+            .into_iter()
+            .find(|n| has(n));
+        Self { font_system, swash: SwashCache::new(), geist_present, maple_present, emoji_family,
                sprites: std::collections::HashMap::new(), sprite_hits: 0, sprite_misses: 0 }
     }
 
-    fn family(&self, mono: bool) -> Family<'_> {
+    fn family(&self, mono: bool, emoji: bool) -> Family<'_> {
+        if emoji {
+            if let Some(fam) = self.emoji_family {
+                return Family::Name(fam);
+            }
+        }
         // Locked families by name when installed; generic fallback class
         // otherwise (a missing Maple Mono must fall back to *a* mono, not
         // to sans — cosmic-text does not infer that from the name).
@@ -74,7 +84,7 @@ impl TextEngine {
 
     pub fn attrs(&self, item: &TextItem) -> Attrs<'_> {
         Attrs::new()
-            .family(self.family(item.mono))
+            .family(self.family(item.mono, item.emoji))
             .weight(Weight(item.weight))
     }
 
@@ -148,6 +158,7 @@ impl TextEngine {
             size_bits: item.size.to_bits(),
             weight: item.weight,
             mono: item.mono,
+            emoji: item.emoji,
             color: [item.color.0.to_bits(), item.color.1.to_bits(),
                     item.color.2.to_bits(), item.color.3.to_bits()],
             align: if item.align_right { 2 } else if item.align_center { 1 } else { 0 },

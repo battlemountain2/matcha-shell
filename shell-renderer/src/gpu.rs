@@ -35,7 +35,7 @@ struct QuadInstance {
     rect: [f32; 4],
     color: [f32; 4],
     radius: f32,
-    _pad: [f32; 3],
+    params: [f32; 3], // mode (0 box, 1 ring track, 2 ring arc), thickness, progress
 }
 
 #[repr(C)]
@@ -59,14 +59,27 @@ struct IconAtlas {
     uvs: HashMap<IconKey, [f32; 4]>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct TextKey {
     text: String,
     size_bits: u32,
     weight: u16,
     mono: bool,
+    emoji: bool,
     width_bits: u32,
     scale_bits: u32,
+}
+
+fn text_key(item: &TextItem, scale: f32) -> TextKey {
+    TextKey {
+        text: item.text.clone(),
+        size_bits: item.size.to_bits(),
+        weight: item.weight,
+        mono: item.mono,
+        emoji: item.emoji,
+        width_bits: item.w.to_bits(),
+        scale_bits: scale.to_bits(),
+    }
 }
 
 /// One layer-shell surface's swapchain state. Owned by shell-ui next to
@@ -252,7 +265,7 @@ impl GpuRenderer {
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<QuadInstance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32],
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32, 3 => Float32x3],
                     })],
                     compilation_options: Default::default(),
                 },
@@ -401,11 +414,18 @@ impl GpuRenderer {
         // Quads (+ placeholder tiles for icons missing from the cache).
         let mut quads: Vec<QuadInstance> = surface.quads.iter()
             .filter(|q| q.color.3 > 0.0)
-            .map(|q| QuadInstance {
-                rect: [q.rect.x * scale, q.rect.y * scale, q.rect.w * scale, q.rect.h * scale],
-                color: [q.color.0, q.color.1, q.color.2, q.color.3],
-                radius: q.radius * scale,
-                _pad: [0.0; 3],
+            .map(|q| {
+                let mode = match q.kind {
+                    QuadKind::RingTrack => 1.0,
+                    QuadKind::RingArc => 2.0,
+                    _ => 0.0,
+                };
+                QuadInstance {
+                    rect: [q.rect.x * scale, q.rect.y * scale, q.rect.w * scale, q.rect.h * scale],
+                    color: [q.color.0, q.color.1, q.color.2, q.color.3],
+                    radius: q.radius * scale,
+                    params: [mode, q.thickness * scale, q.progress],
+                }
             })
             .collect();
         let mut keys: Vec<IconKey> = Vec::new();
@@ -419,7 +439,7 @@ impl GpuRenderer {
                            item.rect.w * scale, item.rect.h * scale],
                     color: [0.55, 0.35, 0.35, 0.9],
                     radius: 8.0 * scale,
-                    _pad: [0.0; 3],
+                    params: [0.0; 3],
                 });
             }
         }
@@ -450,17 +470,10 @@ impl GpuRenderer {
                 .collect()
         };
 
-        // Shaped-text cache: shape once per (text, style, scale).
+        // Shaped-text cache: shape once per (text, style, emoji, scale).
         let mut text_keys: Vec<TextKey> = Vec::with_capacity(surface.texts.len());
         for item in &surface.texts {
-            let key = TextKey {
-                text: item.text.clone(),
-                size_bits: item.size.to_bits(),
-                weight: item.weight,
-                mono: item.mono,
-                width_bits: item.w.to_bits(),
-                scale_bits: scale.to_bits(),
-            };
+            let key = text_key(item, scale);
             if self.text_cache.contains_key(&key) {
                 self.text_cache_hits += 1;
             } else {
@@ -779,5 +792,42 @@ mod tests {
         assert_eq!(r.atlas_rebuilds, 1, "atlas must not rebuild per frame");
         assert_eq!(r.text_cache_misses, misses, "text must not re-shape per frame");
         assert!(r.text_cache_hits > 0);
+    }
+
+    #[test]
+    fn text_key_separates_emoji_and_plain_modes() {
+        let plain = TextItem::new(0.0, 0.0, 80.0, "☀", 24.0, crate::text::primary());
+        let emo = plain.clone().emoji();
+        assert_ne!(text_key(&plain, 1.0), text_key(&emo, 1.0), "emoji flag must participate in cache key");
+        let mut map = HashMap::new();
+        map.insert(text_key(&plain, 1.0), "plain");
+        map.insert(text_key(&emo, 1.0), "emoji");
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[&text_key(&plain, 1.0)], "plain");
+        assert_eq!(map[&text_key(&emo, 1.0)], "emoji");
+    }
+
+    #[test]
+    fn gpu_text_cache_misses_both_insertion_orders_for_emoji() {
+        for first_is_emoji in [false, true] {
+            let Ok(mut r) = GpuRenderer::new() else {
+                eprintln!("no wgpu adapter here; gpu emoji insertion-order test skipped");
+                return;
+            };
+            let mut cache = IconCache::default();
+            let mut text = TextEngine::new();
+            let plain = TextItem::new(8.0, 8.0, 80.0, "☀", 24.0, crate::text::primary());
+            let emo = plain.clone().emoji();
+            let (first, second) = if first_is_emoji { (emo, plain) } else { (plain, emo) };
+            let mut s1 = Surface { logical_size: (120.0, 60.0), ..Default::default() };
+            s1.texts.push(first);
+            let _ = r.render_offscreen(&s1, 1.0, &mut cache, &mut text).expect("frame 1");
+            assert_eq!(r.text_cache_misses, 1);
+            let mut s2 = Surface { logical_size: (120.0, 60.0), ..Default::default() };
+            s2.texts.push(second);
+            let _ = r.render_offscreen(&s2, 1.0, &mut cache, &mut text).expect("frame 2");
+            assert_eq!(r.text_cache_misses, 2, "second font mode must miss cache (first_is_emoji={first_is_emoji})");
+            assert_eq!(r.text_cache_hits, 0);
+        }
     }
 }
