@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Matcha Launcher — logic proof</title>
+<style>
+  *{box-sizing:border-box;margin:0}
+  body{font-family:Geist,-apple-system,"Segoe UI",sans-serif;min-height:100vh;
+    background:radial-gradient(1100px 700px at 20% 10%,#3d5a3a,transparent),
+               radial-gradient(900px 600px at 85% 90%,#274156,transparent),
+               linear-gradient(140deg,#1c2b1e,#101820 60%,#0d1210);
+    display:grid;place-items:start center;padding:56px 20px;color:#f2f0ea}
+  .panel{width:880px;max-width:96vw;border-radius:16px;overflow:hidden;
+    background:rgba(24,27,25,.88);backdrop-filter:blur(52px) saturate(1.2);
+    -webkit-backdrop-filter:blur(52px) saturate(1.2);
+    border:1px solid rgba(255,255,255,.09);box-shadow:0 32px 80px rgba(0,0,0,.55)}
+  .search{padding:20px 22px 14px;border-bottom:1px solid rgba(255,255,255,.07)}
+  .search input{width:100%;background:none;border:0;outline:0;color:inherit;
+    font:inherit;font-size:21px}
+  .search input::placeholder{color:rgba(242,240,234,.38)}
+  .section{padding:14px 22px 6px;font-size:12.5px;color:rgba(242,240,234,.5)}
+  .favs{display:flex;gap:10px;padding:6px 22px 16px}
+  .fav{flex:1;display:flex;flex-direction:column;align-items:center;gap:8px;
+    padding:14px 4px 10px;border-radius:12px;font-size:12.5px;color:rgba(242,240,234,.85)}
+  .fav.sel{background:rgba(255,255,255,.09)}
+  .fav img{width:44px;height:44px}
+  .tile{width:44px;height:44px;border-radius:11px;display:grid;place-items:center;
+    font-size:19px;color:#f5f3ee}
+  .rows{padding:4px 10px 10px}
+  .row{display:flex;align-items:center;gap:13px;padding:0 12px;border-radius:10px}
+  .row.airy{height:56px}.row.dense{height:36px}
+  .row.sel{background:rgba(255,255,255,.09)}
+  .row img{width:30px;height:30px}.row.dense img{width:22px;height:22px}
+  .row .t{font-size:15px}.row .s{font-size:12.5px;color:rgba(242,240,234,.5);
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:620px}
+  .row.dense .s{display:none}
+  .mono{font-family:"Maple Mono",ui-monospace,monospace}
+  .footer{display:flex;justify-content:space-between;align-items:center;
+    padding:11px 18px;border-top:1px solid rgba(255,255,255,.07);
+    font-size:12.5px;color:rgba(242,240,234,.55)}
+  .footer .right{display:flex;gap:16px;align-items:center}
+  .hint{color:rgba(242,240,234,.38)}
+  kbd{font-family:"Maple Mono",ui-monospace,monospace;font-size:11px;
+    background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.1);
+    border-bottom-width:2px;border-radius:5px;padding:1px 5px}
+  .menu{position:absolute;right:18px;bottom:52px;width:300px;border-radius:12px;
+    background:rgba(32,36,33,.96);border:1px solid rgba(255,255,255,.1);
+    box-shadow:0 18px 44px rgba(0,0,0,.5);padding:6px;display:none}
+  .menu.open{display:block}
+  .menu .mi{display:flex;justify-content:space-between;padding:8px 11px;
+    border-radius:8px;font-size:13.5px}
+  .menu .mi.sel{background:rgba(255,255,255,.1)}
+  .menu .sep{height:1px;background:rgba(255,255,255,.09);margin:5px 8px}
+  .wrap{position:relative}
+  .controls{margin-top:18px;display:flex;gap:10px;font-size:13px}
+  .controls button{font:inherit;color:inherit;background:rgba(255,255,255,.08);
+    border:1px solid rgba(255,255,255,.14);border-radius:9px;padding:7px 13px;cursor:pointer}
+  .note{margin-top:12px;font-size:12.5px;color:rgba(242,240,234,.55);max-width:880px;line-height:1.55}
+</style></head><body>
+<div>
+ <div class="wrap">
+  <div class="panel">
+    <div class="search"><input id="q" placeholder="Search" autofocus></div>
+    <div id="body"></div>
+    <div class="footer">
+      <span id="src">Matcha</span>
+      <span class="right"><span id="primary">Open <kbd>↵</kbd></span>
+      <span class="hint" id="hint">Actions <kbd>Mod</kbd> <kbd>K</kbd></span></span>
+    </div>
+  </div>
+  <div class="menu" id="menu"></div>
+ </div>
+ <div class="controls">
+   <button id="densityBtn">Density: Airy</button>
+   <button id="asyncBtn">Simulate async files batch</button>
+   <button id="resetBtn">Reset first-run hint</button>
+ </div>
+ <p class="note">Logic proof, not the shell: mirrors the Rust state machine in
+ <span class="mono">src/state.rs</span>. Empty query shows the favorites row of 6
+ (real VM app icons; Clipboard/Settings are Matcha-owned tiles). Try
+ <span class="mono">2 x 2</span>, <span class="mono">libre</span>,
+ <span class="mono">thank you in spanish</span>, <span class="mono">clip</span>.
+ Ctrl+K stands in for Mod+K in the browser; opening it retires the footer hint.
+ The async button lands a higher-scoring file above your selection without
+ stealing Enter. Frosted panel is 0.88 opacity, blur 52.</p>
+</div>
+<script>
+const FAVS=[
+ {t:"LibreOffice",img:"assets/libreoffice-startcenter.png"},
+ {t:"Writer",img:"assets/libreoffice-writer.png"},
+ {t:"Calc",img:"assets/libreoffice-calc.png"},
+ {t:"ImageMagick",img:"assets/display-im6.q16.png"},
+ {t:"Clipboard",tile:"⧉",bg:"linear-gradient(180deg,#5b7a52,#42593c)"},
+ {t:"Settings",tile:"⚙",bg:"linear-gradient(180deg,#5a5f5c,#3c403e)"}];
+const APPS=[
+ {id:"app:libreoffice-startcenter",t:"LibreOffice",s:"Create text documents, spreadsheets, presentations",img:"assets/libreoffice-startcenter.png",p:"Apps"},
+ {id:"app:vim",t:"Vim",s:"Edit text files",tile:"V",bg:"#3c403e",p:"Apps"},
+ {id:"app:picom",t:"picom",s:"Compositor",tile:"p",bg:"#3c403e",p:"Apps"}];
+const CMDS=[
+ {id:"cmd:clipboard",t:"Clipboard History",s:"",tile:"⧉",bg:"linear-gradient(180deg,#5b7a52,#42593c)",p:"Commands"},
+ {id:"cmd:density",t:"Toggle Launcher Density",s:"Airy / Dense",tile:"☰",bg:"#3c403e",p:"Commands"},
+ {id:"cmd:settings",t:"Settings",s:"",tile:"⚙",bg:"linear-gradient(180deg,#5a5f5c,#3c403e)",p:"Commands"}];
+let density="airy", hintRetired=false, rows=[], selId=null, menuOpen=false;
+const $=id=>document.getElementById(id);
+function icon(r){return r.img?`<img src="${r.img}" alt="">`:
+  `<span class="tile" style="background:${r.bg||"#3c403e"};width:30px;height:30px;border-radius:8px;font-size:14px">${r.tile||"•"}</span>`}
+function query(q){
+  q=q.trim().toLowerCase(); rows=[];
+  if(!q){renderEmpty();return}
+  if(q==="2 x 2")rows.push({id:"calc",t:"4",s:"2 x 2",tile:"=",bg:"linear-gradient(180deg,#b07a3f,#8a5c2c)",p:"Calculator",primary:"Copy Result"});
+  if(q.endsWith("in spanish"))rows.push({id:"translate",t:"gracias",s:"thank you in Spanish (offline)",tile:"あ",bg:"linear-gradient(180deg,#4f6d8a,#38506a)",p:"Translate",primary:"Copy Translation"});
+  for(const r of [...APPS,...CMDS])if(r.t.toLowerCase().includes(q)||q.split(" ").some(w=>w&&r.t.toLowerCase().startsWith(w)))rows.push(r);
+  selId=rows[0]?.id??null; renderRows();
+}
+function renderEmpty(){
+  $("body").innerHTML=`<div class="section">Favorites</div><div class="favs">`+
+    FAVS.map((f,i)=>`<div class="fav ${i===0?"sel":""}">${f.img?`<img src="${f.img}" alt="">`:
+      `<span class="tile" style="background:${f.bg}">${f.tile}</span>`}<span>${f.t}</span></div>`).join("")+
+    `</div>`;
+  $("src").textContent="Matcha";$("primary").innerHTML="Open <kbd>↵</kbd>";
+  updateHint();
+}
+function renderRows(){
+  $("body").innerHTML=`<div class="rows">`+rows.map(r=>
+    `<div class="row ${density} ${r.id===selId?"sel":""}">${icon(r)}
+     <div><div class="t">${r.t}</div><div class="s">${r.s||""}</div></div></div>`).join("")+
+    (rows.length?"":`<div class="row airy"><div class="t" style="color:rgba(242,240,234,.5)">No results</div></div>`)+`</div>`;
+  const sel=rows.find(r=>r.id===selId);
+  $("src").textContent=sel?sel.p:"Matcha";
+  $("primary").innerHTML=(sel?.primary||"Open")+" <kbd>↵</kbd>";
+  updateHint();
+}
+function updateHint(){
+  $("hint").style.display=(!hintRetired&&!$("q").value.trim()&&!menuOpen)?"":"none";
+}
+function renderMenu(){
+  const sel=rows.find(r=>r.id===selId);
+  const items=[sel?.primary||"Open","Add to Favorites","Reveal in Files","Copy Name",null,
+    "Clipboard History",`Switch to ${density==="airy"?"Dense":"Airy"} Density`,"Settings"];
+  $("menu").innerHTML=items.map((a,i)=>a===null?`<div class="sep"></div>`:
+    `<div class="mi ${i===0?"sel":""}"><span>${a}</span>${i===0?"<kbd>↵</kbd>":""}</div>`).join("");
+  $("menu").classList.toggle("open",menuOpen); updateHint();
+}
+$("q").addEventListener("input",e=>query(e.target.value));
+document.addEventListener("keydown",e=>{
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){e.preventDefault();
+    menuOpen=!menuOpen; if(menuOpen)hintRetired=true; renderMenu(); return}
+  if(e.key==="Escape"&&menuOpen){menuOpen=false;renderMenu();return}
+  if(e.key==="ArrowDown"||e.key==="ArrowUp"){e.preventDefault();
+    const i=rows.findIndex(r=>r.id===selId);
+    const n=(i+(e.key==="ArrowDown"?1:-1)+rows.length)%rows.length;
+    if(rows[n]){selId=rows[n].id;renderRows()}}
+});
+$("densityBtn").onclick=()=>{density=density==="airy"?"dense":"airy";
+  $("densityBtn").textContent="Density: "+(density==="airy"?"Airy":"Dense");
+  if($("q").value.trim())renderRows()};
+$("asyncBtn").onclick=()=>{
+  if(!rows.length){$("q").value="libre";query("libre")}
+  rows.unshift({id:"file:libre-notes",t:"libre-notes.md",s:"/home/bry/notes",tile:"≡",bg:"#3c403e",p:"Files"});
+  renderRows(); /* selId untouched: selection does not jump */};
+$("resetBtn").onclick=()=>{hintRetired=false;updateHint()};
+renderEmpty();
+</script></body></html>
