@@ -1,0 +1,11 @@
+[package]
+name = "surfaces-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Matcha Shell desktop surfaces: control center, notifications, calendar, sound, overview models"
+
+# std-only by design: no dependencies. Rendering (wgpu) and IPC live in
+# shell-renderer / daemon; this crate is state machines + layout geometry
+# that any renderer can consume and tests can pin down.
+[dependencies]

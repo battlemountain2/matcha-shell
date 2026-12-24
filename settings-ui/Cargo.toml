@@ -1,0 +1,15 @@
+[package]
+name = "matcha-settings-ui"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Matcha Settings window model, wallpaper picker, and lock screen (std-only, dark first)"
+
+# Std-only: the only dependency is the in-repo token crate, itself zero-dep.
+# No GTK/Wayland yet; the window, picker, and lock screen are pure models
+# plus an HTML proof renderer driven by the same data the tests cover.
+[dependencies]
+matcha-theme = { path = "../crates/matcha-theme" }
+
+[profile.release]
+opt-level = 2

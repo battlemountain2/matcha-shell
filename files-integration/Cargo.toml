@@ -1,0 +1,7 @@
+[package]
+name = "matcha-files-integration"
+version = "0.1.0"
+edition = "2021"
+description = "Matcha Shell desktop surfaces piece 4: Hermes Files launch, Quick Look, LocalSend share, and daemon verb registry models. Std only, no real launch."
+
+[dependencies]

@@ -1,0 +1,136 @@
+//! Read-only real data, guarded: every probe returns Option and treats
+//! missing hardware/tools as "unknown", never as an error the UI shows.
+//! Nothing here writes sysfs, runs a setter, or touches the network.
+
+use std::path::Path;
+use std::process::Command;
+
+use crate::sound::{parse_pactl_list, Direction, SoundPanel};
+
+fn read_trim(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+/// Backlight brightness 0..=1 from the first /sys/class/backlight device.
+pub fn brightness() -> Option<f32> {
+    brightness_in(Path::new("/sys/class/backlight"))
+}
+
+pub fn brightness_in(root: &Path) -> Option<f32> {
+    let entries = std::fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let cur: f32 = read_trim(&dir.join("brightness"))?.parse().ok()?;
+        let max: f32 = read_trim(&dir.join("max_brightness"))?.parse().ok()?;
+        if max > 0.0 {
+            return Some((cur / max).clamp(0.0, 1.0));
+        }
+    }
+    None
+}
+
+/// Battery charge 0..=1 from /sys/class/power_supply (first Battery type).
+pub fn battery() -> Option<f32> {
+    let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if read_trim(&dir.join("type")).as_deref() == Some("Battery") {
+            let pct: f32 = read_trim(&dir.join("capacity"))?.parse().ok()?;
+            return Some((pct / 100.0).clamp(0.0, 1.0));
+        }
+    }
+    None
+}
+
+/// True if any wireless interface exists and is up; None if no wireless
+/// hardware (desktop on ethernet: Wi-Fi tile shows off, not an error).
+pub fn wifi_up() -> Option<bool> {
+    wifi_up_in(Path::new("/sys/class/net"))
+}
+
+pub fn wifi_up_in(root: &Path) -> Option<bool> {
+    let mut found_wireless = false;
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let dir = entry.path();
+        if dir.join("wireless").exists() || dir.join("phy80211").exists() {
+            found_wireless = true;
+            if read_trim(&dir.join("operstate")).as_deref() == Some("up") {
+                return Some(true);
+            }
+        }
+    }
+    if found_wireless { Some(false) } else { None }
+}
+
+fn pactl(args: &[&str]) -> Option<String> {
+    // Guarded: missing pactl (no Pulse/PipeWire-pulse) is just None.
+    let out = Command::new("pactl").args(args).output().ok()?;
+    if out.status.success() {
+        String::from_utf8(out.stdout).ok()
+    } else {
+        None
+    }
+}
+
+/// Live sound panel from pactl, or None when pactl/PipeWire is absent.
+/// Monitor sources are filtered out of inputs.
+pub fn sound_panel() -> Option<SoundPanel> {
+    let default_sink = pactl(&["get-default-sink"]).unwrap_or_default();
+    let default_source = pactl(&["get-default-source"]).unwrap_or_default();
+    let sinks = pactl(&["list", "sinks"])?;
+    let sources = pactl(&["list", "sources"]).unwrap_or_default();
+    let outputs = parse_pactl_list(&sinks, Direction::Output, default_sink.trim());
+    let inputs = parse_pactl_list(&sources, Direction::Input, default_source.trim())
+        .into_iter()
+        .filter(|d| !crate::sound::is_monitor(d))
+        .collect();
+    Some(SoundPanel { outputs, inputs })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn tempdir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("surfaces-core-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn brightness_from_sysfs_fixture() {
+        let root = tempdir("backlight");
+        let dev = root.join("intel_backlight");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(dev.join("brightness"), "720\n").unwrap();
+        fs::write(dev.join("max_brightness"), "1000\n").unwrap();
+        assert_eq!(brightness_in(&root), Some(0.72));
+        assert_eq!(brightness_in(&root.join("missing")), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wifi_detection_fixture() {
+        let root = tempdir("net");
+        fs::create_dir_all(root.join("eth0")).unwrap();
+        assert_eq!(wifi_up_in(&root), None, "ethernet-only: unknown, not off");
+        let wlan = root.join("wlan0");
+        fs::create_dir_all(wlan.join("wireless")).unwrap();
+        fs::write(wlan.join("operstate"), "down\n").unwrap();
+        assert_eq!(wifi_up_in(&root), Some(false));
+        fs::write(wlan.join("operstate"), "up\n").unwrap();
+        assert_eq!(wifi_up_in(&root), Some(true));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probes_never_panic_on_this_machine() {
+        // Whatever the VM has, these return Option without panicking.
+        let _ = brightness();
+        let _ = battery();
+        let _ = wifi_up();
+        let _ = sound_panel();
+    }
+}

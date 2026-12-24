@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Matcha Files — Share via LocalSend</title>
+<style>
+  @font-face {
+    font-family: 'Geist';
+    src: url('file:///home/hatch/workspace/daymark-phase1/node_modules/next/dist/next-devtools/server/font/geist-latin.woff2') format('woff2');
+    font-weight: 100 900;
+  }
+  :root {
+    --font: 'Geist', 'Noto Sans', sans-serif;
+    --mono: 'Maple Mono', 'DejaVu Sans Mono', monospace;
+    --text: #f2efe9;
+    --secondary: #b8b3a8;
+    --muted: #a49f95;
+    --accent: #8fb573;
+    --hairline: rgba(255,255,255,.08);
+    --edge: rgba(255,255,255,.14);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 2400px; height: 1500px; overflow: hidden; font-family: var(--font); color: var(--text); }
+  body {
+    background:
+      radial-gradient(1300px 900px at 12% 8%, rgba(110,140,105,.40), rgba(70,90,70,.14) 46%, transparent 72%),
+      radial-gradient(1200px 900px at 92% 96%, rgba(96,78,104,.38), rgba(64,54,78,.14) 48%, transparent 74%),
+      linear-gradient(155deg, #232b26 0%, #1d2126 52%, #241f2a 100%);
+  }
+  .topo { position: absolute; inset: 0; opacity: .16; }
+
+  /* ---------- Files window ---------- */
+  .window { filter: brightness(.62) saturate(.85);
+    position: absolute; left: 260px; top: 150px; width: 1880px; height: 1200px;
+    border-radius: 32px; overflow: hidden; display: flex;
+    border: 1px solid var(--edge);
+    box-shadow: 0 60px 140px rgba(0,0,0,.55), 0 18px 44px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.16);
+  }
+  /* Glass sidebar: 0.62 over blurred wallpaper */
+  .sidebar {
+    width: 460px; flex: none; padding: 40px 28px;
+    background: rgba(34,37,43,.62);
+    backdrop-filter: blur(52px) saturate(1.25);
+    border-right: 1px solid var(--hairline);
+  }
+  .lights { display: flex; gap: 16px; margin: 4px 0 52px 12px; }
+  .light { width: 26px; height: 26px; border-radius: 50%; box-shadow: inset 0 1px 1px rgba(255,255,255,.45), 0 1px 3px rgba(0,0,0,.4); }
+  .light.r { background: #e0655f; } .light.y { background: #e0b45c; } .light.g { background: #6fae6a; }
+  .section { font-size: 22px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 40px 16px 14px; }
+  .section:first-of-type { margin-top: 0; }
+  .side-row {
+    display: flex; align-items: center; gap: 20px; height: 64px; padding: 0 16px;
+    border-radius: 16px; font-size: 27px; font-weight: 500; color: var(--text);
+  }
+  .side-row.selected {
+    background: rgba(255,255,255,.10);
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.10), inset 0 1px 0 rgba(255,255,255,.12);
+  }
+  .side-row svg { flex: none; }
+
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  /* Glass header: 0.88 */
+  .header {
+    height: 104px; flex: none; display: flex; align-items: center; gap: 28px; padding: 0 40px;
+    background: rgba(38,40,46,.88);
+    backdrop-filter: blur(52px) saturate(1.25);
+    border-bottom: 1px solid var(--hairline);
+  }
+  .nav { display: flex; gap: 10px; color: var(--muted); }
+  .header h1 { font-size: 34px; font-weight: 600; letter-spacing: -.01em; }
+  .spacer { flex: 1; }
+  .segmented {
+    display: flex; padding: 5px; border-radius: 999px;
+    background: rgba(255,255,255,.06); box-shadow: inset 0 0 0 1px var(--hairline);
+    font-size: 24px; font-weight: 500; color: var(--secondary);
+  }
+  .segmented span { padding: 9px 26px; border-radius: 999px; }
+  .segmented .active {
+    background: rgba(255,255,255,.13); color: var(--text);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.16), 0 2px 8px rgba(0,0,0,.30);
+  }
+  .search {
+    width: 340px; height: 56px; border-radius: 16px; display: flex; align-items: center; gap: 14px;
+    padding: 0 20px; background: rgba(255,255,255,.06); box-shadow: inset 0 0 0 1px var(--hairline);
+    color: var(--muted); font-size: 25px;
+  }
+
+  /* Opaque list */
+  .list { flex: 1; background: #202228; padding: 18px 28px; }
+  .cols, .row { display: grid; grid-template-columns: 1fr 340px 180px; align-items: center; padding: 0 20px; }
+  .cols { height: 52px; font-size: 23px; font-weight: 500; color: var(--muted); border-bottom: 1px solid var(--hairline); }
+  .cols .num, .row .num { text-align: right; }
+  .row { height: 66px; border-radius: 14px; font-size: 27px; }
+  .row .name { display: flex; align-items: center; gap: 20px; font-weight: 500; white-space: nowrap; }
+  .row .date { color: var(--secondary); font-size: 25px; }
+  .row .size { color: var(--secondary); font-family: var(--mono); font-size: 24px; }
+  .row.selected {
+    background: rgba(143,181,115,.20);
+    box-shadow: inset 0 0 0 1px rgba(143,181,115,.38);
+  }
+
+  /* ---------- Quick Look panel ---------- */
+  .quicklook {
+    position: absolute; left: 760px; top: 300px; width: 1180px;
+    border-radius: 48px; overflow: hidden;
+    background: rgba(30,32,38,.88);
+    backdrop-filter: blur(52px) saturate(1.25);
+    border: 1px solid var(--edge);
+    box-shadow: 0 70px 160px rgba(0,0,0,.62), 0 22px 54px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.18);
+  }
+  .preview { height: 620px; }
+  .preview svg { display: block; width: 100%; height: 100%; }
+  .ql-body { padding: 36px 44px 40px; }
+  .ql-name { font-size: 34px; font-weight: 600; letter-spacing: -.01em; }
+  .ql-meta { margin-top: 8px; font-size: 25px; color: var(--secondary); }
+  .ql-meta .mono { font-family: var(--mono); font-size: 24px; }
+  .ql-footer { margin-top: 36px; display: flex; align-items: center; gap: 18px; }
+  .btn {
+    height: 64px; padding: 0 34px; border-radius: 16px; display: flex; align-items: center; gap: 12px;
+    font-size: 26px; font-weight: 500; white-space: nowrap;
+  }
+  .btn.primary {
+    background: linear-gradient(180deg, #9cc284, #7fa568); color: #17220f; font-weight: 600;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 6px 18px rgba(0,0,0,.35);
+  }
+  .btn.quiet {
+    background: rgba(255,255,255,.07); color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--hairline), inset 0 1px 0 rgba(255,255,255,.10);
+  }
+  .actions-hint { margin-left: auto; display: flex; align-items: center; gap: 14px; color: var(--muted); font-size: 24px; font-weight: 500; }
+  .key {
+    font-family: var(--mono); font-size: 22px; color: var(--secondary);
+    padding: 6px 14px; border-radius: 10px; background: rgba(255,255,255,.07);
+    box-shadow: inset 0 0 0 1px var(--hairline), 0 2px 0 rgba(0,0,0,.35);
+  }
+
+  /* Convert popover, anchored above its button */
+  .popover {
+    position: absolute; left: 1212px; top: 892px; width: 420px; padding: 14px;
+    border-radius: 28px; background: rgba(38,40,47,.92);
+    backdrop-filter: blur(52px) saturate(1.25);
+    border: 1px solid var(--edge);
+    box-shadow: 0 40px 90px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.16);
+  }
+  .pop-row {
+    display: flex; align-items: baseline; gap: 16px; padding: 16px 20px; border-radius: 16px;
+    font-size: 26px; font-weight: 500;
+  }
+  .pop-row .note { margin-left: auto; font-size: 23px; color: var(--muted); }
+  .pop-row.hover { background: rgba(255,255,255,.09); box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); }
+
+  /* ---------- Share sheet ---------- */
+  .sheet {
+    position: absolute; left: 740px; top: 420px; width: 920px;
+    border-radius: 48px; padding: 48px 52px 44px;
+    background: rgba(30,32,38,.88);
+    backdrop-filter: blur(52px) saturate(1.25);
+    border: 1px solid var(--edge);
+    box-shadow: 0 70px 160px rgba(0,0,0,.62), 0 22px 54px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.18);
+  }
+  .sheet-title { font-size: 36px; font-weight: 600; letter-spacing: -.01em; }
+  .sheet-file {
+    display: flex; align-items: center; gap: 24px; margin-top: 36px;
+    padding: 26px 28px; border-radius: 24px;
+    background: rgba(255,255,255,.05); box-shadow: inset 0 0 0 1px var(--hairline);
+  }
+  .sheet-file-name { font-size: 28px; font-weight: 500; }
+  .sheet-file-meta { margin-top: 5px; font-size: 24px; color: var(--secondary); }
+  .device {
+    display: flex; align-items: center; gap: 24px; margin-top: 18px;
+    padding: 24px 28px; border-radius: 24px;
+  }
+  .device.selected {
+    background: rgba(255,255,255,.09);
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.10), inset 0 1px 0 rgba(255,255,255,.12);
+  }
+  .device-name { font-size: 28px; font-weight: 500; }
+  .device-meta { margin-top: 5px; font-size: 24px; color: var(--secondary); }
+  .device .check { margin-left: auto; }
+  .sheet-footer { margin-top: 36px; display: flex; justify-content: flex-end; gap: 18px; }
+</style>
+</head>
+<body>
+<svg class="topo" viewBox="0 0 2400 1500" preserveAspectRatio="none" fill="none" stroke="#cfe0c8" stroke-width="2">
+  <path d="M-100 1180 C 420 980, 760 1280, 1280 1080 S 2100 860, 2520 1020"/>
+  <path d="M-100 1280 C 460 1080, 820 1380, 1340 1180 S 2140 960, 2520 1120"/>
+  <path d="M-100 1380 C 500 1180, 880 1480, 1400 1280 S 2180 1060, 2520 1220"/>
+  <path d="M-100 300 C 500 140, 900 420, 1460 260 S 2160 60, 2520 200"/>
+  <path d="M-100 410 C 520 250, 940 530, 1500 370 S 2200 170, 2520 310"/>
+</svg>
+
+<div class="window">
+  <aside class="sidebar">
+    <div class="lights"><div class="light r"></div><div class="light y"></div><div class="light g"></div></div>
+    <div class="section">Favorites</div>
+    <div class="side-row">
+      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#9db89a" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11.5 12 4l8 7.5"/><path d="M6.5 10v9.5h11V10"/></svg>
+      Home
+    </div>
+    <div class="side-row">
+      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#c9a86a" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2.5 3h6.5a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
+      Pictures
+    </div>
+    <div class="side-row selected">
+      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#8fb573" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2.5 3h6.5a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
+      GIS
+    </div>
+    <div class="side-row">
+      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#b57a8f" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18.5V6l10-2v12.5"/><circle cx="6.5" cy="18.5" r="2.5"/><circle cx="16.5" cy="16.5" r="2.5"/></svg>
+      Music
+    </div>
+    <div class="side-row">
+      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#7d8ca3" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2.5 3h6.5a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
+      School
+    </div>
+    <div class="section">Locations</div>
+    <div class="side-row">
+      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#8a8d94" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="12" rx="2"/><path d="M9.5 20.5h5"/></svg>
+      matcha
+    </div>
+    <div class="side-row">
+      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#8a8d94" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5h15"/><path d="M9.5 6V4.5h5V6"/><path d="M6.5 6.5l1 13h9l1-13"/><path d="M10 10.5v5.5M14 10.5v5.5"/></svg>
+      Trash
+    </div>
+  </aside>
+
+  <section class="main">
+    <header class="header">
+      <div class="nav">
+        <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 5.5 8 12l6.5 6.5"/></svg>
+        <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity=".45"><path d="M9.5 5.5 16 12l-6.5 6.5"/></svg>
+      </div>
+      <h1>GIS</h1>
+      <div class="spacer"></div>
+      <div class="segmented"><span class="active">Details</span><span>Gallery</span><span>Columns</span></div>
+      <div class="search">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+        Search
+      </div>
+    </header>
+
+    <div class="list">
+      <div class="cols"><span>Name</span><span>Date Modified</span><span class="num">Size</span></div>
+      <div class="row"><span class="name">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#c9a86a" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2.5 3h6.5a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
+        rasters</span><span class="date">Dec 22, 2026</span><span class="size num">—</span></div>
+      <div class="row"><span class="name">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#9db89a" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="m4.5 17.5 5-4.5 3.5 3 3-2.5 3.5 4"/></svg>
+        rio-grande-dem.tif</span><span class="date">Dec 21, 2026</span><span class="size num">4.2 MB</span></div>
+      <div class="row"><span class="name">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#9db89a" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="m4.5 17.5 5-4.5 3.5 3 3-2.5 3.5 4"/></svg>
+        sandia-hillshade.png</span><span class="date">Dec 18, 2026</span><span class="size num">8.7 MB</span></div>
+      <div class="row"><span class="name">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#7d8ca3" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3.5h7l4 4v13H7z"/><path d="M14 3.5v4h4"/></svg>
+        field-notes.pdf</span><span class="date">Dec 15, 2026</span><span class="size num">1.1 MB</span></div>
+      <div class="row"><span class="name">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#b57a8f" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18.5V6l10-2v12.5"/><circle cx="6.5" cy="18.5" r="2.5"/><circle cx="16.5" cy="16.5" r="2.5"/></svg>
+        transect-audio.flac</span><span class="date">Dec 12, 2026</span><span class="size num">28.4 MB</span></div>
+      <div class="row selected"><span class="name">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#8fb573" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-6.5-5.6-6.5-10.5a6.5 6.5 0 0 1 13 0C18.5 15.4 12 21 12 21z"/><circle cx="12" cy="10.5" r="2.3"/></svg>
+        survey-points.geojson</span><span class="date">Dec 10, 2026</span><span class="size num">4.2 MB</span></div>
+      <div class="row"><span class="name">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#9db89a" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="m4.5 17.5 5-4.5 3.5 3 3-2.5 3.5 4"/></svg>
+        aerial-survey-04.tif</span><span class="date">Dec 9, 2026</span><span class="size num">6.3 MB</span></div>
+      <div class="row"><span class="name">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#c9a86a" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2.5 3h6.5a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
+        shapefiles</span><span class="date">Dec 5, 2026</span><span class="size num">—</span></div>
+      <div class="row"><span class="name">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#8a8d94" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4.5h14v15H5z"/><path d="M12 4.5v3M12 10v3M12 15.5v3"/></svg>
+        lidar-2025.zip</span><span class="date">Nov 28, 2026</span><span class="size num">212 MB</span></div>
+    </div>
+  </section>
+</div>
+
+<!-- Share sheet: LocalSend, local network only -->
+<div class="sheet">
+  <div class="sheet-title">Share via LocalSend</div>
+  <div class="sheet-file">
+    <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#8fb573" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-6.5-5.6-6.5-10.5a6.5 6.5 0 0 1 13 0C18.5 15.4 12 21 12 21z"/><circle cx="12" cy="10.5" r="2.3"/></svg>
+    <div>
+      <div class="sheet-file-name">survey-points.geojson</div>
+      <div class="sheet-file-meta">1 file · 4.2 MB</div>
+    </div>
+  </div>
+  <div class="device selected">
+    <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#b8b3a8" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="11" rx="2"/><path d="M2.5 19.5h19"/></svg>
+    <div>
+      <div class="device-name">mocha</div>
+      <div class="device-meta">MacBook Pro</div>
+    </div>
+    <svg class="check" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#8fb573" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>
+  </div>
+  <div class="device">
+    <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#b8b3a8" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M10.5 5h3"/></svg>
+    <div>
+      <div class="device-name">iPhone</div>
+      <div class="device-meta">Phone</div>
+    </div>
+  </div>
+  <div class="sheet-footer">
+    <div class="btn quiet">Cancel</div>
+    <div class="btn primary">Send to mocha</div>
+  </div>
+</div>
+</body>
+</html>
