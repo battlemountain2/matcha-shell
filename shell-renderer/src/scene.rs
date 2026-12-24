@@ -9,12 +9,25 @@ use std::path::PathBuf;
 
 pub const BAR_H: f32 = 32.0;
 pub const DOCK_ICON: f32 = 48.0;
-pub const DOCK_GAP: f32 = 8.0;
-pub const DOCK_PAD: f32 = 12.0;
-pub const DOCK_SLAB_H: f32 = DOCK_ICON + 2.0 * DOCK_PAD; // 72
-/// Transparent headroom above the slab so a 1.4x icon (67.2) + shadow
-/// never clips. Input/blur regions exclude it (click-through, clear).
-pub const DOCK_HEADROOM: f32 = 28.0;
+/// Rest gap between icon boxes (Astra 2026-12-24: 8 was cramped and
+/// fixed centers overlapped 8.6px at peak; neighbor-push keeps this
+/// exact gap between scaled boxes at every magnification).
+pub const DOCK_GAP: f32 = 12.0;
+pub const DOCK_PAD: f32 = 16.0;
+pub const DOCK_PAD_TOP: f32 = 12.0;
+/// Bottom dot zone under the icon baseline.
+pub const DOCK_DOT_ZONE: f32 = 14.0;
+pub const DOCK_SLAB_H: f32 = DOCK_PAD_TOP + DOCK_ICON + DOCK_DOT_ZONE; // 74
+/// Transparent headroom above the slab: peak icon rises 19.2 above its
+/// rest top, tooltip (24 + 10 gap) sits above that, never clips.
+/// Input/blur regions exclude it except the hovered icon/tooltip.
+pub const DOCK_HEADROOM: f32 = 46.0;
+/// Separator total width between boxes: 12 | 1 | 12 (replaces the gap).
+pub const DOCK_SEP_W: f32 = 25.0;
+/// Extra surface width reserved for magnification growth so neighbor-
+/// push never resizes the layer surface per pointer frame. Peak growth
+/// sum is ~48px at center; 56 covers ends + rounding.
+pub const DOCK_GROWTH_RESERVE: f32 = 56.0;
 pub const DOCK_BOTTOM_MARGIN: f32 = 10.0;
 pub const LAUNCHER_W: f32 = 880.0;
 pub const LAUNCHER_H: f32 = 560.0;
@@ -206,7 +219,11 @@ pub fn trash_tooltip(items: u64, bytes: u64) -> String {
 /// Proof dock set: Breeze icons for existing apps (stand-ins for the real
 /// app icons on matcha), owned icons for shell surfaces.
 pub fn proof_dock_apps() -> Vec<DockApp> {
-    let app = |name: &str, icon: PathBuf, running| DockApp::new(name, icon, running);
+    let app = |name: &str, icon: PathBuf, running| {
+        let mut d = DockApp::new(name, icon, running);
+        d.tooltip = Some(name.to_string());
+        d
+    };
     vec![
         app("Launcher", owned_icon("launcher.svg"), false),
         app("Files", breeze_icon("apps/48/system-file-manager.svg"), true),
@@ -227,54 +244,103 @@ pub fn proof_dock_apps() -> Vec<DockApp> {
     ]
 }
 
-/// Dock: fixed slab, icons grow in place (centers at rest, peak 1.4),
-/// overflow into headroom. Hidden = 2px trigger strip surface only.
-/// Smart auto-hide exclusive zone 0; pinned 82. Icons rasterize at
-/// ceil(48 * scale * 1.4) once (headroom), whatever the animation does.
-pub fn dock(apps: &[DockApp], pointer_x: Option<f32>, visible: bool, pinned: bool, solid: bool) -> Surface {
+/// One laid-out dock slot: icon center/size in surface coords.
+#[derive(Clone, Copy, Debug)]
+pub struct DockSlot {
+    pub cx: f32,
+    pub size: f32,
+    pub sep_x: Option<f32>,
+}
+
+/// Rest slab width (no magnification).
+pub fn dock_rest_width(apps: &[DockApp]) -> f32 {
     let n = apps.len().max(1) as f32;
     let seps = apps.iter().filter(|a| a.separator_before).count() as f32;
-    let slab_w = n * DOCK_ICON + (n - 1.0) * DOCK_GAP + 2.0 * DOCK_PAD + seps * 17.0;
+    n * DOCK_ICON + (n - 1.0) * DOCK_GAP + 2.0 * DOCK_PAD
+        + seps * (DOCK_SEP_W - DOCK_GAP)
+}
+/// Fixed layer-surface width: rest + growth reserve. The slab grows
+/// symmetrically inside it; the surface never resizes on hover.
+pub fn dock_width(apps: &[DockApp]) -> f32 {
+    dock_rest_width(apps) + DOCK_GROWTH_RESERVE
+}
+
+/// Neighbor-push layout: scale from distance to REST centers (no
+/// feedback jitter), then cumulative positions keep exactly DOCK_GAP
+/// between scaled boxes. Slab centered in the fixed surface.
+pub fn dock_layout(apps: &[DockApp], pointer_x: Option<f32>) -> (Rect, Vec<DockSlot>) {
+    let surf_w = dock_width(apps);
+    let rest_w = dock_rest_width(apps);
+    // Rest centers in surface coords.
+    let mut rest_cx = Vec::with_capacity(apps.len());
+    let mut x = (surf_w - rest_w) / 2.0 + DOCK_PAD;
+    for app in apps {
+        if app.separator_before { x += DOCK_SEP_W - DOCK_GAP; }
+        rest_cx.push(x + DOCK_ICON / 2.0);
+        x += DOCK_ICON + DOCK_GAP;
+    }
+    let sizes: Vec<f32> = rest_cx.iter()
+        .map(|cx| DOCK_ICON * pointer_x.map_or(1.0, |px| dock_scale((px - cx).abs())))
+        .collect();
+    let growth: f32 = sizes.iter().map(|s| s - DOCK_ICON).sum();
+    let slab_w = rest_w + growth;
+    let slab = Rect::new((surf_w - slab_w) / 2.0, DOCK_HEADROOM, slab_w, DOCK_SLAB_H);
+    let mut slots = Vec::with_capacity(apps.len());
+    let mut x = slab.x + DOCK_PAD;
+    for (i, app) in apps.iter().enumerate() {
+        let mut sep_x = None;
+        if app.separator_before {
+            sep_x = Some(x - DOCK_GAP + 12.0);
+            x += DOCK_SEP_W - DOCK_GAP;
+        }
+        let size = sizes[i];
+        slots.push(DockSlot { cx: x + size / 2.0, size, sep_x });
+        x += size + DOCK_GAP;
+    }
+    (slab, slots)
+}
+
+/// Dock: neighbor-push magnification (peak 1.4), slab grows inside a
+/// fixed surface, overflow into headroom. Hidden = 2px trigger strip.
+/// Smart auto-hide exclusive zone 0; pinned 84. Icons rasterize at
+/// ceil(48 * scale * 1.4) once (headroom), whatever the animation does.
+pub fn dock(apps: &[DockApp], pointer_x: Option<f32>, visible: bool, pinned: bool, solid: bool) -> Surface {
+    let surf_w = dock_width(apps);
     if !visible {
         return Surface {
-            logical_size: (slab_w, 2.0),
-            input_regions: vec![Rect::new(0.0, 0.0, slab_w, 2.0)],
+            logical_size: (surf_w, 2.0),
+            input_regions: vec![Rect::new(0.0, 0.0, surf_w, 2.0)],
             exclusive_zone: 0,
             ..Default::default()
         };
     }
     let surf_h = DOCK_HEADROOM + DOCK_SLAB_H;
-    let slab = Rect::new(0.0, DOCK_HEADROOM, slab_w, DOCK_SLAB_H);
+    let (slab, slots) = dock_layout(apps, pointer_x);
     let mut s = Surface {
-        logical_size: (slab_w, surf_h),
+        logical_size: (surf_w, surf_h),
         exclusive_zone: if pinned { (DOCK_SLAB_H + DOCK_BOTTOM_MARGIN) as i32 } else { 0 },
         input_regions: vec![slab],
         ..Default::default()
     };
     if !solid { s.blur_regions.push(slab.inset(2.0)); }
-    s.quads.push(Quad::new(slab, DARK.radius_dock, glass_color(solid), QuadKind::Glass));
-    let base_y = DOCK_HEADROOM + DOCK_PAD + DOCK_ICON;
-    let mut slot_x = DOCK_PAD;
-    for app in apps.iter() {
-        if app.separator_before {
+    s.quads.push(Quad::new(slab, 22.0, glass_color(solid), QuadKind::Glass));
+    let base_y = DOCK_HEADROOM + DOCK_PAD_TOP + DOCK_ICON;
+    for (app, slot) in apps.iter().zip(&slots) {
+        if let Some(sep_x) = slot.sep_x {
             s.quads.push(Quad::new(
-                Rect::new(slot_x + 8.0, DOCK_HEADROOM + 14.0, 1.0, DOCK_SLAB_H - 28.0),
+                Rect::new(sep_x, DOCK_HEADROOM + 20.0, 1.0, 34.0),
                 0.5, edge_color().with_alpha(0.5), QuadKind::Hairline));
-            slot_x += 17.0;
         }
-        let cx = slot_x + DOCK_ICON / 2.0;
-        slot_x += DOCK_ICON + DOCK_GAP;
-        let scale = pointer_x.map_or(1.0, |px| dock_scale((px - cx).abs()));
-        let size = DOCK_ICON * scale;
+        let (cx, size) = (slot.cx, slot.size);
         let icon = Rect::new(cx - size / 2.0, base_y - size, size, size);
         // Raster key uses the rest size + 1.4 headroom, not animated size:
         // one texture per (icon, display scale), stable through magnification.
         // Depth: alpha contact shadow under icon (renderer-side, artwork
-        // untouched), tighter/darker as magnification lifts the icon.
+        // untouched).
         let sh_w = size * 0.78;
         s.quads.push(Quad::new(
-            Rect::new(cx - sh_w / 2.0, base_y + 1.0, sh_w, 7.0),
-            3.5, Color::hex(0x000000, 0.22), QuadKind::Solid));
+            Rect::new(cx - sh_w / 2.0, base_y + 1.0, sh_w, 5.0),
+            2.5, Color::hex(0x000000, 0.14), QuadKind::Solid));
         let mut item = IconItem::new(icon, app.icon.clone()).headroom(1.4);
         item.raster_logical = DOCK_ICON;
         s.icons.push(item);
@@ -289,9 +355,11 @@ pub fn dock(apps: &[DockApp], pointer_x: Option<f32>, visible: bool, pinned: boo
         }
         if let Some(badge) = app.badge.filter(|b| *b > 0) {
             let label = if badge > 99 { "99+".to_string() } else { badge.to_string() };
-            let bw = 18.0 + (label.len() as f32 - 1.0) * 7.0;
-            let bx = cx + size / 2.0 - bw + 4.0;
-            let by = (base_y - size - 4.0).max(0.0);
+            let bw = (18.0 + (label.len() as f32 - 1.0) * 7.0).max(18.0);
+            // Fixed size, anchored right edge +3 / top -3 of scaled icon;
+            // neighbor-push guarantees clearance, no occlusion.
+            let bx = cx + size / 2.0 + 3.0 - bw;
+            let by = (base_y - size - 3.0).max(0.0);
             s.quads.push(Quad::new(Rect::new(bx, by, bw, 18.0), 9.0,
                                    Color::hex(0xd8d98a, 1.0), QuadKind::Solid));
             s.texts.push(TextItem::new(bx, by + 2.5, bw, &label, 11.0,
@@ -302,35 +370,33 @@ pub fn dock(apps: &[DockApp], pointer_x: Option<f32>, visible: bool, pinned: boo
             s.quads.push(Quad::new(Rect::new(cx - DOCK_ICON / 2.0, base_y + 4.0, w, 3.0), 1.5,
                                    Color::from_rgba(DARK.accent_sage), QuadKind::Solid));
         }
-        // Tooltip pill when pointer is over this icon (trash status etc).
+        // Tooltip pill 10px above the live scaled icon top, every app.
         if let (Some(px), Some(tip)) = (pointer_x, &app.tooltip) {
-            if (px - cx).abs() <= DOCK_ICON / 2.0 + 4.0 {
-                let tw = (tip.chars().count() as f32 * 7.2 + 24.0).max(72.0);
-                let tx = (cx - tw / 2.0).clamp(2.0, (slab_w - tw - 2.0).max(2.0));
-                s.quads.push(Quad::new(Rect::new(tx, 0.0, tw, 24.0), 8.0,
+            if (px - cx).abs() <= size / 2.0 + DOCK_GAP / 2.0 {
+                let tw = (tip.chars().count() as f32 * 7.2 + 20.0).max(44.0);
+                let tx = (cx - tw / 2.0).clamp(6.0, (surf_w - tw - 6.0).max(6.0));
+                let ty = (base_y - size - 34.0).max(2.0);
+                s.quads.push(Quad::new(Rect::new(tx, ty, tw, 24.0), 8.0,
                                        Color::hex(0x17181c, 0.92), QuadKind::Solid));
-                s.texts.push(TextItem::new(tx, 5.0, tw, tip, 12.0, primary()).center());
+                s.texts.push(TextItem::new(tx, ty + 5.0, tw, tip, 12.0, primary())
+                    .weight(500).center());
             }
         }
     }
     s
 }
 
-/// Dock hit test in surface-local logical px. Returns app index.
+/// Dock hit test in surface-local logical px, against the neighbor-
+/// push layout at the pointer position. Returns app index.
 pub fn dock_hit(apps: &[DockApp], x: f32, y: f32) -> Option<usize> {
-    if y < DOCK_HEADROOM { return None; }
-    let mut slot_x = DOCK_PAD;
-    for (i, app) in apps.iter().enumerate() {
-        if app.separator_before { slot_x += 17.0; }
-        if x >= slot_x - 4.0 && x < slot_x + DOCK_ICON + 4.0 { return Some(i); }
-        slot_x += DOCK_ICON + DOCK_GAP;
+    let (slab, slots) = dock_layout(apps, Some(x));
+    if y < DOCK_HEADROOM - 20.0 || y > slab.bottom() { return None; }
+    for (i, slot) in slots.iter().enumerate() {
+        if (x - slot.cx).abs() <= slot.size / 2.0 + DOCK_GAP / 2.0 {
+            return Some(i);
+        }
     }
     None
-}
-pub fn dock_width(apps: &[DockApp]) -> f32 {
-    let n = apps.len().max(1) as f32;
-    let seps = apps.iter().filter(|a| a.separator_before).count() as f32;
-    n * DOCK_ICON + (n - 1.0) * DOCK_GAP + 2.0 * DOCK_PAD + seps * 17.0
 }
 
 /// Icon texture size needed at max magnification + fractional scale:
@@ -555,16 +621,27 @@ mod tests {
     #[test]
     fn dock_magnification_peak_and_headroom() {
         let a = proof_dock_apps();
-        let cx = DOCK_PAD + DOCK_ICON / 2.0 + 3.0 * (DOCK_ICON + DOCK_GAP);
+        let cx = DOCK_GROWTH_RESERVE / 2.0 + DOCK_PAD + DOCK_ICON / 2.0 + 3.0 * (DOCK_ICON + DOCK_GAP);
         let s = dock(&a, Some(cx), true, false, false);
         assert_eq!(s.icons.len(), a.len());
         assert!((s.icons[3].rect.w - 67.2).abs() < 0.01, "peak {}", s.icons[3].rect.w);
         assert!(s.icons[3].rect.y >= 0.0, "peak icon must not clip surface top");
         assert!(s.icons[2].rect.w > 48.0 && s.icons[2].rect.w < s.icons[3].rect.w);
         assert_eq!(s.input_regions[0].y, DOCK_HEADROOM);
+        // Neighbor-push: scaled boxes never overlap, exact 12px gap
+        // (separator slot gets its wider 25px channel).
+        for w in s.icons.windows(2) {
+            let gap = w[1].rect.x - w[0].rect.right();
+            assert!(gap >= DOCK_GAP - 0.01, "icon gap {gap} must not overlap");
+        }
+        // Rest spacing: 48 icon, 12 gap, 16 pad (Brayan: too close).
+        let rest = dock(&a, None, true, false, false);
+        assert!((rest.icons[1].rect.x - rest.icons[0].rect.right() - 12.0).abs() < 0.01);
+        assert!((rest.input_regions[0].w - dock_rest_width(&a)).abs() < 0.01);
+        assert_eq!(rest.logical_size.0, dock_width(&a), "fixed surface, slab grows inside");
         assert!(s.blur_regions[0].y >= DOCK_HEADROOM);
         assert_eq!(s.exclusive_zone, 0, "smart auto-hide");
-        assert_eq!(dock(&a, None, true, true, false).exclusive_zone, 82, "pinned");
+        assert_eq!(dock(&a, None, true, true, false).exclusive_zone, 84, "pinned");
         // Every dock icon rasterizes at magnification size for its scale.
         for icon in &s.icons {
             assert_eq!(icon.headroom, 1.4);

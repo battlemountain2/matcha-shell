@@ -8,7 +8,7 @@ pub const BLUR_PANEL_PX: f32 = 52.0;
 pub const BLUR_SIDEBAR_PX: f32 = 44.0;
 pub const GLASS_SATURATE: f32 = 1.2;
 pub const DOCK_MAGNIFICATION_PEAK: f32 = 1.4;
-pub const DOCK_MAGNIFICATION_SIGMA_PX: f32 = 70.0;
+pub const DOCK_MAGNIFICATION_SIGMA_PX: f32 = 60.0;
 
 /// Dark palette colors the shell consumes, as (r, g, b).
 pub mod dark {

@@ -76,12 +76,12 @@ mod tests {
     fn magnification_peaks_at_locked_1_4() {
         assert!((dock_scale(0.0) - 1.4).abs() < 1e-6);
         assert!(dock_scale(0.0) > dock_scale(70.0));
-        assert!(dock_scale(70.0) > dock_scale(210.0));
+        assert!(dock_scale(60.0) > dock_scale(180.0));
         assert!((dock_scale(10_000.0) - 1.0).abs() < 0.001);
-        // Neighbors at one icon pitch (48px icon + 8px gap) still lift,
-        // but stay well under the peak.
-        let neighbor = dock_scale(56.0);
-        assert!(neighbor > 1.2 && neighbor < 1.35, "neighbor {neighbor}");
+        // Neighbors at one icon pitch (48px icon + 12px gap) still lift,
+        // but stay well under the peak (sigma 60, Astra 2026-12-24).
+        let neighbor = dock_scale(60.0);
+        assert!(neighbor > 1.2 && neighbor < 1.3, "neighbor {neighbor}");
     }
 }
 

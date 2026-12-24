@@ -17,3 +17,11 @@ wayland-client = "0.31"
 
 [profile.dev]
 debug = 0
+
+# Pixel loops must never run opt-level 0 in the test session (lag,
+# 2026-12-24): dev builds optimize the renderer, release is the ship
+# path for autostart on matcha.
+[profile.dev.package.matcha-render]
+opt-level = 3
+
+# No LTO: build time on matcha matters more than the last few %.
