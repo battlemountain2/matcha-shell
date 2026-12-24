@@ -31,6 +31,13 @@ pub const DOCK_GROWTH_RESERVE: f32 = 56.0;
 pub const DOCK_BOTTOM_MARGIN: f32 = 10.0;
 pub const LAUNCHER_W: f32 = 880.0;
 pub const LAUNCHER_H: f32 = 560.0;
+/// 4pt grid (symmetry audit 2026-12-24): every panel inset, gap and
+/// row pitch is a multiple of 4; left/right pads always equal.
+pub const GRID: f32 = 4.0;
+pub const PANEL_PAD: f32 = 16.0;
+pub const ROW_PAD: f32 = 12.0;
+pub const ROW_H: f32 = 44.0;
+pub const ROW_GAP: f32 = 2.0;
 
 /// Icon roots. On matcha these resolve through the icon theme / desktop
 /// entries; in the VM proof they point at the vendored Breeze 6.33 tree
@@ -485,14 +492,14 @@ pub fn launcher_live(
     let mut s = Surface { logical_size: (LAUNCHER_W, LAUNCHER_H), exclusive_zone: -1,
         input_regions: vec![panel], ..Default::default() };
     if !solid { s.blur_regions.push(panel.inset(3.0)); }
-    s.quads.push(Quad::new(panel, 26.0, glass_color(solid), QuadKind::Glass));
+    s.quads.push(Quad::new(panel, 24.0, glass_color(solid), QuadKind::Glass));
     // Search header directly on glass, Raycast rhythm, Matcha mark left
-    s.icons.push(IconItem::new(Rect::new(24.0, 25.0, 26.0, 26.0), owned_icon("launcher.svg")).headroom(2.0));
+    s.icons.push(IconItem::new(Rect::new(24.0, 22.0, 32.0, 32.0), owned_icon("launcher.svg")).headroom(2.0));
     if query.is_empty() {
-        s.quads.push(Quad::new(Rect::new(66.0, 26.0, 2.0, 24.0), 1.0, accent(), QuadKind::Solid));
-        s.texts.push(TextItem::new(76.0, 26.0, 700.0, "Search for apps or commands...", 20.0, secondary().with_alpha(0.8)));
+        s.quads.push(Quad::new(Rect::new(68.0, 26.0, 2.0, 24.0), 1.0, accent(), QuadKind::Solid));
+        s.texts.push(TextItem::new(76.0, 27.0, 700.0, "Search for apps or commands...", 20.0, secondary().with_alpha(0.8)));
     } else {
-        s.texts.push(TextItem::new(66.0, 26.0, 760.0, query, 20.0, primary()).weight(500));
+        s.texts.push(TextItem::new(68.0, 27.0, 760.0, query, 20.0, primary()).weight(500));
     }
     s.quads.push(Quad::new(Rect::new(0.0, 76.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
     let mut y = 88.0;
@@ -501,24 +508,24 @@ pub fn launcher_live(
         let widgets = [("51%", "CPU"), ("Today  24 Dec", "Christmas Eve · All day"),
                        ("16°", "Albuquerque · Clear"), ("▶  reziee", "This Open-Source...")];
         for (i, (big, small)) in widgets.iter().enumerate() {
-            let x = 16.0 + i as f32 * 216.0;
-            let card = Rect::new(x, y, 204.0, 68.0);
+            let x = 24.0 + i as f32 * 212.0;
+            let card = Rect::new(x, y, 196.0, 72.0);
             s.quads.push(Quad::new(card, 16.0, Color::hex(0xffffff, 0.04), QuadKind::Solid));
-            s.texts.push(TextItem::new(x + 16.0, y + 12.0, 172.0, big, if i == 1 { 14.0 } else { 22.0 }, primary()).weight(600));
-            s.texts.push(TextItem::new(x + 16.0, y + 46.0, 172.0, small, 12.0, secondary()));
+            s.texts.push(TextItem::new(x + 16.0, y + 14.0, 164.0, big, 17.0, primary()).weight(600));
+            s.texts.push(TextItem::new(x + 16.0, y + 48.0, 164.0, small, 12.0, secondary()));
             if i == 0 {
-                s.quads.push(Quad::new(Rect::new(x + 142.0, y + 18.0, 40.0, 40.0), 20.0, Color::hex(0xffffff, 0.10), QuadKind::Dot));
-                s.quads.push(Quad::new(Rect::new(x + 150.0, y + 26.0, 24.0, 24.0), 12.0, Color::hex(0x2c2f2a, 0.9), QuadKind::Dot));
+                s.quads.push(Quad::new(Rect::new(x + 140.0, y + 16.0, 40.0, 40.0), 20.0, Color::hex(0xffffff, 0.10), QuadKind::Dot));
+                s.quads.push(Quad::new(Rect::new(x + 148.0, y + 24.0, 24.0, 24.0), 12.0, Color::hex(0x2c2f2a, 0.9), QuadKind::Dot));
             }
         }
-        y += 80.0;
+        y += 84.0;
     }
     // Favorites as Raycast rows (icon, title, subtitle, type right)
     let row_h = 44.0;
     let mut idx = 0usize;
     if !favorites.is_empty() && query.is_empty() {
         s.texts.push(TextItem::new(24.0, y, 200.0, "Favorites", 12.0, secondary()).weight(600));
-        y += 26.0;
+        y += 28.0;
         for (name, icon) in favorites.iter().take(3) {
             let r = Rect::new(12.0, y, LAUNCHER_W - 24.0, row_h);
             if idx == selected {
@@ -527,15 +534,15 @@ pub fn launcher_live(
             s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 32.0, 32.0), icon.clone()).headroom(2.0));
             s.texts.push(TextItem::new(68.0, y + 13.0, 300.0, name, 14.0, primary()).weight(500));
             s.texts.push(TextItem::new(LAUNCHER_W - 180.0, y + 14.0, 156.0, "Application", 12.0, secondary()).right());
-            y += row_h + 2.0; idx += 1;
+            y += row_h + 4.0; idx += 1;
             if y > LAUNCHER_H - 170.0 { break; }
         }
     }
-    s.texts.push(TextItem::new(24.0, y + 4.0, 300.0, if query.is_empty() { "Suggestions" } else { "Results" }, 12.5, secondary()).weight(500));
-    y += 30.0;
+    s.texts.push(TextItem::new(24.0, y, 300.0, if query.is_empty() { "Suggestions" } else { "Results" }, 12.0, secondary()).weight(600));
+    y += 28.0;
     for row in rows.iter() {
         if y + row_h > LAUNCHER_H - 56.0 { break; }
-        let rw = if row.action == "matcha-extra-row" { 528.0 } else { LAUNCHER_W - 24.0 };
+        let rw = if row.action == "matcha-extra-row" { 520.0 } else { LAUNCHER_W - 24.0 };
         let r = Rect::new(12.0, y, rw, row_h);
         if idx == selected {
             s.quads.push(Quad::new(r, 12.0, Color::hex(0xffffff, 0.11), QuadKind::Selection));
@@ -552,14 +559,14 @@ pub fn launcher_live(
         }
         if let Some(alias) = &row.alias {
             let pw = alias.chars().count() as f32 * 6.4 + 16.0;
-            s.quads.push(Quad::new(Rect::new(tx, y + 11.0, pw, 22.0), 7.0,
+            s.quads.push(Quad::new(Rect::new(tx, y + 12.0, pw, 20.0), 6.0,
                                    Color::hex(0xffffff, 0.08), QuadKind::Solid));
-            s.texts.push(TextItem::new(tx, y + 15.5, pw, alias, 11.0, secondary()).weight(500).center());
+            s.texts.push(TextItem::new(tx, y + 15.0, pw, alias, 11.0, secondary()).weight(500).center());
         }
         if row.action != "matcha-extra-row" {
             s.texts.push(TextItem::new(LAUNCHER_W - 180.0, y + 14.0, 156.0, &row.kind, 12.0, secondary()).right());
         }
-        y += row_h + 2.0; idx += 1;
+        y += row_h + 4.0; idx += 1;
     }
     if let Some(row) = rows.get(selected.saturating_sub(idx.saturating_sub(rows.len()))) {
         if row.action == "matcha-extra-row" {
@@ -567,9 +574,9 @@ pub fn launcher_live(
             // label pills on one y. Card sized to content, no void.
             // No card slab: preview sits directly on panel glass
             // (Brayan: weird background). Hairline divider only.
-            let card = Rect::new(560.0, 120.0, 292.0, 168.0);
+            let card = Rect::new(556.0, 118.0, 300.0, 128.0);
             let half = card.w / 2.0;
-            s.quads.push(Quad::new(Rect::new(card.x + half, card.y + 20.0, 1.0, card.h - 40.0), 0.0,
+            s.quads.push(Quad::new(Rect::new(card.x + half, card.y + 16.0, 1.0, card.h - 32.0), 0.0,
                                    edge_color().with_alpha(0.35), QuadKind::Hairline));
             let expr_size = if row.subtitle.chars().count() > 12 { 17.0 } else { 22.0 };
             let ans_size = if row.title.chars().count() > 10 { 22.0 } else { 30.0 };
@@ -581,28 +588,28 @@ pub fn launcher_live(
                                        &row.title, ans_size, primary()).weight(600).center());
             s.texts.push(TextItem::new(card.x + half - 10.0, card.y + 62.0, 20.0, "\u{2192}", 15.0,
                                        secondary().with_alpha(0.7)).center());
-            for (lx, label) in [(card.x, "Expression"), (card.x + half, "Calculator")] {
-                let pill = Rect::new(lx + half / 2.0 - 44.0, card.y + 112.0, 88.0, 22.0);
+            for (lx, label) in [(card.x, "Expression"), (card.x + half, "Result")] {
+                let pill = Rect::new(lx + half / 2.0 - 44.0, card.y + 96.0, 88.0, 22.0);
                 s.texts.push(TextItem::new(pill.x, pill.y + 4.5, pill.w, label, 11.0, secondary().with_alpha(0.75)).weight(500).center());
             }
         }
     }
     // Footer action pill
     let fy = LAUNCHER_H - 48.0;
-    s.quads.push(Quad::new(Rect::new(0.0, fy - 4.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
+    s.quads.push(Quad::new(Rect::new(0.0, fy - 12.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
     // Bottom-left: circular menu button only, no name text (Raycast).
-    s.quads.push(Quad::new(Rect::new(16.0, fy + 2.0, 32.0, 32.0), 16.0,
+    s.quads.push(Quad::new(Rect::new(22.0, fy, 36.0, 36.0), 18.0,
                            Color::hex(0xffffff, 0.09), QuadKind::Dot));
-    s.icons.push(IconItem::new(Rect::new(23.0, fy + 9.0, 18.0, 18.0),
+    s.icons.push(IconItem::new(Rect::new(31.0, fy + 9.0, 18.0, 18.0),
                                owned_icon("launcher-menu.svg")).tinted(primary()).headroom(2.0));
     s.input_regions.push(Rect::new(12.0, fy - 2.0, 40.0, 40.0));
-    let pill = Rect::new(LAUNCHER_W - 360.0, fy, 344.0, 36.0);
+    let pill = Rect::new(LAUNCHER_W - 12.0 - 264.0, fy, 264.0, 36.0);
     s.quads.push(Quad::new(pill, 18.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
-    s.texts.push(TextItem::new(pill.x + 18.0, fy + 9.0, 190.0, footer_action, 13.0, primary()).weight(500));
-    s.texts.push(TextItem::new(pill.x + 196.0, fy + 9.0, 30.0, "↵", 13.0, secondary()).center());
+    s.texts.push(TextItem::new(pill.x + 16.0, fy + 9.0, 110.0, footer_action, 13.0, primary()).weight(500));
+    s.texts.push(TextItem::new(pill.x + 120.0, fy + 9.0, 24.0, "↵", 13.0, secondary()).center());
     if let Some(label) = modk_label {
         let label = if label.contains("Actions") { label.to_string() } else { format!("Actions {label}") };
-        s.texts.push(TextItem::new(pill.x + 216.0, fy + 9.0, 116.0, &label, 12.0, secondary()).right());
+        s.texts.push(TextItem::new(pill.x + 148.0, fy + 9.0, 100.0, &label, 12.0, secondary()).right());
     }
     let _ = first_screen;
     s
@@ -617,31 +624,31 @@ pub fn file_search(query: &str, files: &[(&str, &str)], selected: usize, solid: 
     if !solid { s.blur_regions.push(panel.inset(3.0)); }
     s.quads.push(Quad::new(panel, 26.0, glass_color(solid), QuadKind::Glass));
     s.texts.push(TextItem::new(24.0, 24.0, 30.0, "\u{2190}", 18.0, secondary()).center());
-    s.texts.push(TextItem::new(60.0, 26.0, 500.0, query, 20.0, primary()).weight(500));
+    s.texts.push(TextItem::new(68.0, 27.0, 500.0, query, 20.0, primary()).weight(500));
     s.quads.push(Quad::new(Rect::new(0.0, 76.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
-    let list_w = 360.0;
+    let list_w = 372.0;
     s.quads.push(Quad::new(Rect::new(list_w, 76.0, 1.0, LAUNCHER_H - 128.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
     s.texts.push(TextItem::new(24.0, 92.0, 200.0, "Files", 12.0, secondary()).weight(600));
     let mut y = 118.0;
     for (i, (name, icon)) in files.iter().enumerate() {
         if i == selected {
-            s.quads.push(Quad::new(Rect::new(12.0, y, list_w - 24.0, 40.0), 10.0,
+            s.quads.push(Quad::new(Rect::new(12.0, y, 336.0, 44.0), 12.0,
                                    Color::hex(0xffffff, 0.11), QuadKind::Selection));
         }
-        s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 28.0, 28.0), launcher_icon(icon)).headroom(2.0));
-        s.texts.push(TextItem::new(64.0, y + 12.0, 280.0, name, 14.0, primary()).weight(500));
-        y += 44.0;
+        s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 32.0, 32.0), launcher_icon(icon)).headroom(2.0));
+        s.texts.push(TextItem::new(68.0, y + 13.0, 280.0, name, 14.0, primary()).weight(500));
+        y += 48.0;
     }
     if let Some((name, icon)) = files.get(selected) {
-        s.icons.push(IconItem::new(Rect::new(560.0, 110.0, 120.0, 120.0), launcher_icon(icon)).headroom(2.0));
-        s.texts.push(TextItem::new(396.0, 262.0, 200.0, "Metadata", 12.0, secondary()).weight(600));
+        s.icons.push(IconItem::new(Rect::new(578.0, 96.0, 96.0, 96.0), launcher_icon(icon)).headroom(2.0)); // center 620 = pane center
+        s.texts.push(TextItem::new(384.0, 262.0, 200.0, "Metadata", 12.0, secondary()).weight(600));
         let meta = [("Name", *name), ("Where", "~/Documents/Matcha"), ("Type", "Document"),
                     ("Size", "910 bytes"), ("Modified", "Today at 08.56")];
         let mut my = 292.0;
         for (k, v) in meta {
-            s.texts.push(TextItem::new(396.0, my, 120.0, k, 13.0, secondary()));
+            s.texts.push(TextItem::new(384.0, my, 120.0, k, 13.0, secondary()));
             s.texts.push(TextItem::new(556.0, my, 300.0, v, 13.0, primary()).right());
-            s.quads.push(Quad::new(Rect::new(396.0, my + 24.0, 460.0, 1.0), 0.0, edge_color().with_alpha(0.22), QuadKind::Hairline));
+            s.quads.push(Quad::new(Rect::new(384.0, my + 24.0, 472.0, 1.0), 0.0, edge_color().with_alpha(0.22), QuadKind::Hairline));
             my += 36.0;
         }
     }
@@ -667,37 +674,36 @@ pub fn clipboard(entries: &[(String, bool)], selected: usize, solid: bool) -> Su
     s.quads.push(Quad::new(panel, DARK.radius_launcher, glass_color(solid), QuadKind::Glass));
     s.texts.push(TextItem::new(24.0, 22.0, 300.0, "Clipboard", 17.0, primary()).weight(600));
     // Type filter chip (Raycast: All Types / Text / Images / Files / Links)
-    let chip = Rect::new(LAUNCHER_W - 150.0, 16.0, 126.0, 30.0);
-    s.quads.push(Quad::new(chip, 9.0, Color::hex(0xffffff, 0.07), QuadKind::Solid));
+    let chip = Rect::new(LAUNCHER_W - 152.0, 20.0, 128.0, 32.0);
+    s.quads.push(Quad::new(chip, 8.0, Color::hex(0xffffff, 0.07), QuadKind::Solid));
     s.texts.push(TextItem::new(chip.x, chip.y + 7.0, chip.w, "All Types  \u{2304}", 12.5, primary()).weight(500).center());
-    let list_w = 420.0;
-    s.quads.push(Quad::new(Rect::new(list_w + 24.0, 64.0, 1.0, LAUNCHER_H - 128.0), 0.0,
+    let list_w = 416.0;
+    s.quads.push(Quad::new(Rect::new(452.0, 72.0, 1.0, LAUNCHER_H - 136.0), 0.0,
                            edge_color().with_alpha(0.35), QuadKind::Hairline));
-    let mut y = 64.0;
+    let mut y = 84.0;
     if entries.is_empty() {
         s.texts.push(TextItem::new(24.0, y + 8.0, 380.0, "No copies yet", 14.0, secondary()));
         s.texts.push(TextItem::new(24.0, y + 32.0, 380.0, "Copy something and it lands here", 12.5, secondary()));
     }
     for (i, (text, pinned)) in entries.iter().enumerate() {
-        if y + 52.0 > LAUNCHER_H - 56.0 { break; }
+        if y + 56.0 > LAUNCHER_H - 64.0 { break; }
         if i == selected {
-            s.quads.push(Quad::new(Rect::new(12.0, y, list_w, 52.0), 12.0,
+            s.quads.push(Quad::new(Rect::new(12.0, y, list_w, 56.0), 12.0,
                                    Color::hex(0xffffff, 0.11), QuadKind::Selection));
         }
         let title: String = text.chars().take(42).collect();
-        s.texts.push(TextItem::new(24.0, y + 7.0, 390.0, &title, 14.0, primary()).weight(500));
-        s.texts.push(TextItem::new(24.0, y + 28.0, 390.0,
+        s.texts.push(TextItem::new(24.0, y + 10.0, 390.0, &title, 14.0, primary()).weight(500));
+        s.texts.push(TextItem::new(24.0, y + 32.0, 390.0,
                                    if *pinned { "Pinned" } else { "Text" }, 12.0, secondary()));
-        y += 54.0;
+        y += 60.0;
     }
     if let Some((text, _)) = entries.get(selected) {
         let preview: String = text.chars().take(220).collect();
-        // Preview pane: solid-ish card, content hero.
-        s.quads.push(Quad::new(Rect::new(list_w + 48.0, 64.0, LAUNCHER_W - list_w - 72.0, 300.0),
-                               16.0, Color::hex(0xffffff, 0.03), QuadKind::Solid));
+        // Preview pane: plain on glass, no slab (Brayan weird
+        // background rule applies here too).
         for (i, chunk) in preview.as_bytes().chunks(46).take(12).enumerate() {
             let line = String::from_utf8_lossy(chunk);
-            s.texts.push(TextItem::new(list_w + 68.0, 84.0 + i as f32 * 22.0, 360.0,
+            s.texts.push(TextItem::new(476.0, 84.0 + i as f32 * 20.0, 380.0,
                                        &line, 14.0, primary()));
         }
     }
@@ -794,7 +800,7 @@ mod tests {
         let g = &first.quads[0];
         assert_eq!(g.kind, QuadKind::Glass);
         assert!((g.color.3 - 0.88).abs() < 1e-6);
-        assert_eq!(g.radius, 26.0);
+        assert_eq!(g.radius, 24.0); // canonical panel radius, symmetry audit
         assert_eq!(first.exclusive_zone, -1);
         assert!(first.quads.iter().any(|q| q.kind == QuadKind::Selection));
         // Favorites row + airy two-line rows carry real titles/subtitles.

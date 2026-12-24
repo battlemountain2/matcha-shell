@@ -2128,6 +2128,21 @@ fn proof(dir: &std::path::Path) {
     let fs = file_search("matcha", &[("matcha-shell.rs", "word"), ("matcha-notes.md", "pdf"),
         ("matcha-dusk.heic", "photos"), ("matcha-assets", "files"), ("matcha-backup.zip", "archive")], 0, false);
     write("proof-file-search.png", &fs, 1.0, &mut icons, &mut text);
+    // Vicinae/Raycast page family proofs (unified page specs).
+    for (name, title, rows_data, action) in [
+        ("proof-page-emoji.png", "Emoji & Symbols", vec![("🍵  teacup", "matcha tea green", "emoji"), ("🔥  fire", "hot flame lit", "emoji"), ("🌿  herb", "leaf plant green", "emoji"), ("✨  sparkles", "star shine", "emoji")], "Paste"),
+        ("proof-page-snippets.png", "Snippets", vec![("Email signature", "Brayan Quinonez · UNM Geography", "snippet"), ("Meeting notes", "{date} · {cursor}", "snippet"), ("Address", "Albuquerque, NM", "snippet")], "Paste Snippet"),
+        ("proof-page-quicklinks.png", "Quicklinks", vec![("Search GitHub", "github.com/search?q={query}", "quicklink"), ("UNM Learn", "learn.unm.edu", "quicklink"), ("Maps", "maps · {query}", "quicklink")], "Open Link"),
+        ("proof-page-windows.png", "Switch Windows", vec![("Ghostty", "matcha-shell · workspace 2", "window"), ("Ardia", "Raycast manual · workspace 1", "window"), ("Zed", "scene.rs · workspace 2", "window")], "Focus Window"),
+        ("proof-page-extensions.png", "Extensions", vec![("Clipboard History", "alias clip · Mod+V", "command"), ("Emoji & Symbols", "alias emoji", "command"), ("Calculator", "root search", "command"), ("Switch Windows", "alias win", "command")], "Configure"),
+    ] {
+        let rows: Vec<LauncherRow> = rows_data.iter().map(|(t, sub, icon)| {
+            let mut r = LauncherRow::new(*t, *sub, owned_icon(&format!("launcher-{icon}.svg")));
+            r.kind = title.into(); r
+        }).collect();
+        let scene = launcher_live(&rows, 0, &[], false, false, title, action, Some("Mod+K"));
+        write(name, &scene, 1.0, &mut icons, &mut text);
+    }
     // Dock closeup at 2x.
     let mut apps2 = proof_dock_apps();
     if let Some(d) = apps2.iter_mut().find(|d| d.name == "Photos") {

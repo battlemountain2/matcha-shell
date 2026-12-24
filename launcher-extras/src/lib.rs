@@ -10,6 +10,7 @@
 //! ([`GLASS_OPACITY`]); type is Geist / Maple Mono by token, not by crate.
 
 pub mod grid;
+pub mod pages;
 pub mod modk;
 pub mod rows;
 

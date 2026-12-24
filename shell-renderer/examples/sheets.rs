@@ -16,22 +16,23 @@ fn main() {
         cpu::render_transparent(s, 1.0, icons, text).write_png(&dir.join(name)).unwrap();
         println!("sheet {name}");
     };
-    // Launcher marks
-    let mut s = Surface { logical_size: (1800.0, 900.0), ..Default::default() };
-    bg(&mut s, 1800.0, 900.0);
-    s.texts.push(TextItem::new(60.0, 44.0, 1200.0, "Launcher mark options (original, minimal)", 34.0, prim()).weight(600));
-    let opts = [("launcher-mark-a.svg", "A  Steeped Leaf", "leaf split, Matcha signature"),
-                ("launcher-mark-b.svg", "B  Whisk Ring", "arc + dot, picked for launcher.svg"),
-                ("launcher-mark-c.svg", "C  Folded Tile", "layered glass planes")];
-    for (i, (f, title, sub)) in opts.iter().enumerate() {
-        let x = 80.0 + i as f32 * 580.0;
-        s.quads.push(Quad::new(Rect::new(x, 140.0, 500.0, 560.0), 36.0, Color::hex(0x232529, 1.0), QuadKind::Solid));
-        s.icons.push(IconItem::new(Rect::new(x + 100.0, 200.0, 300.0, 300.0), owned_icon(f)).headroom(1.0));
-        for (j, sz) in [64.0, 32.0, 16.0].iter().enumerate() {
-            s.icons.push(IconItem::new(Rect::new(x + 120.0 + j as f32 * 110.0, 540.0 + (64.0 - sz) / 2.0, *sz, *sz), owned_icon(f)).headroom(2.0));
+    // Launcher marks: 8 directions, grey-recognizable test below
+    let mut s = Surface { logical_size: (1800.0, 1500.0), ..Default::default() };
+    bg(&mut s, 1800.0, 1500.0);
+    s.texts.push(TextItem::new(60.0, 44.0, 1400.0, "Launcher mark directions (original Matcha)", 34.0, prim()).weight(600));
+    let opts = [("launcher-mark2-a.svg", "A  Chasen Fan"), ("launcher-mark2-b.svg", "B  Diamond Facet"),
+                ("launcher-mark2-c.svg", "C  Whisk M (picked)"), ("launcher-mark2-d.svg", "D  Tine Bars"),
+                ("launcher-mark2-e.svg", "E  Bowl + Whisk"), ("launcher-mark2-f.svg", "F  Bowl Arc"),
+                ("launcher-mark2-g.svg", "G  Leaf Circle"), ("launcher-mark2-h.svg", "H  Tine M")];
+    for (i, (f, title)) in opts.iter().enumerate() {
+        let x = 60.0 + (i % 4) as f32 * 435.0;
+        let y = 120.0 + (i / 4) as f32 * 660.0;
+        s.quads.push(Quad::new(Rect::new(x, y, 395.0, 600.0), 36.0, Color::hex(0x232529, 1.0), QuadKind::Solid));
+        s.icons.push(IconItem::new(Rect::new(x + 72.0, y + 40.0, 250.0, 250.0), owned_icon(f)).headroom(1.0));
+        for (j, sz) in [96.0, 64.0, 32.0, 16.0].iter().enumerate() {
+            s.icons.push(IconItem::new(Rect::new(x + 36.0 + j as f32 * 92.0, y + 330.0 + (96.0 - sz) / 2.0, *sz, *sz), owned_icon(f)).headroom(2.0));
         }
-        s.texts.push(TextItem::new(x + 40.0, 730.0, 460.0, title, 30.0, prim()).weight(600));
-        s.texts.push(TextItem::new(x + 40.0, 782.0, 460.0, sub, 24.0, sec()));
+        s.texts.push(TextItem::new(x + 36.0, y + 470.0, 340.0, title, 28.0, prim()).weight(600));
     }
     write("proof-launcher-marks.png", &s, &mut icons, &mut text);
     // Edit Controls catalog

@@ -108,8 +108,8 @@ pub fn control_center(cc: &ControlCenter, solid: bool) -> Surface {
         let on = cc.is_on(*tile);
         glyph_circle(&mut s, r.x + 36.0, r.y + 36.0, 48.0,
                      tile_icon(*tile).file_name().unwrap().to_str().unwrap(), on);
-        s.texts.push(TextItem::new(r.x + 72.0, r.y + 16.0, r.w - 80.0, tile.label(), 15.0, primary()).weight(600));
-        s.texts.push(TextItem::new(r.x + 72.0, r.y + 39.0, r.w - 80.0, tile_state(cc, *tile), 12.5, secondary()));
+        s.texts.push(TextItem::new(r.x + 72.0, r.y + 17.0, r.w - 80.0, tile.label(), 14.0, primary()).weight(600));
+        s.texts.push(TextItem::new(r.x + 72.0, r.y + 38.0, r.w - 80.0, tile_state(cc, *tile), 12.0, secondary()));
     }
     // Media card
     let m = Rect::new(l.media_card.x, l.media_card.y, l.media_card.w, l.media_card.h);
@@ -117,10 +117,10 @@ pub fn control_center(cc: &ControlCenter, solid: bool) -> Surface {
     s.quads.push(Quad::new(Rect::new(m.x + 16.0, m.y + 16.0, 56.0, 56.0), 14.0, Color::hex(0x8a4a3a, 1.0), QuadKind::Solid));
     s.quads.push(Quad::new(Rect::new(m.x + 16.0, m.y + 44.0, 56.0, 28.0), 14.0, Color::hex(0x2c2f2a, 0.85), QuadKind::Solid));
     s.icons.push(IconItem::new(Rect::new(m.x + 32.0, m.y + 32.0, 24.0, 24.0), owned_icon("cc-media.svg")).tinted(Color::hex(0xf4f3ee, 0.9)).headroom(2.0));
-    s.texts.push(TextItem::new(m.x + 84.0, m.y + 24.0, 92.0, "Not Playing", 14.5, primary()).weight(600));
+    s.texts.push(TextItem::new(m.x + 84.0, m.y + 28.0, 92.0, "Not Playing", 14.0, primary()).weight(600));
     s.texts.push(TextItem::new(m.x + 16.0, m.y + 84.0, m.w - 32.0, &trunc(&cc.sound_output_name, 24), 12.0, secondary()));
     for (i, icon) in ["cc-prev.svg", "cc-media.svg", "cc-next.svg"].iter().enumerate() {
-        let cx = m.x + 48.0 + i as f32 * 48.0;
+        let cx = m.x + 46.0 + i as f32 * 48.0;
         if i == 1 { glyph_circle(&mut s, cx, m.y + 124.0, 40.0, icon, true); }
         else { s.icons.push(IconItem::new(Rect::new(cx - 11.0, m.y + 113.0, 22.0, 22.0), owned_icon(icon)).tinted(secondary()).headroom(2.0)); }
     }
@@ -148,17 +148,17 @@ pub fn control_center(cc: &ControlCenter, solid: bool) -> Surface {
     let k = Rect::new(l.keyboard_card.x, l.keyboard_card.y, l.keyboard_card.w, l.keyboard_card.h);
     module(&mut s, k, 36.0);
     glyph_circle(&mut s, k.x + 36.0, k.y + 36.0, 48.0, "cc-keyboard.svg", false);
-    s.texts.push(TextItem::new(k.x + 72.0, k.y + 16.0, 110.0, "Keyboard", 15.0, primary()).weight(600));
-    s.texts.push(TextItem::new(k.x + 72.0, k.y + 39.0, 110.0, "Backlight", 12.5, secondary()));
+    s.texts.push(TextItem::new(k.x + 72.0, k.y + 16.0, 110.0, "Keyboard", 14.0, primary()).weight(600));
+    s.texts.push(TextItem::new(k.x + 72.0, k.y + 39.0, 110.0, "Backlight", 12.0, secondary()));
     // LocalSend pill beside Keyboard (Airplane moved to Edit Controls)
     let ls = Rect::new(l.localsend_card.x, l.localsend_card.y, l.localsend_card.w, l.localsend_card.h);
     module(&mut s, ls, 36.0);
     glyph_circle(&mut s, ls.x + 36.0, ls.y + 36.0, 48.0, "cc-localsend.svg", false);
-    s.texts.push(TextItem::new(ls.x + 72.0, ls.y + 16.0, 110.0, "LocalSend", 15.0, primary()).weight(600));
-    s.texts.push(TextItem::new(ls.x + 72.0, ls.y + 39.0, 110.0, "Share nearby", 12.5, secondary()));
+    s.texts.push(TextItem::new(ls.x + 72.0, ls.y + 16.0, 110.0, "LocalSend", 14.0, primary()).weight(600));
+    s.texts.push(TextItem::new(ls.x + 72.0, ls.y + 39.0, 110.0, "Share nearby", 12.0, secondary()));
     let e = Rect::new(l.edit_pill.x, l.edit_pill.y, l.edit_pill.w, l.edit_pill.h);
     module(&mut s, e, 18.0);
-    s.texts.push(TextItem::new(e.x, e.y + 9.0, e.w, "Edit Controls", 12.5, secondary()).weight(500).center());
+    s.texts.push(TextItem::new(e.x, e.y + 9.0, e.w, "Edit Controls", 13.0, secondary()).weight(500).center());
     s
 }
 
@@ -510,7 +510,7 @@ pub fn modk_menu(actions: &[Action], selected: usize, panel_w: f32, panel_h: f32
     // menu must not bleed through (Brayan screenshot).
     if let Some(g) = s.quads.first_mut() { g.color.3 = if solid { 1.0 } else { 0.97 }; }
     s.logical_size = (panel_w, panel_h);
-    let dx = panel_w - w - 16.0;
+    let dx = panel_w - w - 12.0;
     // Bottom-safe: menu sits 8px above the 52px footer zone, never
     // covering the footer action pill (Brayan screenshot overlap).
     let dy = (panel_h - 60.0 - h).max(84.0);
@@ -518,7 +518,7 @@ pub fn modk_menu(actions: &[Action], selected: usize, panel_w: f32, panel_h: f32
     s.input_regions = vec![Rect::new(dx, dy, w, h)];
     s.blur_regions = if solid { vec![] } else { vec![Rect::new(dx + 3.0, dy + 3.0, w - 6.0, h - 6.0)] };
     s.quads.push(Quad::new(Rect::new(dx, dy, w, h), 20.0, Color::hex(0xffffff, 0.045), QuadKind::Solid));
-    s.texts.push(TextItem::new(dx + 20.0, dy + 14.0, w - 40.0, "Actions", 12.5, secondary()).weight(500));
+    s.texts.push(TextItem::new(dx + 24.0, dy + 16.0, w - 48.0, "Actions", 12.0, secondary()).weight(600));
     let mut y = dy + 42.0;
     for (i, a) in actions.iter().take(5).enumerate() {
         if a.separator_before && i > 0 {
@@ -526,12 +526,12 @@ pub fn modk_menu(actions: &[Action], selected: usize, panel_w: f32, panel_h: f32
                                    edge_color().with_alpha(0.3), QuadKind::Hairline));
         }
         if i == selected {
-            s.quads.push(Quad::new(Rect::new(dx + 10.0, y, w - 20.0, row_h - 4.0), 11.0,
+            s.quads.push(Quad::new(Rect::new(dx + 12.0, y, w - 24.0, row_h - 4.0), 12.0,
                                    Color::hex(0xffffff, 0.11), QuadKind::Selection));
         }
-        s.icons.push(IconItem::new(Rect::new(dx + 22.0, y + 10.0, 20.0, 20.0),
+        s.icons.push(IconItem::new(Rect::new(dx + 24.0, y + 10.0, 20.0, 20.0),
                                    owned_icon("launcher-command.svg")).tinted(primary()).headroom(2.0));
-        s.texts.push(TextItem::new(dx + 54.0, y + 11.0, w - 170.0,
+        s.texts.push(TextItem::new(dx + 56.0, y + 11.0, w - 170.0,
                                    &trunc(&a.label, 32), 14.0, primary()).weight(500));
         if let Some(shortcut) = a.shortcut {
             let pill = Rect::new(dx + w - 104.0, y + 8.0, 84.0, 24.0);
@@ -543,7 +543,7 @@ pub fn modk_menu(actions: &[Action], selected: usize, panel_w: f32, panel_h: f32
     }
     s.quads.push(Quad::new(Rect::new(dx, dy + h - 48.0, w, 1.0), 0.0,
                            edge_color().with_alpha(0.3), QuadKind::Hairline));
-    s.texts.push(TextItem::new(dx + 20.0, dy + h - 34.0, w - 40.0,
-                               "Search for actions...", 13.5, secondary().with_alpha(0.8)));
+    s.texts.push(TextItem::new(dx + 24.0, dy + h - 34.0, w - 48.0,
+                               "Search for actions...", 13.0, secondary().with_alpha(0.8)));
     s
 }
