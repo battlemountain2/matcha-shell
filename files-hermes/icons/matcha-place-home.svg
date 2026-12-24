@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="20 36 216 216" width="256" height="256" role="img" aria-label="matcha-place-home">
+<title>matcha-place-home — custom Matcha/Hermes icon</title>
+<defs><linearGradient id="fmatchaplacehome" x1="0" y1="0" x2="0" y2="1">
+<stop offset="0" stop-color="#b7d69a"/><stop offset=".55" stop-color="#7fb069"/><stop offset="1" stop-color="#4d7c4f"/></linearGradient>
+<filter id="smatchaplacehome" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="4" stdDeviation="3" flood-color="#000" flood-opacity=".28"/></filter></defs>
+<ellipse cx="128" cy="218" rx="84" ry="11" fill="#000" opacity=".26"/>
+        <path d="M34 76a16 16 0 0 1 16-16h52l20 22h84a16 16 0 0 1 16 16v96a18 18 0 0 1-18 18H52a18 18 0 0 1-18-18z" fill="#4d7c4f"/>
+        <path d="M34 84h188v104a20 20 0 0 1-20 20H54a20 20 0 0 1-20-20z" fill="url(#fmatchaplacehome)"/>
+        <path d="M34 84h188v10H34z" fill="#fff" opacity=".55"/>
+        <path d="M34 94h188v14H34z" fill="#000" opacity=".10"/>
+        <path d="M34 188a20 20 0 0 0 20 20h148a20 20 0 0 0 20-20v6a20 20 0 0 1-20 20H54a20 20 0 0 1-20-20z" fill="#000" opacity=".14"/>
+        <g filter="url(#smatchaplacehome)"><path fill="#fffdf5" d="M128 96 166 130h-12v34h-20v-24h-12v24h-20v-34h-12z"/></g></svg>

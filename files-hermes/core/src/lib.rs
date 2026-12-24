@@ -108,6 +108,33 @@ pub fn visible_chips(tags: &[String], active: &[String]) -> (Vec<String>, usize)
     ordered.truncate(3);
     (ordered, overflow)
 }
+/// Tags optional (Brayan 2026-12-24): toggle hides sidebar Tags
+/// section + row chips + tag drop targets. Default ON preserves
+/// existing Hermes behavior; persisted `show_tags = true|false`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FilesSettings { pub show_tags: bool }
+impl Default for FilesSettings { fn default() -> Self { Self { show_tags: true } } }
+impl FilesSettings {
+    pub fn serialize(&self) -> String { format!("show_tags = {}\n", self.show_tags) }
+    pub fn parse(raw: &str) -> Self {
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == "show_tags" {
+                    return Self { show_tags: v.trim() != "false" };
+                }
+            }
+        }
+        Self::default()
+    }
+    pub fn sidebar_sections(&self) -> Vec<&'static str> {
+        if self.show_tags { vec!["Favorites", "Tags", "Locations"] }
+        else { vec!["Favorites", "Locations"] }
+    }
+    pub fn chips(&self, tags: &[String], active: &[String]) -> (Vec<String>, usize) {
+        if self.show_tags { visible_chips(tags, active) } else { (Vec::new(), 0) }
+    }
+    pub fn tag_drops_enabled(&self) -> bool { self.show_tags }
+}
 pub fn matches_tag_filter(file_tags: &[String], active: &[String]) -> bool {
     active.iter().all(|t| file_tags.contains(t)) // AND semantics
 }
@@ -289,11 +316,11 @@ pub const KEYMAP: &[(&str, &[&str])] = &[
 ];
 
 // ------------------------------------------------- folder icons + picker
-// Brayan 2026-12-24: sidebar keeps real icons (Home, Pictures,
-// Downloads...), folders get a picker, Hermes identity stays.
-// Icons are system Breeze place names, never redrawn artwork.
-// Resolution: per-folder override > standard place > Matcha default.
-pub const DEFAULT_FOLDER_ICON: &str = "folder-green"; // Matcha folder
+// Brayan 2026-12-24: NO Breeze in Hermes Files. Custom high-res
+// owned SVGs only (files-hermes/icons/matcha-*.svg, 256 masters),
+// Hermes identity/featureset kept and expanded. Resolution:
+// per-folder override > standard place > Matcha default folder.
+pub const DEFAULT_FOLDER_ICON: &str = "matcha-folder-matcha";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IconCategory { Places, Colors, Work, Media }
 #[derive(Clone, Copy, Debug)]
@@ -302,54 +329,82 @@ pub struct FolderIconChoice { pub icon: &'static str, pub label: &'static str,
 const fn c(icon: &'static str, label: &'static str, category: IconCategory)
     -> FolderIconChoice { FolderIconChoice { icon, label, category } }
 use IconCategory::*;
-/// Picker catalog: real breeze-dark places/64 names, verified on disk.
-/// Integrator renders these via GtkIconTheme lookup at 32/48/64,
-/// depth = contact shadow only, artwork untouched.
+/// Picker catalog: custom Matcha/Hermes SVG names only. Every name
+/// has a shipped master at files-hermes/icons/<name>.svg; optical
+/// sizes 16/24/32/48/64 rasterize from the 256 master.
 pub const FOLDER_ICON_CATALOG: &[FolderIconChoice] = &[
-    c("user-home", "Home", Places), c("user-desktop", "Desktop", Places),
-    c("folder-documents", "Documents", Places),
-    c("folder-downloads", "Downloads", Places),
-    c("folder-pictures", "Pictures", Places),
-    c("folder-music", "Music", Places), c("folder-video", "Videos", Places),
-    c("folder-favorites", "Favorites", Places),
-    c("folder-recent", "Recent", Places), c("folder-cloud", "Cloud", Places),
-    c("folder-green", "Matcha", Colors), c("folder-blue", "Blue", Colors),
-    c("folder-cyan", "Cyan", Colors), c("folder-magenta", "Magenta", Colors),
-    c("folder-orange", "Orange", Colors), c("folder-red", "Red", Colors),
-    c("folder-grey", "Grey", Colors), c("folder-black", "Black", Colors),
-    c("folder-development", "Development", Work),
-    c("folder-git", "Git", Work), c("folder-database", "Database", Work),
-    c("folder-design", "Design", Work), c("folder-notes", "Notes", Work),
-    c("folder-book", "Books", Work), c("folder-chart", "Charts", Work),
-    c("folder-important", "Important", Work),
-    c("folder-image", "Images", Media), c("folder-sound", "Audio", Media),
-    c("folder-games", "Games", Media), c("folder-podcast", "Podcasts", Media),
-    c("folder-presentation", "Slides", Media),
-    c("folder-text", "Text", Media),
+    c("matcha-place-home", "Home", Places), c("matcha-place-desktop", "Desktop", Places),
+    c("matcha-place-documents", "Documents", Places),
+    c("matcha-place-downloads", "Downloads", Places),
+    c("matcha-place-pictures", "Pictures", Places),
+    c("matcha-place-music", "Music", Places), c("matcha-place-videos", "Videos", Places),
+    c("matcha-place-favorites", "Favorites", Places),
+    c("matcha-place-recent", "Recent", Places), c("matcha-place-cloud", "Cloud", Places),
+    c("matcha-folder-matcha", "Matcha", Colors), c("matcha-folder-sage", "Sage", Colors),
+    c("matcha-folder-blue", "Blue", Colors), c("matcha-folder-cyan", "Cyan", Colors),
+    c("matcha-folder-magenta", "Magenta", Colors),
+    c("matcha-folder-orange", "Orange", Colors), c("matcha-folder-red", "Red", Colors),
+    c("matcha-folder-grey", "Grey", Colors), c("matcha-folder-graphite", "Graphite", Colors),
+    c("matcha-folder-sand", "Sand", Colors), c("matcha-folder-clay", "Clay", Colors),
+    c("matcha-folder-development", "Development", Work),
+    c("matcha-folder-git", "Git", Work), c("matcha-folder-database", "Database", Work),
+    c("matcha-folder-design", "Design", Work), c("matcha-folder-notes", "Notes", Work),
+    c("matcha-folder-books", "Books", Work), c("matcha-folder-charts", "Charts", Work),
+    c("matcha-folder-important", "Important", Work),
+    c("matcha-folder-gis", "GIS", Work), c("matcha-folder-school", "School", Work),
+    c("matcha-folder-archive", "Archive", Work),
+    c("matcha-folder-images", "Images", Media), c("matcha-folder-audio", "Audio", Media),
+    c("matcha-folder-games", "Games", Media), c("matcha-folder-podcasts", "Podcasts", Media),
+    c("matcha-folder-slides", "Slides", Media), c("matcha-folder-text", "Text", Media),
 ];
 pub fn catalog_icon(name: &str) -> Option<&'static FolderIconChoice> {
     FOLDER_ICON_CATALOG.iter().find(|x| x.icon == name)
 }
-/// Picker search: label or icon name, case-insensitive, catalog order.
 pub fn search_folder_icons(query: &str) -> Vec<&'static FolderIconChoice> {
     let q = query.trim().to_ascii_lowercase();
     FOLDER_ICON_CATALOG.iter()
         .filter(|x| q.is_empty() || x.label.to_ascii_lowercase().contains(&q)
                     || x.icon.contains(&q)).collect()
 }
-/// Standard XDG places keep their Breeze identity icons in sidebar.
+/// Standard places use custom Matcha place SVGs, never Breeze.
 pub fn standard_place_icon(folder_name: &str) -> Option<&'static str> {
     match folder_name {
-        "Home" => Some("user-home"), "Desktop" => Some("user-desktop"),
-        "Documents" => Some("folder-documents"),
-        "Downloads" => Some("folder-downloads"),
-        "Pictures" => Some("folder-pictures"),
-        "Music" => Some("folder-music"), "Videos" => Some("folder-video"),
-        "Trash" => Some("user-trash"), _ => None,
+        "Home" => Some("matcha-place-home"), "Desktop" => Some("matcha-place-desktop"),
+        "Documents" => Some("matcha-place-documents"),
+        "Downloads" => Some("matcha-place-downloads"),
+        "Pictures" => Some("matcha-place-pictures"),
+        "Music" => Some("matcha-place-music"), "Videos" => Some("matcha-place-videos"),
+        "Trash" => Some("matcha-place-trash"), _ => None,
     }
 }
-/// Per-folder icon overrides, persisted as simple `path = icon` lines
-/// (integrator stores in config dir; reset = remove line).
+/// Migrate pre-2026-12-24 Breeze names in saved config to custom
+/// equivalents so old picks survive the no-Breeze switch.
+pub fn migrate_legacy_icon(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "user-home" => "matcha-place-home", "user-desktop" => "matcha-place-desktop",
+        "folder-documents" => "matcha-place-documents",
+        "folder-downloads" => "matcha-place-downloads",
+        "folder-pictures" => "matcha-place-pictures",
+        "folder-music" => "matcha-place-music", "folder-video" => "matcha-place-videos",
+        "user-trash" => "matcha-place-trash",
+        "folder-green" => "matcha-folder-matcha", "folder-blue" => "matcha-folder-blue",
+        "folder-cyan" => "matcha-folder-cyan", "folder-magenta" => "matcha-folder-magenta",
+        "folder-orange" => "matcha-folder-orange", "folder-red" => "matcha-folder-red",
+        "folder-grey" => "matcha-folder-grey", "folder-black" => "matcha-folder-graphite",
+        "folder-development" => "matcha-folder-development",
+        "folder-git" => "matcha-folder-git", "folder-database" => "matcha-folder-database",
+        "folder-design" => "matcha-folder-design", "folder-notes" => "matcha-folder-notes",
+        "folder-book" => "matcha-folder-books", "folder-chart" => "matcha-folder-charts",
+        "folder-important" => "matcha-folder-important",
+        "folder-image" => "matcha-folder-images", "folder-sound" => "matcha-folder-audio",
+        "folder-games" => "matcha-folder-games", "folder-podcast" => "matcha-folder-podcasts",
+        "folder-presentation" => "matcha-folder-slides",
+        "folder-text" => "matcha-folder-text",
+        "folder-favorites" => "matcha-place-favorites",
+        "folder-recent" => "matcha-place-recent", "folder-cloud" => "matcha-place-cloud",
+        _ => return catalog_icon(name).map(|x| x.icon),
+    })
+}
 #[derive(Clone, Debug, Default)]
 pub struct FolderIcons { pub overrides: BTreeMap<String, String> }
 impl FolderIcons {
@@ -357,10 +412,8 @@ impl FolderIcons {
         if let Some(i) = self.overrides.get(path) { return i; }
         standard_place_icon(folder_name).unwrap_or(DEFAULT_FOLDER_ICON)
     }
-    /// Apply picker choice. Only catalog icons; unknown rejected so a
-    /// stale config can never blank a sidebar row.
     pub fn set(&mut self, path: &str, icon: &str) -> bool {
-        if catalog_icon(icon).is_none() { return false; }
+        let Some(icon) = migrate_legacy_icon(icon) else { return false };
         self.overrides.insert(path.into(), icon.into()); true
     }
     pub fn reset(&mut self, path: &str) { self.overrides.remove(path); }
@@ -372,20 +425,22 @@ impl FolderIcons {
         for line in raw.lines() {
             if let Some((p, i)) = line.split_once('=') {
                 let (p, i) = (p.trim(), i.trim());
-                if !p.is_empty() && catalog_icon(i).is_some() {
-                    overrides.insert(p.into(), i.into());
+                if !p.is_empty() {
+                    if let Some(icon) = migrate_legacy_icon(i) {
+                        overrides.insert(p.into(), icon.into());
+                    }
                 }
             }
         }
         Self { overrides }
     }
 }
-/// Sidebar row icon box: 22px icon in 28px optical box, label baseline
-/// centered. Picker tiles 56px, icon 40px. Depth shadow renderer-side.
 pub const SIDEBAR_ICON_PX: u32 = 22;
 pub const SIDEBAR_ICON_BOX_PX: u32 = 28;
 pub const PICKER_TILE_PX: u32 = 56;
 pub const PICKER_ICON_PX: u32 = 40;
+/// Optical raster sizes checked in render4 icon sheet.
+pub const ICON_OPTICAL_SIZES: [u32; 5] = [16, 24, 32, 48, 64];
 
 #[cfg(test)]
 mod tests {
@@ -483,28 +538,40 @@ mod tests {
         assert_eq!(q2.secondaries, vec!["Reveal in folder"]); // no dead buttons
         assert!(KEYMAP.iter().any(|(k, v)| *k == "quicklook" && *v == ["space"]));
     }
-    #[test] fn sidebar_places_keep_breeze_icons() {
+    #[test] fn sidebar_places_custom_no_breeze() {
         let f = FolderIcons::default();
-        assert_eq!(f.icon_for("/home/bry", "Home"), "user-home");
-        assert_eq!(f.icon_for("/home/bry/Pictures", "Pictures"), "folder-pictures");
-        assert_eq!(f.icon_for("/home/bry/Downloads", "Downloads"), "folder-downloads");
+        assert_eq!(f.icon_for("/home/bry", "Home"), "matcha-place-home");
+        assert_eq!(f.icon_for("/home/bry/Pictures", "Pictures"), "matcha-place-pictures");
+        assert_eq!(f.icon_for("/home/bry/Downloads", "Downloads"), "matcha-place-downloads");
         assert_eq!(f.icon_for("/home/bry/GIS", "GIS"), DEFAULT_FOLDER_ICON);
-        assert!(FOLDER_ICON_CATALOG.iter().all(|x| !x.icon.is_empty()));
+        assert!(FOLDER_ICON_CATALOG.iter().all(|x| x.icon.starts_with("matcha-")));
         assert_eq!(search_folder_icons("pic").len(), 1);
         assert!(search_folder_icons("").len() >= 30);
     }
     #[test] fn folder_icon_picker_override_persist_reset() {
         let mut f = FolderIcons::default();
-        assert!(f.set("/home/bry/GIS", "folder-chart"));
+        assert!(f.set("/home/bry/GIS", "matcha-folder-gis"));
         assert!(!f.set("/home/bry/GIS", "not-a-real-icon"));
-        assert_eq!(f.icon_for("/home/bry/GIS", "GIS"), "folder-chart");
+        assert_eq!(f.icon_for("/home/bry/GIS", "GIS"), "matcha-folder-gis");
         let back = FolderIcons::parse(&f.serialize());
-        assert_eq!(back.icon_for("/home/bry/GIS", "GIS"), "folder-chart");
+        assert_eq!(back.icon_for("/home/bry/GIS", "GIS"), "matcha-folder-gis");
         // Stale/unknown config lines dropped, row never blanks.
-        let stale = FolderIcons::parse("/x = nope\n/y = folder-blue\n");
+        let stale = FolderIcons::parse("/x = nope\n/y = folder-blue\n"); // legacy migrates
         assert_eq!(stale.icon_for("/x", "X"), DEFAULT_FOLDER_ICON);
-        assert_eq!(stale.icon_for("/y", "Y"), "folder-blue");
+        assert_eq!(stale.icon_for("/y", "Y"), "matcha-folder-blue");
         f.reset("/home/bry/GIS");
         assert_eq!(f.icon_for("/home/bry/GIS", "GIS"), DEFAULT_FOLDER_ICON);
+    }
+    #[test] fn tags_optional_toggle_persist() {
+        let on = FilesSettings::default();
+        assert!(on.show_tags && on.tag_drops_enabled());
+        assert_eq!(on.sidebar_sections(), vec!["Favorites", "Tags", "Locations"]);
+        let off = FilesSettings::parse("show_tags = false\n");
+        assert!(!off.show_tags && !off.tag_drops_enabled());
+        assert_eq!(off.sidebar_sections(), vec!["Favorites", "Locations"]);
+        let tags: Vec<String> = vec!["gis".into()];
+        assert_eq!(off.chips(&tags, &[]), (Vec::<String>::new(), 0));
+        assert_eq!(FilesSettings::parse(&off.serialize()), off);
+        assert_eq!(FilesSettings::parse("garbage"), on);
     }
 }

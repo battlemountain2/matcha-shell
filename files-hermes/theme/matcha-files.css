@@ -198,7 +198,9 @@ button:focus-visible, entry:focus-visible, row:focus-visible,
   outline-offset: -2px;
 }
 
-/* ---------- tags: dot + text chip, max 3 + "+N" (model enforces) ---------- */
+/* ---------- tags OPTIONAL (show_tags setting, default on):
+   off hides Tags section, chips, tag drop targets ---------- */
+window.tags-off .tags-section, window.tags-off .tag-chip { display: none; }
 .tag-chip {
   background: alpha(white, 0.08);
   border: 1px solid alpha(white, 0.07);
@@ -220,8 +222,8 @@ button:focus-visible, entry:focus-visible, row:focus-visible,
 }
 .tag-chip-overflow { color: @matcha_dim_text; }
 
-/* ---------- folder color variants (symbolic fallback tint;
-   Breeze full-color assets folder-<variant> need no CSS) ---------- */
+/* ---------- folder color variants: custom Matcha SVGs
+   (files-hermes/icons/matcha-folder-*.svg), no Breeze ---------- */
 .folder-matcha image { color: @matcha_folder_matcha; }
 .folder-sage   image { color: @matcha_folder_sage; }
 .folder-clay   image { color: @matcha_folder_clay; }
@@ -270,8 +272,8 @@ window.matcha-solid .quicklook-panel { background: @matcha_surface; }
 }
 
 /* ---------- sidebar place icons + folder icon picker ----------
-   Real Breeze place icons (user-home, folder-pictures, ...), never
-   placeholder tiles. 22px icon in 28px optical box, centered. */
+   Custom Matcha place SVGs (matcha-place-*), never Breeze,
+   never placeholder tiles. 22px in 28px optical box, centered. */
 .sidebar-row image, .sidebar-place image {
   -gtk-icon-size: 22px;
   min-width: 28px; min-height: 28px;
