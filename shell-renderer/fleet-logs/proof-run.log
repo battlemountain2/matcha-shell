@@ -1,0 +1,13 @@
+   Compiling matcha-render v0.2.0 (/home/hatch/workspace/swarm2-renderer)
+    Finished `dev` profile [unoptimized] target(s) in 1.14s
+     Running `target/debug/matcha-render`
+fonts: Geist present=false (matched: Noto Sans), Maple Mono present=false (matched: Noto Sans Mono)
+quads=9 texts=28 icons=25 blur_regions=2 glass_opacity=0.88
+prewarm @1x: 25 rasters cached, 0 errors
+prewarm @2x: 50 rasters cached, 0 errors
+cpu proof: 1600x1000 -> proof-cpu.png (cache hits=25 misses=0)
+cpu proof @2x: 3200x2000 -> proof-cpu@2x.png
+wgpu adapter: llvmpipe (LLVM 20.1.2, 256 bits) (Gl)
+gpu proof: 1600x1000 -> proof-gpu.png
+prewarm @1.5x: 0 errors
+gpu proof @1.5x: 2400x1500 -> proof-gpu@1.5x.png
