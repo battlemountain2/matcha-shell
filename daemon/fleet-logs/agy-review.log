@@ -1,0 +1,61 @@
+Review only — no files modified. (Skipped plan artifact creation since you asked for a read-only critique.)
+
+### Real bugs & edge cases
+
+- **`serve` exits on any transient `accept` or thread-spawn error** — [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L122-L126): `stream?` and `thread::Builder::new().spawn(...)?` terminate the entire daemon on `EMFILE`/`ENFILE`/`EAGAIN`/`EINTR`/`ECONNABORTED` or thread-limit exhaustion.
+- **No write timeout on server or client** — [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L99), [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L133): `set_read_timeout(5s)` is set, `set_write_timeout` is not. A client that stops reading can pin its daemon thread indefinitely.
+- **Every `read_frame` I/O error becomes `E_FRAME`** — [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L108): idle 5 s read timeout (`WouldBlock`/`TimedOut`), `EINTR` (since `r.read(&mut head[..1])` at [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L78) does not retry `EINTR`), `ConnectionReset`, and `UnexpectedEof` all attempt to write `1 0 err E_FRAME <raw OS error>` instead of closing cleanly or distinguishing timeout/disconnect.
+- **Unrecoverable `clipboard list` overflow** — [src/state.rs](file:///home/hatch/workspace/swarm2-daemon/src/state.rs#L116-L119), [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L113-L116): `clipboard add` permits entries near `MAX` (65,536 B), up to 100 entries (~6.5 MiB), while `clipboard list` must fit in a single 64 KiB frame with no pagination. Two ~35 KiB entries permanently break `clipboard list` with `E_FRAME reply too large`; if pinned, `clear` will not fix it and callers have no way to list IDs to `remove`.
+- **Poisoned mutex drops recoverable request ID** — [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L111): returns id `"0"` instead of parsing `req[1]`.
+- **`bind` probe mishandles races/errors** — [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L33-L37):
+  - If a stale socket disappears between `symlink_metadata` and `connect`, `NotFound` aborts `bind` instead of retrying/binding.
+  - If a live daemon's listen backlog is full (`EAGAIN`/`WouldBlock`), the raw error propagates instead of `AddrInUse`.
+  - Concurrent daemon starts can both see `ConnectionRefused`, letting the second unlink the first's freshly bound live socket (no lockfile).
+  - Closing immediately after replying `E_FRAME` to an oversized frame ([src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L82), [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L108)) can trigger `ECONNRESET` on Linux if unread request bytes remain in the socket buffer, preventing the client from reading `E_FRAME`.
+- **`calc` edge cases** — [src/calc.rs](file:///home/hatch/workspace/swarm2-daemon/src/calc.rs):
+  - `"0x10"` silently evaluates to `0` (`0 * 10`) because `b'x'` is always binary multiply ([src/calc.rs](file:///home/hatch/workspace/swarm2-daemon/src/calc.rs#L55)).
+  - Unary `+` (`+5`, `1 + +2`) and scientific notation (`1e5`) fail with `E_CALC` ([src/calc.rs](file:///home/hatch/workspace/swarm2-daemon/src/calc.rs#L37-L48)).
+  - `"what is "` requires exactly one ASCII space ([src/calc.rs](file:///home/hatch/workspace/swarm2-daemon/src/calc.rs#L3)); `"what  is 2+2"` fails.
+  - Fragile invariant: binary ops advance past the operator without trimming ([src/calc.rs](file:///home/hatch/workspace/swarm2-daemon/src/calc.rs#L61)); `"1 + 2"` only works because `self.take('-')` at [src/calc.rs](file:///home/hatch/workspace/swarm2-daemon/src/calc.rs#L37) mutates `self.0` via `trim_start()` even on miss.
+- **`translate` punctuation & whitespace** — [src/state.rs](file:///home/hatch/workspace/swarm2-daemon/src/state.rs#L156-L176): no punctuation stripping (`"hello!"` -> `[hello!]`), collapses whitespace.
+- **Inconsistent whitespace checks** — `translate` rejects whitespace-only text (`!text.trim().is_empty()`, [src/state.rs](file:///home/hatch/workspace/swarm2-daemon/src/state.rs#L115)), while `notifications post` ([src/state.rs](file:///home/hatch/workspace/swarm2-daemon/src/state.rs#L108)) and `clipboard add` ([src/state.rs](file:///home/hatch/workspace/swarm2-daemon/src/state.rs#L124)) accept `"   "`.
+- **CLI arg-joining omission & flag quirks**:
+  - `matcha-shell` joins multi-word args for `calculator query`, `clipboard add`, and `translate`, but not `notifications post` ([src/bin/matcha-shell.rs](file:///home/hatch/workspace/swarm2-daemon/src/bin/matcha-shell.rs#L33-L37)). `matcha-shell msg notifications post hi there` fails with `E_BAD_ARGS` unless quoted.
+  - `matcha-shell` only accepts `--socket` *after* `msg` ([src/bin/matcha-shell.rs](file:///home/hatch/workspace/swarm2-daemon/src/bin/matcha-shell.rs#L20-L25)), and `msg --version` exits 2 while `msg --help` exits 0.
+  - `matcha-shell msg clipboard` exits 2 locally ([src/bin/matcha-shell.rs](file:///home/hatch/workspace/swarm2-daemon/src/bin/matcha-shell.rs#L38)) while `msg clipboard add` exits 1 via daemon `E_BAD_ARGS`.
+  - `matcha-daemon` treats `--help`/`--version` as immediate exit 0 even with trailing invalid flags ([src/bin/matcha-daemon.rs](file:///home/hatch/workspace/swarm2-daemon/src/bin/matcha-daemon.rs#L18-L25)), accepts `--socket ""` and duplicate `--check`, and `--socket --check` silently uses `"--check"` as the socket path ([src/bin/matcha-daemon.rs](file:///home/hatch/workspace/swarm2-daemon/src/bin/matcha-daemon.rs#L26-L27)).
+  - `socket_path` resolves `--socket ""` to `PathBuf::from("")` without error ([src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L6-L10)).
+- **Tests / smoke script**:
+  - `Temp::new` uses `fs::create_dir` (fails if `target/` missing), `Temp::start` leaks an unjoined daemon thread, and `Temp::drop` calls `unwrap()` which can double-panic ([tests/socket.rs](file:///home/hatch/workspace/swarm2-daemon/tests/socket.rs#L9), [tests/socket.rs](file:///home/hatch/workspace/swarm2-daemon/tests/socket.rs#L18), [tests/socket.rs](file:///home/hatch/workspace/swarm2-daemon/tests/socket.rs#L23)).
+  - [smoke.sh](file:///home/hatch/workspace/swarm2-daemon/smoke.sh#L5) hardcodes `"$HOME/.cargo/bin/cargo"` instead of `${CARGO:-cargo}`, sets `TMPDIR="$PWD"` ([smoke.sh](file:///home/hatch/workspace/swarm2-daemon/smoke.sh#L4)), and silently falls through the readiness loop after 100 failed attempts ([smoke.sh](file:///home/hatch/workspace/swarm2-daemon/smoke.sh#L26-L30)).
+  - Missing tests: oversized `clipboard list` reply, idle read timeout, `E_VERSION`/`E_UNKNOWN_VERB`/`E_CALC`/`E_NOT_FOUND` over a real socket, truncated 1–3 byte headers, `sun_path` limit, CLI exit codes.
+
+### Security limits
+
+- **Socket `bind` -> `chmod 0600` TOCTOU window** — [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L40-L41): newly bound socket inherits process `umask` (typically `0755`) until `set_permissions` runs. Create/bind under a restrictive `umask` or verify parent dir first.
+- **Unvalidated parent directory** — [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L28-L30): `DirBuilderExt::mode(0o700)` is masked by `umask` and ignored for existing dirs; no ownership or mode check on `XDG_RUNTIME_DIR` or `/tmp/matcha-<uid>`, enabling pre-creation DoS/hijack on shared `/tmp`.
+- **No peer credentials (`SO_PEERCRED`)** — access control relies solely on filesystem perms.
+- **DoS vectors**: unbounded thread-per-connection ([src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L124)), no per-frame deadline (trickling 1 byte every 4.9 s resets the 5 s read timeout forever), no write timeout, and `bind()`'s `connect` probe spawns a daemon thread per check.
+- **Real UID vs effective UID** — [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L17-L20) parses the first field of `Uid:` from `/proc/self/status` (`ruid`), which can differ from `euid` under setuid/sudo and assumes procfs.
+- **Unescaped OS error text** — [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L108) returns raw `io::Error::to_string()` on the wire.
+- **Clipboard in-memory plaintext with no entry byte cap** (up to ~64 KiB per item).
+
+### Protocol issues
+
+- **Request ID vs version check ordering & normalization** — [src/state.rs](file:///home/hatch/workspace/swarm2-daemon/src/state.rs#L57-L63): ID is validated *before* version, so `["2", "bad", "ping"]` yields `E_FRAME` rather than `E_VERSION`. Leading zeros (`"001"`) are accepted and echoed back stripped (`"1"`).
+- **Non-canonical escape decoding** — [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L67-L68): decoder accepts lowercase `%0a`/`%0d`, encoder emits uppercase only.
+- **Nested ad-hoc encodings** — `help`/`commands list` packs 4 tab-separated columns inside each tab-separated wire field ([src/state.rs](file:///home/hatch/workspace/swarm2-daemon/src/state.rs#L89)); `clipboard list` packs `ID STATUS TEXT` space-separated inside one field ([src/state.rs](file:///home/hatch/workspace/swarm2-daemon/src/state.rs#L118)). Callers must double-parse; CLI output for `clipboard list` joins entries with `\n` while leaving embedded `\n` literal ([src/bin/matcha-shell.rs](file:///home/hatch/workspace/swarm2-daemon/src/bin/matcha-shell.rs#L42-L46)), making multi-line entries ambiguous on stdout.
+- **Misleading error code for full pinned clipboard** — [src/state.rs](file:///home/hatch/workspace/swarm2-daemon/src/state.rs#L129) returns `E_BAD_ARGS` instead of a dedicated capacity/state code (e.g., `E_FULL` / `E_LIMIT`).
+- **Rigid client error parser** — [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L140) requires exactly 5 fields on `err` (cannot add optional trailing metadata later) and accepts `id == "0"` even on non-frame errors.
+- **No error code for timeouts or oversized replies** — both reuse `E_FRAME`, conflating malformed client framing with server limits/idle timeouts.
+- **Connection state on oversized reply** — [src/lib.rs](file:///home/hatch/workspace/swarm2-daemon/src/lib.rs#L113-L116) sends `E_FRAME reply too large` and keeps the connection open, whereas request `E_FRAME` closes it.
+- **No streaming/pagination or event push** — pure request/response; UI shells cannot subscribe to state changes without polling.
+
+### Integrator decisions
+
+1. **Clipboard bounds & recovery**: per-entry byte cap (e.g., 4–8 KiB), pagination/limit on `clipboard list` (or raising `MAX`), and whether full-pinned should get a distinct error code (e.g., `E_FULL`).
+2. **Thread/connection model**: replace unbounded thread-per-connection with a bounded pool or `poll`/`epoll`, plus write timeout, per-frame deadline, and graceful `SIGTERM`/`SIGINT` unlink cleanup (or systemd socket activation).
+3. **Socket hardening**: lockfile around stale-socket check/unlink, dir owner/mode `0700` validation (refusing `/tmp/matcha-<uid>` if not owned by self or group/world-writable), eliminate bind->chmod window, and decide whether `SO_PEERCRED` UID check is required.
+4. **Error/framing contract**: separate `E_TIMEOUT` / `E_TOO_LARGE` (or drop connection silently on idle timeout), allow trailing fields on `err` for forward compatibility, and decide whether `notifications post` should join unquoted words in `matcha-shell` and retain text.
+5. **CLI vs wire output**: add a machine-readable mode (e.g., `--raw`/NUL-delimited/JSON) if shell callers will parse `clipboard list` entries containing newlines, and clarify whether `commands list` registry rows need explicit field framing instead of embedded `\t`.
+6. **UI integration gaps**: whether `notifications post` stores items or stays a counter, Wayland clipboard sync / persistence boundaries, and concrete exec vs delegation contract for `lock` / `files open` / `translate`.

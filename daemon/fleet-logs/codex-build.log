@@ -1,0 +1,1710 @@
+Reading additional input from stdin. Close stdin to start the turn.
+WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.
+- To review requests yourself, run this turn from the TUI.
+- To change the thread's saved reviewer, pass `--config 'approvals_reviewer="auto_review"'` to `codex exec resume`.
+- To disable approval prompts for this and future turns, pass `--config 'approval_policy="never"'` to `codex exec resume`.
+OpenAI Codex v0.179.0
+--------
+workdir: /home/hatch/workspace/swarm2-daemon
+model: gpt-6.3-astra
+provider: openai
+approval: on-request
+sandbox: workspace-write [workdir, /tmp, $TMPDIR]
+reasoning effort: none
+reasoning summaries: none
+session id: 01a2a677-7890-7103-923c-17981c5a05c9
+--------
+user
+Build in the current directory ONLY (~/workspace/swarm2-daemon). VM only; do not touch ~/Personal, ~/Brain, matcha/mocha, nothing published. Cargo is ~/.cargo/bin/cargo. Std-only Rust, no dependencies, no network.
+
+Deliver a self-contained Rust crate:
+- Cargo.toml package `matcha-daemon-ipc`, lib + two bins: `matcha-daemon` (src/bin/matcha-daemon.rs) and `matcha-shell` (src/bin/matcha-shell.rs, the `msg` CLI client). Shared logic in src/lib.rs (split modules ok).
+- Daemon: Unix socket via std::os::unix::net. Path: `--socket PATH` > `$MATCHA_SOCKET` > `$XDG_RUNTIME_DIR/matcha/daemon.sock` (only if absolute) > fallback `/tmp/matcha-<uid>/daemon.sock` (uid from /proc/self/status). Create parent dir mode 0700, socket mode 0600. Stale handling: existing non-socket = refuse; existing socket that accepts a connect = refuse (already running); connection-refused stale socket = remove and rebind. Thread per connection, Arc<Mutex<State>>, 5s read timeout. `--help/--version/--check`. Print listening path on start.
+- Framing: 4-byte big-endian length prefix + UTF-8 payload, max 65536 bytes payload. Payload is tab-separated fields; each field percent-encodes %, tab, LF, CR (so clipboard text/multiline survive). Request: `1<TAB><id:u64><TAB><verb><TAB><args...>`. Response: `1<TAB><id><TAB>ok<TAB><fields...>` or `1<TAB><id><TAB>err<TAB><CODE><TAB><message>`. Support multiple frames per connection until EOF. Error codes: E_VERSION, E_FRAME, E_UNKNOWN_VERB, E_BAD_ARGS, E_NOT_FOUND, E_CALC, E_INTERNAL. Oversized/invalid-UTF8 frame: reply err if possible then close; never panic on client input.
+- Client: `matcha-shell msg [--socket PATH] <verb> [args...]` (also --help/--version). Sends one request, prints decoded response fields space-separated (one field per line for list/commands verbs is fine if documented; simpler: join fields with space, but clipboard list entries each as own line). Exit 0 ok, 1 transport or daemon err, 2 usage. For `calculator query` and `clipboard add` and `translate`, join remaining CLI words into one arg so `msg calculator query 2 x 2` works unquoted.
+- Verbs (Noctalia-shaped so Umbriel binds are a command swap `matcha-shell msg ...`). Daemon owns panel/dock visibility state; shell renders later.
+  ping -> ok pong; status -> ok fields incl protocol=1, panels/dock/clipboard counts; help / commands list -> the one command registry (verb, usage, description, keybind hint) shared by launcher/Mod+K/menus/Settings search;
+  launcher|clipboard|control-center|notifications|wallpaper toggle|show|hide (flip/set state, reply new state);
+  dock toggle|show|hide; wallpaper next (counter++, reply count);
+  notifications clear (count=0) — keep a count field, default 0, plus `notifications post <text>` increments (useful for testing);
+  lock -> daemon must NOT lock itself: reply ok delegated=matcha-lock executed=false (lock is a separate process);
+  files open -> ok delegated=matcha-files executed=false;
+  calculator query <expr> -> natural language: `2 x 2`=4, also * / + - parentheses unary minus decimals, words plus/minus/times, strip leading "what is" and trailing "?"; divide-by-zero / parse error -> E_CALC. Format integers without decimal point.
+  translate <en-es|es-en> <text> -> offline stub small dictionary (hello/hola, thanks/gracias, good morning/buenos dias, etc.), unknown words pass through marked, reply includes stub=true. Document as stub.
+  clipboard list | add <text> | pin <id> | unpin <id> | remove <id> | clear (pinned survive clear) | toggle/show/hide as above. In-memory only, cap 100 entries (evict oldest unpinned), ids monotonic, dedup exact text by moving to front. list fields: one per entry `id pinned|unpinned text`.
+  Aliases for scaffold compat: panel-toggle/panel-show/panel-hide <panel>, dock-toggle/dock-show/dock-hide, wallpaper-next. No game-mode verb (Mod+G gaming untouched — do not add). Do NOT hardcode shell tokens 0.88/blur52/1.4 or stale 0.82/1.55 anywhere; they are shell-side.
+  Keybind hints in registry only: Mod+Space launcher, Super/Mod+V clipboard, Mod+K actions (not Ctrl+K), Mod+E Files. Plugins local-only: note in README, no plugin verb yet (or commands list notes it).
+- Tests: unit (calc incl 2 x 2, framing encode/decode + percent roundtrip, registry covers every verb, clipboard pin survives clear + cap/dedup, toggles, error codes, version mismatch, fallback path logic as pure fn) and integration tests/ with REAL socket round-trip: bind temp socket via lib API, spawn serve loop in thread, client fn sends ping/calculator/clipboard add+list/lock, pipelined two frames on one connection, stale socket rebind, already-running refusal, non-socket refusal, socket perms 0600. Lib must expose bind/serve/client helpers for this.
+- smoke.sh: builds, starts daemon on temp XDG_RUNTIME_DIR, runs msg ping/status/launcher toggle/calculator query 2 x 2/clipboard add/list/pin/clear/list/lock/commands list, asserts outputs, kills daemon, prints PASS. Executable.
+- README.md: architecture, how to run, Umbriel bind examples (Mod+Space etc as command swap), protocol table (every verb, args, reply, errors), framing/versioning rules, socket path/permissions/stale rules, test counts (actual, from cargo test), critique/limits (auth = socket perms only, no D-Bus yet, in-memory clipboard not Wayland clipboard, lock/files delegated not executed, no signal cleanup so socket file may remain stale, thread-per-conn, translate stub, plugins local-only not implemented), integrator file list.
+- Run ~/.cargo/bin/cargo test and ./smoke.sh; fix until green. No warnings ideally. Keep code clean, not overengineered.
+codex
+I’ll inspect the workspace, then build and test the crate offline. I’ll keep build artifacts and temporary sockets inside the current directory.
+exec
+/bin/bash -lc 'pwd; ls -la; ~/.cargo/bin/cargo --version; ~/.cargo/bin/rustc --version' in /home/hatch/workspace/swarm2-daemon
+ succeeded in 243ms:
+/home/hatch/workspace/swarm2-daemon
+total 0
+drwxrws--- 1 root root   62 Dec 24 05:13 .
+drwxrws--- 1 root root 5398 Dec 24 05:12 ..
+dr-xr-xr-x 2 root root   40 Dec 24 05:13 .agents
+dr-xr-xr-x 2 root root   40 Dec 24 05:13 .aws
+dr-xr-xr-x 2 root root   40 Dec 24 05:13 .codex
+dr-xr-xr-x 2 root root   40 Dec 24 05:13 .git
+drwxrws--- 1 root root   60 Dec 24 05:12 fleet-logs
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+rustc 1.100.1 (20ddd0171 2026-11-25)
+
+exec
+/bin/bash -lc 'export CARGO_NET_OFFLINE=true TMPDIR="$PWD"; mkdir -p src/bin tests
+echo '"'/target/' > .gitignore
+cat > Cargo.toml <<'EOF'
+[package]
+name = \"matcha-daemon-ipc\"
+version = \"0.1.0\"
+edition = \"2021\"
+EOF
+cat > src/lib.rs <<'EOF'
+mod calc;
+mod state;
+pub use state::{State,COMMANDS};
+use std::{env,fs,io::{self,Read,Write,ErrorKind},os::unix::{fs::{DirBuilderExt,PermissionsExt,FileTypeExt},net::{UnixListener,UnixStream}},path::{Path,PathBuf},sync::{Arc,Mutex},thread,time::Duration};
+
+pub fn resolve(explicit:Option<PathBuf>,socket:Option<PathBuf>,runtime:Option<PathBuf>,uid:u32)->PathBuf{
+ explicit.or(socket).or_else(||runtime.filter(|p|p.is_absolute()).map(|p|p.join(\"matcha/daemon.sock\"))).unwrap_or_else(||format"'!("/tmp/matcha-{uid}/daemon.sock").into())
+}
+pub fn socket_path(path:Option<PathBuf>)->io::Result<PathBuf>{
+ let var=|key|env::var_os(key).filter(|s|!s.is_empty()).map(PathBuf::from);
+ let socket=var("MATCHA_SOCKET");
+ let runtime=var("XDG_RUNTIME_DIR");
+ let uid=if path.is_none() && socket.is_none() && !runtime.as_ref().is_some_and(|p|p.is_absolute()){
+ fs::read_to_string("/proc/self/status")?.lines().find_map(|s|s.strip_prefix("Uid:")) .and_then(|s|s.split_whitespace().next()?.parse().ok()).ok_or_else(||io::Error::other("missing uid"))?
+ }else{0};
+ Ok(resolve(path,socket,runtime,uid))
+}
+pub fn bind(path:&Path)->io::Result<UnixListener>{
+ if let Some(dir)=path.parent(){fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;}
+ match fs::symlink_metadata(path){
+ Ok(m) if !m.file_type().is_socket()=>return Err(io::Error::new(ErrorKind::AlreadyExists,"refusing non-socket")),
+ Ok(_)=>match UnixStream::connect(path){
+ Ok(_)=>return Err(io::Error::new(ErrorKind::AddrInUse,"already running")),
+ Err(e) if e.kind()==ErrorKind::ConnectionRefused=>fs::remove_file(path)?,
+ Err(e)=>return Err(e)
+ },
+ Err(e) if e.kind()==ErrorKind::NotFound=>(),
+ Err(e)=>return Err(e)
+ }
+ let listener=UnixListener::bind(path)?;
+ fs::set_permissions(path,fs::Permissions::from_mode(0o600))?;
+ Ok(listener)
+}
+
+pub const MAX:usize=65536;
+fn invalid(msg:&str)->io::Error{io::Error::new(ErrorKind::InvalidData,msg)}
+pub fn write_frame(mut w:impl Write,fields:&[impl AsRef<str>])->io::Result<()>{
+ let payload=fields.iter().map(|s|s.as_ref().replace('"'%',\"%25\").replace('\\t',\"%09\").replace('\\n',\"%0A\").replace('\\r',\"%0D\")).collect::<Vec<_>>().join(\"\\t\");
+ if payload.len()>MAX{return Err(invalid(\"frame too large\"))}
+ w.write_all(&(payload.len() as u32).to_be_bytes())?;
+ w.write_all(payload.as_bytes())
+}
+fn decode(s:&str)->io::Result<String>{
+ let mut out=String::new();
+ let mut chars=s.chars();
+ while let Some(c)=chars.next(){
+ out.push(match c{
+ '%'=>match (chars.next(),chars.next()){
+ (Some('2'),Some('5'))=>'%',(Some('0'),Some('9'))=>'\\t',(Some('0'),Some('A'|'a'))=>'\\n',(Some('0'),Some('D'|'d'))=>'\\r',_=>return Err(invalid(\"bad escape\"))
+ },
+ '\\r'|'\\n'=>return Err(invalid(\"unescaped newline\")),
+ c=>c
+ })
+ }
+ Ok(out)
+}
+pub fn read_frame(mut r:impl Read)->io::Result<Option<Vec<String>>>{
+ let mut head=[0;4];
+ if r.read(&mut head[..1])?==0{return Ok(None)}
+ r.read_exact(&mut head[1..])?;
+ let n=u32::from_be_bytes(head) as usize;
+ if n>MAX{return Err(invalid(\"frame too large\"))}
+ let mut bytes=vec"'![0;n];r.read_exact(&mut bytes)?;
+ std::str::from_utf8(&bytes).map_err(|_|invalid("invalid UTF-8"))?.split('"'\\t').map(decode).collect::<Result<_,_>>().map(Some)
+}
+fn error(id:&str,code:&str,msg:&str)->Vec<String>{[\"1\",id,\"err\",code,msg].map(String::from).into()}
+fn connection(mut stream:UnixStream,state:Arc<Mutex<State>>)->io::Result<()>{
+ stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+ loop{
+ let req=match read_frame(&mut stream){
+ Ok(Some(f))=>f,Ok(None)=>return Ok(()),
+ Err(e)=>return write_frame(&mut stream,&error(\"0\",\"E_FRAME\",&e.to_string()))
+ };
+ let reply=state.lock().map(|mut s|s.request(&req)).unwrap_or_else(|_|error(\"0\",\"E_INTERNAL\",\"state unavailable\"));
+ if let Err(e)=write_frame(&mut stream,&reply){
+ if e.kind()"'!=ErrorKind::InvalidData{return Err(e)}
+ write_frame(&mut stream,&error(&reply[1],"E_FRAME","reply too large"))?;
+ }
+ }
+}
+pub fn serve(listener:UnixListener)->io::Result<()>{
+ let state=Arc::new(Mutex::new(State::default()));
+ for stream in listener.incoming(){
+ let stream=stream?;
+ let shared=state.clone();
+ thread::Builder::new().spawn(move||{let _=connection(stream,shared);})?;
+ }
+ Ok(())
+}
+pub fn client(path:&Path,args:&[&str])->io::Result<Vec<String>>{
+ let mut stream=UnixStream::connect(path)?;
+ stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+ let mut req=vec!["1","1"];req.extend_from_slice(args);
+ write_frame(&mut stream,&req)?;
+ let reply=read_frame(stream)?.ok_or_else(||invalid("missing reply"))?;
+ match reply.as_slice(){
+ [v,id,status,fields @ ..] if v=="1" && id=="1" && status=="ok"=>Ok(fields.to_vec()),
+ [v,id,status,code,msg] if v=="1" && (id=="1"||id=="0") && status=="err"=>Err(io::Error::other(format!("{code} {msg}"))),
+ _=>Err(invalid("invalid reply"))
+ }
+}
+EOF' in /home/hatch/workspace/swarm2-daemon
+ succeeded in 0ms:
+exec
+/bin/bash -lc 'export CARGO_NET_OFFLINE=true TMPDIR="$PWD"; cat > src/calc.rs <<'"'EOF'
+pub fn query(input:&str)->Option<String>{
+ let lower=input.trim().to_ascii_lowercase();
+ let expr=lower.strip_prefix(\"what is \").unwrap_or(&lower).trim_end();
+ let expr=expr.strip_suffix('?').unwrap_or(expr);
+ let normalized=expr.split_whitespace().map(|w|match w{\"plus\"=>\"+\",\"minus\"=>\"-\",\"times\"=>\"*\",_=>w}).collect::<Vec<_>>().join(\" \");
+ let mut parser=Parser(normalized.trim());
+ let value=parser.expression(0,0)?;
+ (parser.0.trim().is_empty() && value.is_finite()).then(||if value==0.0{\"0\".into()}else{value.to_string()})
+}
+struct Parser<'a>(&'a str);
+impl Parser<'_>{
+ fn take(&mut self,c:char)->bool{
+ self.0=self.0.trim_start();
+ if let Some(rest)=self.0.strip_prefix(c){self.0=rest;true}else{false}
+ }
+ fn expression(&mut self,min:u8,depth:u8)->Option<f64>{
+ if depth>64{return None}
+ let mut lhs=if self.take('-'){-self.expression(3,depth+1)?}
+ else if self.take('('){
+ let val=self.expression(0,depth+1)?;
+ if "'!self.take('"')'){return None} val
+ }else{
+ let n=self.0.bytes().take_while(|b|b.is_ascii_digit()||*b==b'.').count();
+ let val=self.0[..n].parse().ok()?;self.0=&self.0[n..];val
+ };
+ loop{
+ self.0=self.0.trim_start();
+ let Some(op)=self.0.as_bytes().first().copied() else{break};
+ let precedence=match op{b'+'|b'-'=>1,b'*'|b'x'|b'/'=>2,_=>break};
+ if precedence<min{break}
+ self.0=&self.0[1..];
+ let rhs=self.expression(precedence+1,depth+1)?;
+ lhs=match op{b'+'=>lhs+rhs,b'-'=>lhs-rhs,b'/'=>lhs/rhs,_=>lhs*rhs};
+ if "'!lhs.is_finite(){return None}
+ }
+ Some(lhs)
+ }
+}
+EOF
+cat > src/state.rs <<'"'EOF'
+use crate::error;
+const PANELS:[&str;5]=[\"launcher\",\"clipboard\",\"control-center\",\"notifications\",\"wallpaper\"];
+const VIS:&str=\"toggle|show|hide\";
+pub const COMMANDS:&[(&str,&str,&str,&str)]=&[
+ (\"ping\",\"\",\"Check connectivity\",\"\"),
+ (\"status\",\"\",\"Show daemon counts\",\"\"),
+ (\"help\",\"\",\"List commands\",\"\"),
+ (\"commands\",\"list\",\"List actions\",\"Mod+K\"),
+ (\"launcher\",VIS,\"Control launcher\",\"Mod+Space\"),
+ (\"clipboard\",\"toggle|show|hide|list|add TEXT|pin ID|unpin ID|remove ID|clear\",\"Manage history\",\"Super/Mod+V\"),
+ (\"control-center\",VIS,\"Control settings panel\",\"\"),
+ (\"notifications\",\"toggle|show|hide|clear|post TEXT\",\"Manage notifications\",\"\"),
+ (\"wallpaper\",\"toggle|show|hide|next\",\"Control wallpaper\",\"\"),
+ (\"dock\",VIS,\"Control dock\",\"\"),
+ (\"lock\",\"\",\"Delegate lock\",\"\"),
+ (\"files\",\"open\",\"Delegate Files\",\"Mod+E\"),
+ (\"calculator\",\"query EXPR\",\"Calculate expression\",\"\"),
+ (\"translate\",\"en-es|es-en TEXT\",\"Translate offline (stub)\",\"\"),
+ (\"panel-toggle\",\"PANEL\",\"Toggle panel\",\"\"),(\"panel-show\",\"PANEL\",\"Show panel\",\"\"),(\"panel-hide\",\"PANEL\",\"Hide panel\",\"\"),
+ (\"dock-toggle\",\"\",\"Toggle dock\",\"\"),(\"dock-show\",\"\",\"Show dock\",\"\"),(\"dock-hide\",\"\",\"Hide dock\",\"\"),
+ (\"wallpaper-next\",\"\",\"Advance wallpaper\",\"\")
+];
+#[derive(Default)]
+pub struct State{
+ panels:[bool;5],dock:bool,notifications:u64,wallpaper:u64,serial:u64,history:Vec<Entry>
+}
+struct Entry{id:u64,pinned:bool,text:String}
+type Failure=(&'static str,&'static str);
+type Reply=Result<Vec<String>,Failure>;
+const BAD:Failure=(\"E_BAD_ARGS\",\"invalid arguments\");
+const MISSING:Failure=(\"E_NOT_FOUND\",\"entry not found\");
+fn one(value:impl ToString)->Reply{Ok(vec"'![value.to_string()])}
+fn increment(n:&mut u64)->Result<u64,Failure>{
+ *n=n.checked_add(1).ok_or(("E_INTERNAL","counter exhausted"))?;Ok(*n)
+}
+fn number(s:&str)->Option<u64>{
+ s.bytes().all(|b|b.is_ascii_digit()).then(||s.parse().ok()).flatten()
+}
+impl State{
+ pub fn request(&mut self,fields:&[String])->Vec<String>{
+ let id=fields.get(1).and_then(|s|number(s)).map(|n|n.to_string());
+ let Some(id)=id else{return error("0","E_FRAME","invalid request id")};
+ if fields[0]!="1"{return error(&id,"E_VERSION","expected protocol 1")}
+ if fields.len()<3 || fields[2].is_empty(){return error(&id,"E_FRAME","missing verb")}
+ let args=fields[2..].iter().map(String::as_str).collect::<Vec<_>>();
+ match self.run(&args){
+ Ok(values)=>{let mut out=vec!["1".into(),id,"ok".into()];out.extend(values);out}
+ Err((code,msg))=>error(&id,code,msg)
+ }
+ }
+ fn run(&mut self,args:&[&str])->Reply{
+ match args{
+ ["ping"]=>one("pong"),
+ ["status"]=>Ok(vec!["protocol=1".into(),format!("panels={}",self.panels.iter().filter(|&&v|v).count()),format!("dock={}",self.dock as u8),format!("clipboard={}",self.history.len()),format!("notifications={}",self.notifications),format!("wallpaper={}",self.wallpaper)]),
+ ["help"]|["commands","list"]=>Ok(COMMANDS.iter().map(|(v,u,d,k)|format!("{v}'"\\t{u}\\t{d}\\t{k}\")).collect()),
+ [\"panel-toggle\"|\"panel-hide\"|\"panel-show\",panel] if PANELS.contains(panel)=>self.run(&[panel,&args[0][6..]]),
+ [\"dock-toggle\"|\"dock-hide\"|\"dock-show\"]=>self.run(&[\"dock\",&args[0][5..]]),
+ [name,action @ (\"toggle\"|\"show\"|\"hide\")] if *name==\"dock\"||PANELS.contains(name)=>{
+ let visible=if *name==\"dock\"{&mut self.dock}else{&mut self.panels[PANELS.iter().position(|s|s==name).ok_or(BAD)?]};
+ *visible=match *action{\"toggle\"=>"'!*visible,"show"=>true,_=>false};
+ one(if *visible{"shown"}else{"hidden"})
+ }
+ ["wallpaper","next"]|["wallpaper-next"]=>one(increment(&mut self.wallpaper)?),
+ ["notifications","post",text] if !text.is_empty()=>one(increment(&mut self.notifications)?),
+ ["notifications","clear"]=>{self.notifications=0;one(0)}
+ ["lock"]|["files","open"]=>Ok(vec![format!("delegated=matcha-{}",args[0]),"executed=false".into()]),
+ ["calculator","query",expr]=>one(crate::calc::query(expr).ok_or(("E_CALC","invalid calculation"))?),
+ ["translate",dir @ ("en-es"|"es-en"),text] if !text.trim().is_empty()=>Ok(vec![translate(dir,text),"stub=true".into()]),
+ ["clipboard","list"]=>Ok(self.history.iter().map(|e|format!("{} {} {}",e.id,if e.pinned{"pinned"}else{"unpinned"},e.text)).collect()),
+ ["clipboard","clear"]=>{self.history.retain(|e|e.pinned);one(self.history.len())}
+ ["clipboard","add",text] if !text.is_empty()=>{
+ let entry=if let Some(i)=self.history.iter().position(|e|e.text==*text){self.history.remove(i)}else{
+ if self.history.len()==100{
+ let i=self.history.iter().rposition(|e|!e.pinned).ok_or(("E_BAD_ARGS","all entries pinned"))?;
+ self.history.remove(i);
+ }
+ Entry{id:increment(&mut self.serial)?,pinned:false,text:text.to_string()}
+ };
+ let id=entry.id;self.history.insert(0,entry);one(id)
+ }
+ ["clipboard",action @ ("pin"|"unpin"|"remove"),s]=>{
+ let id=number(s).ok_or(BAD)?;
+ let i=self.history.iter().position(|e|e.id==id).ok_or(MISSING)?;
+ if *action=="remove"{self.history.remove(i);}else{self.history[i].pinned=*action=="pin";}
+ one(id)
+ }
+ [verb,..] if COMMANDS.iter().any(|c|c.0==*verb)=>Err(BAD),
+ _=>Err(("E_UNKNOWN_VERB","unknown verb"))
+ }
+ }
+}
+fn translate(dir:&str,text:&str)->String{
+ let dict=[("good morning","buenos dias"),("hello","hola"),("thanks","gracias"),("goodbye","adios"),("yes","si"),("friend","amigo"),("water","agua")];
+ let words=text.split_whitespace().collect::<Vec<_>>();
+ let mut rest=&words[..];let mut out=Vec::new();
+ while let Some(first)=rest.first(){
+ let mut consumed=1;
+ let mut translated=None;
+ for (en,es) in dict{
+ let (from,to)=if dir=="en-es"{(en,es)}else{(es,en)};
+ let n=from.split_whitespace().count();
+ if rest.len()>=n && rest[..n].join(" ").eq_ignore_ascii_case(from){translated=Some(to.to_string());consumed=n;break}
+ }
+ out.push(translated.unwrap_or_else(||format!("[{first}]")));rest=&rest[consumed..];
+ }
+ out.join(" ")
+}
+EOF' in /home/hatch/workspace/swarm2-daemon
+ succeeded in 0ms:
+codex
+The socket, framing, and state handlers are in place. I chose `shown` and `hidden` for visibility replies. If all 100 clipboard entries are pinned, adding a new entry returns `E_BAD_ARGS` and preserves the history. I’ll document both choices and test them.
+exec
+/bin/bash -lc 'export CARGO_NET_OFFLINE=true TMPDIR="$PWD"; cat > src/bin/matcha-daemon.rs <<'"'EOF'
+use matcha_daemon_ipc::{bind,serve,socket_path};
+use std::{env,io,process};
+const HELP:&str=\"Usage: matcha-daemon [--socket PATH] [--check] | --help | --version\";
+fn main(){
+ if let Err(e)=run(){eprintln"'!("matcha-daemon: {e}");process::exit(1)}
+}
+fn run()->io::Result<()>{
+ let mut args=env::args_os().skip(1);
+ let mut path=None;let mut check=false;
+ while let Some(arg)=args.next(){
+ match arg.to_str(){
+ Some("--help")=>{println!("{HELP}");return Ok(())}
+ Some("--version")=>{println!("matcha-daemon {}",env!("CARGO_PKG_VERSION"));return Ok(())}
+ Some("--check")=>check=true,
+ Some("--socket") if path.is_none() && args.len()>0=>path=args.next().map(Into::into),
+ _=>{eprintln!("{HELP}");process::exit(2)}
+ }
+ }
+ let path=socket_path(path)?;
+ if check{
+ UnixCheck::validate(&path)?;
+ println!("protocol=1 socket={}",path.display());return Ok(())
+ }
+ let listener=bind(&path)?;
+ println!("listening on {}",path.display());
+ serve(listener)
+}
+EOF
+sed -i '"'s/UnixCheck::validate(\\&path)?;/std::os::unix::net::SocketAddr::from_pathname(\\&path)?;/' src/bin/matcha-daemon.rs
+cat > src/bin/matcha-shell.rs <<'EOF'
+use matcha_daemon_ipc::{client,socket_path,COMMANDS};
+use std::{env,process};
+const HELP:&str=\"Usage: matcha-shell msg [--socket PATH] VERB [ARGS...] | --help | --version\";
+fn usage()->"'!{eprintln!("{HELP}");process::exit(2)}
+fn main(){
+ let mut args=env::args_os().skip(1).peekable();
+ match args.next().as_deref().and_then(|s|s.to_str()){
+ Some("--help")=>{println!("{HELP}");return}
+ Some("--version")=>{println!("matcha-shell {}",env!("CARGO_PKG_VERSION"));return}
+ Some("msg")=>(),
+ _=>usage()
+ }
+ let path=if args.peek().is_some_and(|a|a=="--socket"){args.next();Some(args.next().unwrap_or_else(||usage()).into())}else{None};
+ let words=args.map(|a|a.into_string().unwrap_or_else(|_|usage())).collect::<Vec<_>>();
+ let mut args=words.iter().map(String::as_str).collect::<Vec<_>>();
+ let joined;
+ match args.as_slice(){
+ []=>usage(),
+ ["--help"]=>{println!("{HELP}");return}
+ ["calculator","query",_,..]|["clipboard","add",_,..]|["translate",_,_,..]=>{
+ joined=args[2..].join(" ");args.truncate(2);args.push(&joined);
+ }
+ [verb] if COMMANDS.iter().any(|c|c.0==*verb&&!c.1.is_empty())=>usage(),
+ _=>()
+ }
+ match socket_path(path).and_then(|p|client(&p,&args)){
+ Ok(fields)=>if !fields.is_empty(){
+ let sep=if matches!(args.as_slice(),["clipboard","list"]|["commands","list"]|["help"]){"'"\\n\"}else{\" \"};
+ println"'!("{}",fields.join(sep))
+ },
+ Err(e)=>{eprintln!("{e}");process::exit(1)}
+ }
+}
+EOF
+~/.cargo/bin/cargo check --offline; git status --short' in /home/hatch/workspace/swarm2-daemon
+ exited 128 in 283ms:
+    Checking matcha-daemon-ipc v0.1.0 (/home/hatch/workspace/swarm2-daemon)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.30s
+fatal: not a git repository (or any parent up to mount point /home)
+Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).
+
+exec
+/bin/bash -lc 'export CARGO_NET_OFFLINE=true TMPDIR="$PWD"; cat >> src/lib.rs <<'"'EOF'
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test] fn arithmetic(){
+ for (s,result) in [(\"2 x 2\",\"4\"),(\"what is 3 plus 2 times 4 minus 1?\",\"10\"),(\"-(.5+1.5)*3/2\",\"-3\"),(\"8/2/2\",\"2\")]{
+ assert_eq"'!(calc::query(s).as_deref(),Some(result))
+ }
+ for s in ["1/0","1 2","1+","(2","🙂",&"-".repeat(50000)]{assert!(calc::query(s).is_none())}
+ }
+ #[test] fn framing(){
+ let mut bytes=vec![];
+ let fields=["%09'"\\t\\n\\r🌸\",\"\"];
+ write_frame(&mut bytes,&fields).unwrap();
+ assert_eq"'!(&bytes[4..],"%2509%09%0A%0D🌸'"\\t\".as_bytes());
+ assert_eq"'!(read_frame(&bytes[..]).unwrap().unwrap(),fields);
+ assert!(write_frame(vec![],&["x".repeat(MAX+1)]).is_err());
+ assert!(read_frame(&b"'"\\0\\0\\0\\x01%\"[..]).is_err())
+ }
+ fn send(state:&mut State,s:&str)->Vec<String>{
+ state.request(&format"'!("1 42 {s}").split_whitespace().map(String::from).collect::<Vec<_>>())
+ }
+ #[test] fn registry(){
+ let mut state=State::default();
+ let mut verbs=vec![];
+ for line in ["ping","status","help","commands list","launcher toggle","clipboard list","control-center hide","notifications clear","wallpaper next","dock show","lock","files open","calculator query 1","translate en-es hello","panel-toggle launcher","panel-show clipboard","panel-hide wallpaper","dock-toggle","dock-show","dock-hide","wallpaper-next"]{
+ assert_eq!(send(&mut state,line)[2],"ok","{line}");
+ verbs.push(line.split_whitespace().next().unwrap())
+ }
+ assert_eq!(verbs,COMMANDS.iter().map(|c|c.0).collect::<Vec<_>>());
+ assert_eq!(send(&mut state,"help"),send(&mut state,"commands list"))
+ }
+ #[test] fn visibility(){
+ let mut s=State::default();
+ for (cmd,result) in [("launcher toggle","shown"),("panel-toggle launcher","hidden"),("dock-show","shown"),("dock toggle","hidden"),("notifications post hi","1"),("notifications clear","0"),("wallpaper-next","1"),("wallpaper next","2")]{
+ assert_eq!(send(&mut s,cmd)[3],result)
+ }
+ }
+ #[test] fn clipboard(){
+ let mut s=State::default();
+ send(&mut s,"clipboard add first");send(&mut s,"clipboard pin 1");
+ for i in 0..100{send(&mut s,&format!("clipboard add {i}"));}
+ let list=send(&mut s,"clipboard list");
+ assert_eq!(list.len(),103);assert_eq!(list[102],"1 pinned first");assert_eq!(list[101],"3 unpinned 1");
+ assert_eq!(send(&mut s,"clipboard add first")[3],"1");
+ assert_eq!(send(&mut s,"clipboard list")[3],"1 pinned first");
+ send(&mut s,"clipboard clear");assert_eq!(&send(&mut s,"clipboard list")[3..],["1 pinned first"]);
+ send(&mut s,"clipboard unpin 1");send(&mut s,"clipboard remove 1");
+ assert_eq!(send(&mut s,"clipboard add new")[3],"102")
+ }
+ #[test] fn full_pinned(){
+ let mut s=State::default();
+ for n in 1..=100{send(&mut s,&format!("clipboard add {n}"));send(&mut s,&format!("clipboard pin {n}"));}
+ assert_eq!(send(&mut s,"clipboard add extra")[3],"E_BAD_ARGS");
+ assert_eq!(send(&mut s,"clipboard list").len(),103);
+ }
+ #[test] fn errors(){
+ let mut s=State::default();
+ for (cmd,code) in [("","E_FRAME"),("bogus","E_UNKNOWN_VERB"),("dock bad","E_BAD_ARGS"),("clipboard pin 1","E_NOT_FOUND"),("calculator query 1/0","E_CALC")]{
+ assert_eq!(&send(&mut s,cmd)[2..4],["err",code])
+ }
+ assert_eq!(s.request(&["2".into(),"7".into(),"ping".into()])[3],"E_VERSION");
+ }
+ #[test] fn paths(){
+ assert_eq!(resolve(None,None,Some("relative".into()),12),Path::new("/tmp/matcha-12/daemon.sock"));
+ assert_eq!(resolve(None,None,Some("/run".into()),12),Path::new("/run/matcha/daemon.sock"));
+ assert_eq!(resolve(None,Some("env".into()),None,12),Path::new("env"));
+ assert_eq!(resolve(Some("cli".into()),Some("env".into()),None,12),Path::new("cli"))
+ }
+ #[test] fn translation(){
+ let mut s=State::default();
+ assert_eq!(&send(&mut s,"translate es-en hola")[3..],["hello","stub=true"]);
+ let req=["1","1","translate","en-es","good morning Alex"].map(String::from);
+ assert_eq!(s.request(&req)[3],"buenos dias [Alex]")
+ }
+}
+EOF
+cat > tests/socket.rs <<'"'EOF'
+use matcha_daemon_ipc::*;
+use std::{fs,io::{ErrorKind,Write},os::unix::{fs::PermissionsExt,net::UnixStream},path::PathBuf,thread};
+struct Temp(PathBuf);
+impl Temp{
+ fn new(name:&str)->Self{
+ let dir=PathBuf::from(format"'!("target/socket-{}-{name}",std::process::id()));
+ fs::create_dir(&dir).unwrap();Self(dir)
+ }
+ fn path(&self)->PathBuf{self.0.join("matcha/daemon.sock")}
+ fn start(&self){
+ let listener=bind(&self.path()).unwrap();
+ thread::spawn(move||serve(listener).unwrap());
+ }
+}
+impl Drop for Temp{fn drop(&mut self){fs::remove_dir_all(&self.0).unwrap()}}
+#[test]fn round_trip(){
+ let dir=Temp::new("round");dir.start();
+ let call=|args:&[&str]|client(&dir.path(),args).unwrap();
+ assert_eq!(call(&["ping"]),["pong"]);
+ assert_eq!(call(&["calculator","query","2 x 2"]),["4"]);
+ assert_eq!(call(&["clipboard","add","hello'"\\t%\\r\\nworld\"]),[\"1\"]);
+ assert_eq"'!(call(&["clipboard","list"]),["1 unpinned hello'"\\t%\\r\\nworld\"]);
+ assert_eq"'!(call(&["lock"]),["delegated=matcha-lock","executed=false"]);
+}
+#[test]fn pipeline(){
+ let dir=Temp::new("pipe");dir.start();
+ let mut stream=UnixStream::connect(dir.path()).unwrap();
+ for id in ["1","2"]{write_frame(&mut stream,&["1",id,"dock","toggle"]).unwrap()}
+ for (id,value) in [("1","shown"),("2","hidden")]{assert_eq!(read_frame(&mut stream).unwrap().unwrap(),["1",id,"ok",value])}
+}
+#[test]fn malformed(){
+ let dir=Temp::new("bad");dir.start();
+ for raw in [&b"'"\\0\\x01\\0\\x01\"[..],b\"\\0\\0\\0\\x01\\xff\"]{
+ let mut stream=UnixStream::connect(dir.path()).unwrap();stream.write_all(raw).unwrap();
+ assert_eq"'!(read_frame(&mut stream).unwrap().unwrap()[3],"E_FRAME");
+ assert_eq!(read_frame(stream).unwrap(),None)
+ }
+}
+#[test]fn stale_and_live(){
+ let dir=Temp::new("stale");let path=dir.path();
+ drop(bind(&path).unwrap());let _listener=bind(&path).unwrap();
+ assert_eq!(bind(&path).unwrap_err().kind(),ErrorKind::AddrInUse);
+ for (p,mode) in [(path.as_path(),0o600),(path.parent().unwrap(),0o700)]{assert_eq!(fs::metadata(p).unwrap().permissions().mode()&0o777,mode)}
+}
+#[test]fn preserve_file(){
+ let dir=Temp::new("file");let path=dir.0.join("file");fs::write(&path,"keep").unwrap();
+ assert_eq!(bind(&path).unwrap_err().kind(),ErrorKind::AlreadyExists);
+ assert_eq!(fs::read_to_string(path).unwrap(),"keep")
+}
+EOF
+~/.cargo/bin/cargo fmt; ~/.cargo/bin/cargo test' in /home/hatch/workspace/swarm2-daemon
+ exited 101 in 3493ms:
+error: 'cargo-fmt' is not installed for the toolchain 'stable-x86_64-unknown-linux-gnu'.
+help: run `rustup component add rustfmt` to install it
+   Compiling matcha-daemon-ipc v0.1.0 (/home/hatch/workspace/swarm2-daemon)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.10s
+     Running unittests src/lib.rs (target/debug/build/matcha-daemon-ipc/a0a01f4f21d6dd70/out/matcha_daemon_ipc-a0a01f4f21d6dd70)
+
+running 9 tests
+test tests::framing ... ok
+test tests::clipboard ... ok
+test tests::errors ... ok
+test tests::paths ... ok
+test tests::registry ... ok
+test tests::full_pinned ... ok
+test tests::visibility ... ok
+test tests::translation ... ok
+test tests::arithmetic ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/bin/matcha-daemon.rs (target/debug/build/matcha-daemon-ipc/49e8f378b63df966/out/matcha_daemon-49e8f378b63df966)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/matcha-shell.rs (target/debug/build/matcha-daemon-ipc/2326c702c4d344e0/out/matcha_shell-2326c702c4d344e0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/socket.rs (target/debug/build/matcha-daemon-ipc/66cb78d66808d8ee/out/socket-66cb78d66808d8ee)
+
+running 5 tests
+test malformed ... FAILED
+test preserve_file ... ok
+test pipeline ... FAILED
+test stale_and_live ... FAILED
+test round_trip ... FAILED
+
+failures:
+
+---- malformed stdout ----
+
+thread 'malformed' (529) panicked at tests/socket.rs:11:34:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- pipeline stdout ----
+
+thread 'pipeline' (530) panicked at tests/socket.rs:11:34:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- stale_and_live stdout ----
+
+thread 'stale_and_live' (533) panicked at tests/socket.rs:41:19:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- round_trip stdout ----
+
+thread 'round_trip' (532) panicked at tests/socket.rs:11:34:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+
+failures:
+    malformed
+    pipeline
+    round_trip
+    stale_and_live
+
+test result: FAILED. 1 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `--test socket`
+
+exec
+/bin/bash -lc 'TMPDIR="$PWD" CARGO_NET_OFFLINE=true ~/.cargo/bin/cargo test --offline --test socket' in /home/hatch/workspace/swarm2-daemon
+2026-12-24T05:15:27.855210Z ERROR codex_app_server::bespoke_event_handling: client approval request failed
+ exited 1:
+2026-12-24T05:15:27.940545Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: "Rejected(\"approval request failed\")" }
+exec
+/bin/bash -lc 'export CARGO_NET_OFFLINE=true TMPDIR="$PWD"; which rustfmt; ls ~/.rustup/toolchains/*/bin/; ls /usr/bin/*fmt*; ls target/debug; cat /proc/self/status | grep Seccomp' in /home/hatch/workspace/swarm2-daemon
+ succeeded in 149ms:
+/home/hatch/.cargo/bin/rustfmt
+cargo
+rust-gdb
+rust-gdbgui
+rust-lldb
+rustc
+rustdoc
+/usr/bin/fmt
+/usr/bin/numfmt
+build
+examples
+incremental
+matcha-daemon
+matcha-shell
+Seccomp:	2
+Seccomp_filters:	6
+
+codex
+All nine unit tests passed. The sandbox denied Unix socket binding, and the approval request for an offline rerun failed. I’ll keep the real-socket tests intact, check the smoke script, and verify the protocol independently with a connected Unix socket pair if the sandbox allows it.
+exec
+/bin/bash -lc 'export CARGO_NET_OFFLINE=true TMPDIR="$PWD"; cat > smoke.sh <<'"'EOF'
+#"'!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+export TMPDIR="$PWD" CARGO_NET_OFFLINE=true
+"$HOME/.cargo/bin/cargo" build --offline
+unset MATCHA_SOCKET
+XDG_RUNTIME_DIR=$(mktemp -d "$PWD/target/smoke.XXXXXXXX")
+export XDG_RUNTIME_DIR
+target/debug/matcha-daemon &
+pid=$!
+cleanup() {
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    rm -rf -- "$XDG_RUNTIME_DIR"
+}
+trap cleanup EXIT
+msg() { target/debug/matcha-shell msg "$@"; }
+expect() {
+    local want=$1 actual
+    shift
+    actual=$(msg "$@")
+    if [[ "$actual" != "$want" ]]; then
+        printf '"'Expected <%s>, got <%s> for %s\\n' \""'$want" "$actual" "$*" >&2
+        exit 1
+    fi
+}
+for ((i=0; i<100; i++)); do
+    if msg ping >/dev/null 2>&1; then break; fi
+    kill -0 "$pid"
+    sleep .03
+done
+expect pong ping
+expect '"'protocol=1 panels=0 dock=0 clipboard=0 notifications=0 wallpaper=0' status
+expect shown launcher toggle
+expect 4 calculator query 2 x 2
+expect 1 clipboard add hello world
+expect '1 unpinned hello world' clipboard list
+expect 1 clipboard pin 1
+expect 1 clipboard clear
+expect '1 pinned hello world' clipboard list
+expect 'delegated=matcha-lock executed=false' lock
+commands="'$(msg commands list)
+[[ "$commands" == *$'"'commands\\tlist\\tList actions\\tMod+K'* ]]
+[[ \""'$commands" == *$'"'launcher\\ttoggle|show|hide\\tControl launcher\\tMod+Space'* ]]
+cleanup
+trap - EXIT
+echo PASS
+EOF
+chmod +x smoke.sh
+./smoke.sh; find /usr /opt ~/.rustup -name rustfmt -type f 2>/dev/null; python3 -c 'import socket;print(socket.socketpair())'" in /home/hatch/workspace/swarm2-daemon
+ succeeded in 7840ms:
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.23s
+matcha-daemon: Operation not permitted (os error 1)
+./smoke.sh: line 29: kill: (15) - No such process
+(<socket.socket fd=3, family=1, type=1, proto=0>, <socket.socket fd=4, family=1, type=1, proto=0>)
+
+exec
+/bin/bash -lc ./smoke.sh in /home/hatch/workspace/swarm2-daemon
+2026-12-24T05:15:56.377259Z ERROR codex_app_server::bespoke_event_handling: client approval request failed
+ exited 1:
+2026-12-24T05:15:56.448928Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: "Rejected(\"approval request failed\")" }
+exec
+/bin/bash -lc 'export CARGO_NET_OFFLINE=true TMPDIR="$PWD"; cat >> src/lib.rs <<'"'EOF'
+
+#[cfg(test)]
+#[test]
+fn connected_stream() {
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let worker = thread::spawn(move || connection(server, Arc::default()));
+    for args in [
+        &[\"1\", \"1\", \"ping\"][..],
+        &[\"1\", \"2\", \"clipboard\", \"add\", \"a\\tb\\n%\"],
+        &[\"1\", \"3\", \"clipboard\", \"list\"],
+        &[\"1\", \"4\", \"calculator\", \"query\", \"2 x 2\"],
+        &[\"1\", \"5\", \"lock\"],
+    ] {
+        write_frame(&mut client, args).unwrap();
+    }
+    for expected in [
+        &[\"1\", \"1\", \"ok\", \"pong\"][..],
+        &[\"1\", \"2\", \"ok\", \"1\"],
+        &[\"1\", \"3\", \"ok\", \"1 unpinned a\\tb\\n%\"],
+        &[\"1\", \"4\", \"ok\", \"4\"],
+        &[\"1\", \"5\", \"ok\", \"delegated=matcha-lock\", \"executed=false\"],
+    ] {
+        assert_eq"'!(read_frame(&mut client).unwrap().unwrap(), expected);
+    }
+    client.write_all(&[0, 0, 0, 1, 255]).unwrap();
+    assert_eq!(read_frame(&mut client).unwrap().unwrap()[3], "E_FRAME");
+    assert!(read_frame(client).unwrap().is_none());
+    worker.join().unwrap().unwrap();
+}
+EOF
+~/.cargo/bin/cargo test --lib; ls -la; which clang-format || true' in /home/hatch/workspace/swarm2-daemon
+ succeeded in 5725ms:
+   Compiling matcha-daemon-ipc v0.1.0 (/home/hatch/workspace/swarm2-daemon)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.30s
+     Running unittests src/lib.rs (target/debug/build/matcha-daemon-ipc/a0a01f4f21d6dd70/out/matcha_daemon_ipc-a0a01f4f21d6dd70)
+
+running 10 tests
+test tests::clipboard ... ok
+test connected_stream ... FAILED
+test tests::errors ... ok
+test tests::framing ... ok
+test tests::full_pinned ... ok
+test tests::paths ... ok
+test tests::registry ... ok
+test tests::translation ... ok
+test tests::visibility ... ok
+test tests::arithmetic ... ok
+
+failures:
+
+---- connected_stream stdout ----
+
+thread 'connected_stream' (152) panicked at src/lib.rs:191:40:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    connected_stream
+
+test result: FAILED. 9 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `--lib`
+total 16
+drwxrws--- 1 root root  166 Dec 24 05:16 .
+drwxrws--- 1 root root 5430 Dec 24 05:13 ..
+dr-xr-xr-x 2 root root   40 Dec 24 05:16 .agents
+dr-xr-xr-x 2 root root   40 Dec 24 05:16 .aws
+dr-xr-xr-x 2 root root   40 Dec 24 05:16 .codex
+dr-xr-xr-x 2 root root   40 Dec 24 05:16 .git
+-rw-rw---- 1 root root    9 Dec 24 05:13 .gitignore
+-rw-rw---- 1 root root  161 Dec 24 05:14 Cargo.lock
+-rw-rw---- 1 root root   72 Dec 24 05:13 Cargo.toml
+drwxrws--- 1 root root   60 Dec 24 05:12 fleet-logs
+-rwxrwx--- 1 root root 1381 Dec 24 05:15 smoke.sh
+drwxrws--- 1 root root   48 Dec 24 05:14 src
+drwxrws--- 1 root root   72 Dec 24 05:15 target
+drwxrws--- 1 root root   18 Dec 24 05:15 tests
+
+exec
+/bin/bash -lc 'export CARGO_NET_OFFLINE=true TMPDIR="$PWD"; nl -ba src/lib.rs | tail -30; cat src/bin/matcha-daemon.rs' in /home/hatch/workspace/swarm2-daemon
+ succeeded in 504ms:
+   177	}
+   178	
+   179	#[cfg(test)]
+   180	#[test]
+   181	fn connected_stream() {
+   182	    let (mut client, server) = UnixStream::pair().unwrap();
+   183	    let worker = thread::spawn(move || connection(server, Arc::default()));
+   184	    for args in [
+   185	        &["1", "1", "ping"][..],
+   186	        &["1", "2", "clipboard", "add", "a\tb\n%"],
+   187	        &["1", "3", "clipboard", "list"],
+   188	        &["1", "4", "calculator", "query", "2 x 2"],
+   189	        &["1", "5", "lock"],
+   190	    ] {
+   191	        write_frame(&mut client, args).unwrap();
+   192	    }
+   193	    for expected in [
+   194	        &["1", "1", "ok", "pong"][..],
+   195	        &["1", "2", "ok", "1"],
+   196	        &["1", "3", "ok", "1 unpinned a\tb\n%"],
+   197	        &["1", "4", "ok", "4"],
+   198	        &["1", "5", "ok", "delegated=matcha-lock", "executed=false"],
+   199	    ] {
+   200	        assert_eq!(read_frame(&mut client).unwrap().unwrap(), expected);
+   201	    }
+   202	    client.write_all(&[0, 0, 0, 1, 255]).unwrap();
+   203	    assert_eq!(read_frame(&mut client).unwrap().unwrap()[3], "E_FRAME");
+   204	    assert!(read_frame(client).unwrap().is_none());
+   205	    worker.join().unwrap().unwrap();
+   206	}
+use matcha_daemon_ipc::{bind,serve,socket_path};
+use std::{env,io,process};
+const HELP:&str="Usage: matcha-daemon [--socket PATH] [--check] | --help | --version";
+fn main(){
+ if let Err(e)=run(){eprintln!("matcha-daemon: {e}");process::exit(1)}
+}
+fn run()->io::Result<()>{
+ let mut args=env::args_os().skip(1);
+ let mut path=None;let mut check=false;
+ while let Some(arg)=args.next(){
+ match arg.to_str(){
+ Some("--help")=>{println!("{HELP}");return Ok(())}
+ Some("--version")=>{println!("matcha-daemon {}",env!("CARGO_PKG_VERSION"));return Ok(())}
+ Some("--check")=>check=true,
+ Some("--socket") if path.is_none() && args.len()>0=>path=args.next().map(Into::into),
+ _=>{eprintln!("{HELP}");process::exit(2)}
+ }
+ }
+ let path=socket_path(path)?;
+ if check{
+ std::os::unix::net::SocketAddr::from_pathname(&path)?;
+ println!("protocol=1 socket={}",path.display());return Ok(())
+ }
+ let listener=bind(&path)?;
+ println!("listening on {}",path.display());
+ serve(listener)
+}
+
+exec
+/bin/bash -lc 'export CARGO_NET_OFFLINE=true TMPDIR="$PWD"; python3 - <<'"'PY'
+p='src/lib.rs'
+s=open(p).read().replace(' loop{\\n let req=match read_frame(&mut stream)', ''' let mut reader=&stream;
+ handle(&mut reader,&mut &stream,state)
+}
+fn handle(mut reader:impl Read,mut stream:impl Write,state:Arc<Mutex<State>>)->io::Result<()>{
+ loop{
+ let req=match read_frame(&mut reader)''').replace('fn connection(mut stream','fn connection(stream')
+s=s.replace('fn connected_stream() {\\n    let (mut client, server) = UnixStream::pair().unwrap();\\n    let worker = thread::spawn(move || connection(server, Arc::default()));','fn pipelined_frames() {\\n    let mut client=Vec::new();').replace('    for expected in [','''    client.write_all(&[0, 0, 0, 1, 255]).unwrap();
+    let mut replies=Vec::new();
+    handle(&client[..], &mut replies, Arc::default()).unwrap();
+    let mut client=&replies[..];
+    for expected in [''').replace('    client.write_all(&[0, 0, 0, 1, 255]).unwrap();\\n    assert_eq"'!'"', '    assert_eq"'!'"').replace('    worker.join().unwrap().unwrap();','')
+open(p,'w').write(s)
+PY
+~/.cargo/bin/cargo test --lib" in /home/hatch/workspace/swarm2-daemon
+ succeeded in 6120ms:
+   Compiling matcha-daemon-ipc v0.1.0 (/home/hatch/workspace/swarm2-daemon)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.97s
+     Running unittests src/lib.rs (target/debug/build/matcha-daemon-ipc/a0a01f4f21d6dd70/out/matcha_daemon_ipc-a0a01f4f21d6dd70)
+
+running 10 tests
+test tests::errors ... ok
+test pipelined_frames ... ok
+test tests::framing ... ok
+test tests::paths ... ok
+test tests::registry ... ok
+test tests::clipboard ... ok
+test tests::translation ... ok
+test tests::visibility ... ok
+test tests::full_pinned ... ok
+test tests::arithmetic ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+exec
+/bin/bash -lc 'export CARGO_NET_OFFLINE=true TMPDIR="$PWD"; cat > target/style.py <<'"'PY'
+import re,pathlib
+for p in [*pathlib.Path('src').rglob('*.rs'),pathlib.Path('tests/socket.rs')]:
+ s=p.read_text()
+ literals=[]
+ def save(m):
+  literals.append(m[0]);return 'QSTR'+str(len(literals)-1)
+ s=re.sub(r'''\"(?:\\\\.|["'^"'"\\\\])*\"|'(?:\\\\.|["'^'"'\\\\])' '' '.'''.split(\" ''\")[0],save,s)
+ out=[];depth=0
+ def emit(line):
+  line=line.strip()
+  if not line:return
+  if re.match(r'(?:pub )?(?:fn |struct |impl |mod tests|#\\[test)',line) and out and not out[-1].strip().startswith('#'):out.append('')
+  out.append('    '*depth+line)
+ for line in s.splitlines():
+  line=line.strip().replace('#[test] fn','#[test]\\nfn').replace('#[test]fn','#[test]\\nfn')
+  line=re.sub(r'\\s*(=>|->|==|"'!=|>=|<=|'"\\|\\||&&|(?<"'![=!<>])=(?!=))'"\\s*',r' \\1 ',line)
+  line=re.sub(r'(?<"'!:):(?!:) *'"',': ',line)
+  line=re.sub(r', *(?"'!$)'"',', ',line)
+  line=re.sub(r'(?<"'!'"\\|)\\|(?"'!'"\\|)(?=QSTR|Some\\()', ' | ',line)
+  if line.startswith('use '):emit(line);continue
+  line=line.replace('}else','} else').replace('else{','else {')
+  line=re.sub(r'(?<"'!'"\\s)\\{',' {',line)
+  buf=''
+  for i,c in enumerate(line):
+   if c=='{':
+    emit(buf+' {');buf='';depth+=1
+   elif c=='}':
+    emit(buf);depth-=1;buf='}'
+    if line[i+1:i+2] not in [',',';',')','.'] and not line[i+1:].startswith(' else'):emit(buf);buf=''
+   elif c=='\\n':emit(buf);buf=''
+   elif c==';' and not ('[' in buf and ']' in line[i:]):
+    emit(buf+';');buf=''
+   elif c==',' and (buf.strip()=='}' or '=>' in buf and buf.count('(')==buf.count(')') and buf.count('[')==buf.count(']')):
+    emit(buf+',');buf=''
+   else:buf+=c
+  emit(buf)
+ s='\\n'.join(out)+'\\n'
+ s=s.replace('  {',' {').replace('} else  {','} else {')
+ s=re.sub(r'QSTR(\\d+)',lambda m:literals[int(m[1])],s)
+ p.write_text(s)
+PY
+python3 target/style.py; head -70 src/lib.rs; ~/.cargo/bin/cargo check --tests 2>&1 | head -45" in /home/hatch/workspace/swarm2-daemon
+ succeeded in 4957ms:
+mod calc;
+mod state;
+pub use state:: {
+    State, COMMANDS
+};
+use std::{env, fs, io::{self, Read, Write, ErrorKind}, os::unix::{fs::{DirBuilderExt, PermissionsExt, FileTypeExt}, net::{UnixListener, UnixStream}}, path::{Path, PathBuf}, sync::{Arc, Mutex}, thread, time::Duration};
+
+pub fn resolve(explicit: Option<PathBuf>, socket: Option<PathBuf>, runtime: Option<PathBuf>, uid: u32) -> PathBuf {
+    explicit.or(socket).or_else( || runtime.filter(|p|p.is_absolute()).map(|p|p.join("matcha/daemon.sock"))).unwrap_or_else( || format!("/tmp/matcha-{uid}/daemon.sock").into())
+}
+
+pub fn socket_path(path: Option<PathBuf>) -> io::Result<PathBuf> {
+    let var = |key|env::var_os(key).filter(|s|!s.is_empty()).map(PathBuf::from);
+    let socket = var("MATCHA_SOCKET");
+    let runtime = var("XDG_RUNTIME_DIR");
+    let uid = if path.is_none() && socket.is_none() && !runtime.as_ref().is_some_and(|p|p.is_absolute()) {
+        fs::read_to_string("/proc/self/status")?.lines().find_map(|s|s.strip_prefix("Uid:")) .and_then(|s|s.split_whitespace().next()?.parse().ok()).ok_or_else( || io::Error::other("missing uid"))?
+    } else {
+        0
+    };
+    Ok(resolve(path, socket, runtime, uid))
+}
+
+pub fn bind(path: &Path) -> io::Result<UnixListener> {
+    if let Some(dir) = path.parent() {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_socket() => return Err(io::Error::new(ErrorKind::AlreadyExists, "refusing non-socket")),
+        Ok(_) => match UnixStream::connect(path) {
+            Ok(_) => return Err(io::Error::new(ErrorKind::AddrInUse, "already running")),
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => fs::remove_file(path)?,
+            Err(e) => return Err(e)
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e)
+    }
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+pub const MAX: usize = 65536;
+
+fn invalid(msg: &str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, msg)
+}
+
+pub fn write_frame(mut w: impl Write, fields: &[impl AsRef<str>]) -> io::Result<()> {
+    let payload = fields.iter().map(|s|s.as_ref().replace('%', "%25").replace('\t', "%09").replace('\n', "%0A").replace('\r', "%0D")).collect::<Vec<_>>().join("\t");
+    if payload.len()>MAX {
+        return Err(invalid("frame too large"))
+    }
+    w.write_all(&(payload.len() as u32).to_be_bytes())?;
+    w.write_all(payload.as_bytes())
+}
+
+fn decode(s: &str) -> io::Result<String> {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        out.push(match c {
+            '%' => match (chars.next(), chars.next()) {
+                (Some('2'), Some('5')) => '%',
+                (Some('0'), Some('9')) => '\t',
+                (Some('0'), Some('A' | 'a')) => '\n',
+                (Some('0'), Some('D' | 'd')) => '\r',
+                _ => return Err(invalid("bad escape"))
+            },
+            '\r' | '\n' => return Err(invalid("unescaped newline")),
+            c => c
+    Checking matcha-daemon-ipc v0.1.0 (/home/hatch/workspace/swarm2-daemon)
+error: expected `{`, found `=`
+   --> src/lib.rs:215:22
+    |
+215 |         for n in 1.. = 100 {
+    |                      ^ expected `{`
+
+error: could not compile `matcha-daemon-ipc` (lib) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `matcha-daemon-ipc` (lib test) due to 1 previous error
+
+exec
+/bin/bash -lc 'export CARGO_NET_OFFLINE=true TMPDIR="$PWD"; sed -i '"'s/\\.\\. = /..=/g;s/( || /(|| /g;s/|p|p/|p| p/g;s/|s|s/|s| s/g;s/|e|e/|e| e/g' src/*.rs src/bin/*.rs tests/*.rs
+cat src/state.rs | head -115; cat src/calc.rs" in /home/hatch/workspace/swarm2-daemon
+ succeeded in 607ms:
+use crate::error;
+const PANELS: [&str;5] = ["launcher", "clipboard", "control-center", "notifications", "wallpaper"];
+const VIS: &str = "toggle|show|hide";
+pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
+("ping", "", "Check connectivity", ""),
+("status", "", "Show daemon counts", ""),
+("help", "", "List commands", ""),
+("commands", "list", "List actions", "Mod+K"),
+("launcher", VIS, "Control launcher", "Mod+Space"),
+("clipboard", "toggle|show|hide|list|add TEXT|pin ID|unpin ID|remove ID|clear", "Manage history", "Super/Mod+V"),
+("control-center", VIS, "Control settings panel", ""),
+("notifications", "toggle|show|hide|clear|post TEXT", "Manage notifications", ""),
+("wallpaper", "toggle|show|hide|next", "Control wallpaper", ""),
+("dock", VIS, "Control dock", ""),
+("lock", "", "Delegate lock", ""),
+("files", "open", "Delegate Files", "Mod+E"),
+("calculator", "query EXPR", "Calculate expression", ""),
+("translate", "en-es|es-en TEXT", "Translate offline (stub)", ""),
+("panel-toggle", "PANEL", "Toggle panel", ""), ("panel-show", "PANEL", "Show panel", ""), ("panel-hide", "PANEL", "Hide panel", ""),
+("dock-toggle", "", "Toggle dock", ""), ("dock-show", "", "Show dock", ""), ("dock-hide", "", "Hide dock", ""),
+("wallpaper-next", "", "Advance wallpaper", "")
+];
+#[derive(Default)]
+pub struct State {
+    panels: [bool;5], dock: bool, notifications: u64, wallpaper: u64, serial: u64, history: Vec<Entry>
+}
+
+struct Entry {
+    id: u64, pinned: bool, text: String
+}
+type Failure = (&'static str, &'static str);
+type Reply = Result<Vec<String>, Failure>;
+const BAD: Failure = ("E_BAD_ARGS", "invalid arguments");
+const MISSING: Failure = ("E_NOT_FOUND", "entry not found");
+
+fn one(value: impl ToString) -> Reply {
+    Ok(vec![value.to_string()])
+}
+
+fn increment(n: &mut u64) -> Result<u64, Failure> {
+    *n = n.checked_add(1).ok_or(("E_INTERNAL", "counter exhausted"))?;
+    Ok(*n)
+}
+
+fn number(s: &str) -> Option<u64> {
+    s.bytes().all(|b|b.is_ascii_digit()).then(|| s.parse().ok()).flatten()
+}
+
+impl State {
+
+    pub fn request(&mut self, fields: &[String]) -> Vec<String> {
+        let id = fields.get(1).and_then(|s|number(s)).map(|n|n.to_string());
+        let Some(id) = id else {
+            return error("0", "E_FRAME", "invalid request id")
+        };
+        if fields[0] != "1" {
+            return error(&id, "E_VERSION", "expected protocol 1")
+        }
+        if fields.len()<3 || fields[2].is_empty() {
+            return error(&id, "E_FRAME", "missing verb")
+        }
+        let args = fields[2..].iter().map(String::as_str).collect::<Vec<_>>();
+        match self.run(&args) {
+            Ok(values) => {
+                let mut out = vec!["1".into(), id, "ok".into()];
+                out.extend(values);
+                out
+            }
+            Err((code, msg)) => error(&id, code, msg)
+        }
+    }
+
+    fn run(&mut self, args: &[&str]) -> Reply {
+        match args {
+            ["ping"] => one("pong"),
+            ["status"] => Ok(vec!["protocol=1".into(), format!("panels={}", self.panels.iter().filter(| && v|v).count()), format!("dock={}", self.dock as u8), format!("clipboard={}", self.history.len()), format!("notifications={}", self.notifications), format!("wallpaper={}", self.wallpaper)]),
+            ["help"]|["commands", "list"] => Ok(COMMANDS.iter().map(|(v, u, d, k)|format!("{v}\t{u}\t{d}\t{k}")).collect()),
+            ["panel-toggle" | "panel-hide" | "panel-show", panel] if PANELS.contains(panel) => self.run(&[panel, &args[0][6..]]),
+            ["dock-toggle" | "dock-hide" | "dock-show"] => self.run(&["dock", &args[0][5..]]),
+            [name, action @ ("toggle" | "show" | "hide")] if *name == "dock" || PANELS.contains(name) => {
+                let visible = if *name == "dock" {
+                    &mut self.dock
+                } else {
+                    &mut self.panels[PANELS.iter().position(|s| s == name).ok_or(BAD)?]
+                };
+                *visible = match *action {
+                    "toggle" => !*visible,
+                    "show" => true,
+                    _ => false
+                };
+                one(if *visible {
+                    "shown"
+                } else {
+                    "hidden"
+                })
+            }
+            ["wallpaper", "next"]|["wallpaper-next"] => one(increment(&mut self.wallpaper)?),
+            ["notifications", "post", text] if !text.is_empty() => one(increment(&mut self.notifications)?),
+            ["notifications", "clear"] => {
+                self.notifications = 0;
+                one(0)
+            }
+            ["lock"]|["files", "open"] => Ok(vec![format!("delegated=matcha-{}", args[0]), "executed=false".into()]),
+            ["calculator", "query", expr] => one(crate::calc::query(expr).ok_or(("E_CALC", "invalid calculation"))?),
+            ["translate", dir @ ("en-es" | "es-en"), text] if !text.trim().is_empty() => Ok(vec![translate(dir, text), "stub=true".into()]),
+            ["clipboard", "list"] => Ok(self.history.iter().map(|e|format!("{} {} {}", e.id, if e.pinned {
+                "pinned"
+            } else {
+                "unpinned"
+            },
+            e.text)).collect()),
+            ["clipboard", "clear"] => {
+                self.history.retain(|e| e.pinned);
+                one(self.history.len())
+            }
+pub fn query(input: &str) -> Option<String> {
+    let lower = input.trim().to_ascii_lowercase();
+    let expr = lower.strip_prefix("what is ").unwrap_or(&lower).trim_end();
+    let expr = expr.strip_suffix('?').unwrap_or(expr);
+    let normalized = expr.split_whitespace().map(|w|match w {
+        "plus" => "+",
+        "minus" => "-",
+        "times" => "*",
+        _ => w
+    }).collect::<Vec<_>>().join(" ");
+    let mut parser = Parser(normalized.trim());
+    let value = parser.expression(0, 0)?;
+    (parser.0.trim().is_empty() && value.is_finite()).then(|| if value == 0.0 {
+        "0".into()
+    } else {
+        value.to_string()
+    })
+}
+
+struct Parser<'a>(&'a str);
+
+impl Parser<'_> {
+
+    fn take(&mut self, c: char) -> bool {
+        self.0 = self.0.trim_start();
+        if let Some(rest) = self.0.strip_prefix(c) {
+            self.0 = rest;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expression(&mut self, min: u8, depth: u8) -> Option<f64> {
+        if depth>64 {
+            return None
+        }
+        let mut lhs = if self.take('-') {
+            -self.expression(3, depth+1)?
+        }
+        else if self.take('(') {
+            let val = self.expression(0, depth+1)?;
+            if !self.take(')') {
+                return None
+            }
+            val
+        } else {
+            let n = self.0.bytes().take_while(|b|b.is_ascii_digit() || *b == b'.').count();
+            let val = self.0[..n].parse().ok()?;self.0 = &self.0[n..];
+            val
+        };
+        loop {
+            self.0 = self.0.trim_start();
+            let Some(op) = self.0.as_bytes().first().copied() else {
+                break
+            };
+            let precedence = match op {
+                b'+'|b'-' => 1,
+                b'*'|b'x'|b'/' => 2,
+                _ => break
+            };
+            if precedence<min {
+                break
+            }
+            self.0 = &self.0[1..];
+            let rhs = self.expression(precedence+1, depth+1)?;
+            lhs = match op {
+                b'+' => lhs+rhs,
+                b'-' => lhs-rhs,
+                b'/' => lhs/rhs,
+                _ => lhs*rhs
+            };
+            if !lhs.is_finite() {
+                return None
+            }
+        }
+        Some(lhs)
+    }
+}
+
+codex
+The sandbox also denied writes to a connected Unix socket pair. I added an in-memory test that runs the same request loop through five pipelined requests and an invalid UTF-8 frame. All ten unit tests now pass. The separate integration tests still require filesystem socket binding.
+exec
+/bin/bash -lc 'export CARGO_NET_OFFLINE=true TMPDIR="$PWD"; cat src/bin/matcha-shell.rs; sed -n '"'80,148p' src/lib.rs; cat tests/socket.rs | head -40; ~/.cargo/bin/cargo check --tests" in /home/hatch/workspace/swarm2-daemon
+ succeeded in 2920ms:
+use matcha_daemon_ipc::{client, socket_path, COMMANDS};
+use std::{env, process};
+const HELP: &str = "Usage: matcha-shell msg [--socket PATH] VERB [ARGS...] | --help | --version";
+
+fn usage() -> ! {
+    eprintln!("{HELP}");
+    process::exit(2)
+}
+
+fn main() {
+    let mut args = env::args_os().skip(1).peekable();
+    match args.next().as_deref().and_then(|s| s.to_str()) {
+        Some("--help") => {
+            println!("{HELP}");
+            return
+        }
+        Some("--version") => {
+            println!("matcha-shell {}", env!("CARGO_PKG_VERSION"));
+            return
+        }
+        Some("msg") => (),
+        _ => usage()
+    }
+    let path = if args.peek().is_some_and(|a|a == "--socket") {
+        args.next();
+        Some(args.next().unwrap_or_else(|| usage()).into())
+    } else {
+        None
+    };
+    let words = args.map(|a|a.into_string().unwrap_or_else(|_|usage())).collect::<Vec<_>>();
+    let mut args = words.iter().map(String::as_str).collect::<Vec<_>>();
+    let joined;
+    match args.as_slice() {
+        [] => usage(),
+        ["--help"] => {
+            println!("{HELP}");
+            return
+        }
+        ["calculator", "query", _, ..]|["clipboard", "add", _, ..]|["translate", _, _, ..] => {
+            joined = args[2..].join(" ");
+            args.truncate(2);
+            args.push(&joined);
+        }
+        [verb] if COMMANDS.iter().any(|c|c.0 == *verb && !c.1.is_empty()) => usage(),
+        _ => ()
+    }
+    match socket_path(path).and_then(|p|client(&p, &args)) {
+        Ok(fields) => if !fields.is_empty() {
+            let sep = if matches!(args.as_slice(), ["clipboard", "list"]|["commands", "list"]|["help"]) {
+                "\n"
+            } else {
+                " "
+            };
+            println!("{}", fields.join(sep))
+        },
+        Err(e) => {
+            eprintln!("{e}");
+            process::exit(1)
+        }
+    }
+}
+    }
+    r.read_exact(&mut head[1..])?;
+    let n = u32::from_be_bytes(head) as usize;
+    if n>MAX {
+        return Err(invalid("frame too large"))
+    }
+    let mut bytes = vec![0;n];
+    r.read_exact(&mut bytes)?;
+    std::str::from_utf8(&bytes).map_err(|_|invalid("invalid UTF-8"))?.split('\t').map(decode).collect::<Result<_, _>>().map(Some)
+}
+
+fn error(id: &str, code: &str, msg: &str) -> Vec<String> {
+    ["1", id, "err", code, msg].map(String::from).into()
+}
+
+fn connection(stream: UnixStream, state: Arc<Mutex<State>>) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut reader = &stream;
+    handle(&mut reader, &mut &stream, state)
+}
+
+fn handle(mut reader: impl Read, mut stream: impl Write, state: Arc<Mutex<State>>) -> io::Result<()> {
+    loop {
+        let req = match read_frame(&mut reader) {
+            Ok(Some(f)) => f,
+            Ok(None) => return Ok(()),
+            Err(e) => return write_frame(&mut stream, &error("0", "E_FRAME", &e.to_string()))
+        };
+        let reply = state.lock().map(|mut s|s.request(&req)).unwrap_or_else(|_|error("0", "E_INTERNAL", "state unavailable"));
+        if let Err(e) = write_frame(&mut stream, &reply) {
+            if e.kind() != ErrorKind::InvalidData {
+                return Err(e)
+            }
+            write_frame(&mut stream, &error(&reply[1], "E_FRAME", "reply too large"))?;
+        }
+    }
+}
+
+pub fn serve(listener: UnixListener) -> io::Result<()> {
+    let state = Arc::new(Mutex::new(State::default()));
+    for stream in listener.incoming() {
+        let stream = stream?;
+        let shared = state.clone();
+        thread::Builder::new().spawn(move || {
+            let _ = connection(stream, shared);
+        })?;
+    }
+    Ok(())
+}
+
+pub fn client(path: &Path, args: &[&str]) -> io::Result<Vec<String>> {
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut req = vec!["1", "1"];
+    req.extend_from_slice(args);
+    write_frame(&mut stream, &req)?;
+    let reply = read_frame(stream)?.ok_or_else(|| invalid("missing reply"))?;
+    match reply.as_slice() {
+        [v, id, status, fields @ ..] if v == "1" && id == "1" && status == "ok" => Ok(fields.to_vec()),
+        [v, id, status, code, msg] if v == "1" && (id == "1" || id == "0") && status == "err" => Err(io::Error::other(format!("{code} {msg}"))),
+        _ => Err(invalid("invalid reply"))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arithmetic() {
+use matcha_daemon_ipc::*;
+use std::{fs, io::{ErrorKind, Write}, os::unix::{fs::PermissionsExt, net::UnixStream}, path::PathBuf, thread};
+
+struct Temp(PathBuf);
+
+impl Temp {
+
+    fn new(name: &str) -> Self {
+        let dir = PathBuf::from(format!("target/socket-{}-{name}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.join("matcha/daemon.sock")
+    }
+
+    fn start(&self) {
+        let listener = bind(&self.path()).unwrap();
+        thread::spawn(move || serve(listener).unwrap());
+    }
+}
+
+impl Drop for Temp {
+
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap()
+    }
+}
+
+#[test]
+fn round_trip() {
+    let dir = Temp::new("round");
+    dir.start();
+    let call = |args: &[&str]|client(&dir.path(), args).unwrap();
+    assert_eq!(call(&["ping"]), ["pong"]);
+    assert_eq!(call(&["calculator", "query", "2 x 2"]), ["4"]);
+    assert_eq!(call(&["clipboard", "add", "hello\t%\r\nworld"]), ["1"]);
+    assert_eq!(call(&["clipboard", "list"]), ["1 unpinned hello\t%\r\nworld"]);
+    assert_eq!(call(&["lock"]), ["delegated=matcha-lock", "executed=false"]);
+    Checking matcha-daemon-ipc v0.1.0 (/home/hatch/workspace/swarm2-daemon)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.10s
+
+exec
+/bin/bash -lc 'export CARGO_NET_OFFLINE=true TMPDIR="$PWD"; python3 - <<'"'PY'
+from pathlib import Path
+import re
+for p in [*Path('src').rglob('*.rs'),Path('tests/socket.rs')]:
+ s=p.read_text().replace(']|[','] | [').replace(' |  ',' | ').replace('| && v|v','|&&v| v').replace(';5]', '; 5]').replace(';n]', '; n]').replace('>MAX',' > MAX').replace('()<','() < ').replace('depth>64','depth > 64').replace('depth+1','depth + 1').replace('precedence+1','precedence + 1').replace('precedence<min','precedence < min').replace(';self.0',';\\n            self.0').replace('}\\n        else if','} else if').replace(\"'|b'\",\"' | b'\").replace('pub use state:: {\\n    State, COMMANDS\\n};','pub use state::{State, COMMANDS};').replace('    let mut reader = &stream;\\n    handle(&mut reader, &mut &stream, state)','    handle(&stream, &stream, state)')
+ s=re.sub(r'\\|(\\w+)\\|(?=\\w|"'!)'"',r'|\\1| ',s) if False else re.sub(r'\\(\\|(\\w+)\\|(?=\\w|"'!)'"',r'(|\\1| ',s)
+ s=re.sub('(?m)"'^(impl .*? '"\\\\{)\\n\\n',r'\\1\\n',s)
+ s=re.sub('(?m)"'^( +(?:return|break)(?: .*?)?)(?<!;)$'"',r'\\1;',s)
+ if p.name=='state.rs':
+  a=s.index('(\"ping\"');b=s.index('];',a)
+  s=s[:a]+''.join('    '+line+'\\n' for line in s[a:b].replace('), (', '),\\n(').splitlines())+s[b:]
+  s=re.sub('(?m)"'^    (panels: .*|id: u64, .*)$'"',lambda m:'    '+m[1].replace(', ',',\\n    ')+',',s)
+  a=s.index('Ok(vec"'!["protocol'"');b=s.index('            [\"help\"',a)
+  s=s[:a]+s[a:b].replace('vec"'!['"','vec"'!['"\\n                ').replace(', format"'!'"',',\\n                format"'!'"').replace(']),',',\\n            ]),')+s[b:]
+  a=s.index('Ok(self.history.iter()');b=s.index('            [\"clipboard\", \"clear\"',a)
+  s=s[:a]+'''Ok(self.history.iter().map(|e| {
+                let label = if e.pinned { \"pinned\" } else { \"unpinned\" };
+                format"'!("{} {} {}", e.id, label, e.text)
+            }).collect()),
+'"'''+s[b:]
+ if p.name=='lib.rs':
+  s=s.replace('explicit.or(socket).or_else','explicit.or(socket)\\n        .or_else').replace('))).unwrap_or_else',')))\\n        .unwrap_or_else').replace('?.lines().find_map','?\\n            .lines().find_map').replace(')) .and_then','))\\n            .and_then').replace('ok()).ok_or_else','ok())\\n            .ok_or_else').replace('let payload = fields.iter().map(|s| s.as_ref().replace','let payload = fields.iter().map(|s| {\\n        s.as_ref().replace').replace('\"%0D\")).collect','\"%0D\")\\n    }).collect')
+ p.write_text(s)
+PY
+~/.cargo/bin/cargo test 2>&1 | tail -45; ./smoke.sh" in /home/hatch/workspace/swarm2-daemon
+ exited 1 in 6633ms:
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/socket.rs (target/debug/build/matcha-daemon-ipc/66cb78d66808d8ee/out/socket-66cb78d66808d8ee)
+
+running 5 tests
+test pipeline ... FAILED
+test round_trip ... FAILED
+test malformed ... FAILED
+test preserve_file ... ok
+test stale_and_live ... FAILED
+
+failures:
+
+---- pipeline stdout ----
+
+thread 'pipeline' (460) panicked at tests/socket.rs:18:43:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- round_trip stdout ----
+
+thread 'round_trip' (462) panicked at tests/socket.rs:18:43:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- malformed stdout ----
+
+thread 'malformed' (459) panicked at tests/socket.rs:18:43:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+---- stale_and_live stdout ----
+
+thread 'stale_and_live' (463) panicked at tests/socket.rs:70:22:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+
+
+failures:
+    malformed
+    pipeline
+    round_trip
+    stale_and_live
+
+test result: FAILED. 1 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test socket`
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.08s
+matcha-daemon: Operation not permitted (os error 1)
+./smoke.sh: line 29: kill: (473) - No such process
+
+exec
+/bin/bash -lc '~/.cargo/bin/cargo test --offline' in /home/hatch/workspace/swarm2-daemon
+2026-12-24T05:17:37.107188Z ERROR codex_app_server::bespoke_event_handling: client approval request failed
+2026-12-24T05:17:37.164255Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: "Rejected(\"approval request failed\")" }
+ exited 1:
+exec
+/bin/bash -lc 'export CARGO_NET_OFFLINE=true TMPDIR="$PWD"; head -30 src/state.rs; cat src/bin/matcha-daemon.rs; target/debug/matcha-daemon --check --socket target/demo.sock; target/debug/matcha-shell --version; ~/.cargo/bin/cargo test --lib' in /home/hatch/workspace/swarm2-daemon
+ succeeded in 0ms:
+use crate::error;
+const PANELS: [&str; 5] = ["launcher", "clipboard", "control-center", "notifications", "wallpaper"];
+const VIS: &str = "toggle|show|hide";
+pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
+    ("ping", "", "Check connectivity", ""),
+    ("status", "", "Show daemon counts", ""),
+    ("help", "", "List commands", ""),
+    ("commands", "list", "List actions", "Mod+K"),
+    ("launcher", VIS, "Control launcher", "Mod+Space"),
+    ("clipboard", "toggle|show|hide|list|add TEXT|pin ID|unpin ID|remove ID|clear", "Manage history", "Super/Mod+V"),
+    ("control-center", VIS, "Control settings panel", ""),
+    ("notifications", "toggle|show|hide|clear|post TEXT", "Manage notifications", ""),
+    ("wallpaper", "toggle|show|hide|next", "Control wallpaper", ""),
+    ("dock", VIS, "Control dock", ""),
+    ("lock", "", "Delegate lock", ""),
+    ("files", "open", "Delegate Files", "Mod+E"),
+    ("calculator", "query EXPR", "Calculate expression", ""),
+    ("translate", "en-es|es-en TEXT", "Translate offline (stub)", ""),
+    ("panel-toggle", "PANEL", "Toggle panel", ""),
+    ("panel-show", "PANEL", "Show panel", ""),
+    ("panel-hide", "PANEL", "Hide panel", ""),
+    ("dock-toggle", "", "Toggle dock", ""),
+    ("dock-show", "", "Show dock", ""),
+    ("dock-hide", "", "Hide dock", ""),
+    ("wallpaper-next", "", "Advance wallpaper", "")
+];
+#[derive(Default)]
+pub struct State {
+    panels: [bool; 5],
+    dock: bool,
+use matcha_daemon_ipc::{bind, serve, socket_path};
+use std::{env, io, process};
+const HELP: &str = "Usage: matcha-daemon [--socket PATH] [--check] | --help | --version";
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("matcha-daemon: {e}");
+        process::exit(1)
+    }
+}
+
+fn run() -> io::Result<()> {
+    let mut args = env::args_os().skip(1);
+    let mut path = None;
+    let mut check = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help") => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            Some("--version") => {
+                println!("matcha-daemon {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            Some("--check") => check = true,
+            Some("--socket") if path.is_none() && args.len()>0 => path = args.next().map(Into::into),
+            _ => {
+                eprintln!("{HELP}");
+                process::exit(2)
+            }
+        }
+    }
+    let path = socket_path(path)?;
+    if check {
+        std::os::unix::net::SocketAddr::from_pathname(&path)?;
+        println!("protocol=1 socket={}", path.display());
+        return Ok(());
+    }
+    let listener = bind(&path)?;
+    println!("listening on {}", path.display());
+    serve(listener)
+}
+protocol=1 socket=target/demo.sock
+matcha-shell 0.1.0
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (target/debug/build/matcha-daemon-ipc/a0a01f4f21d6dd70/out/matcha_daemon_ipc-a0a01f4f21d6dd70)
+
+running 10 tests
+test pipelined_frames ... ok
+test tests::clipboard ... ok
+test tests::errors ... ok
+test tests::framing ... ok
+test tests::paths ... ok
+test tests::full_pinned ... ok
+test tests::visibility ... ok
+test tests::registry ... ok
+test tests::arithmetic ... ok
+test tests::translation ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+codex
+The offline build and daemon `--check` passed. The full run passed 11 of 15 tests. Four integration tests and the smoke script stopped at socket binding with `EPERM`, and automatic approval review rejected the reruns. I’ll record those results and the remaining verification gap in the README.
+exec
+/bin/bash -lc 'export CARGO_NET_OFFLINE=true TMPDIR="$PWD"; cat > README.md <<'"'EOF'
+# matcha-daemon-ipc
+
+A Linux session daemon and a one-request CLI, built with Rust's standard library. The daemon owns panel and dock visibility, counters and clipboard history. A future shell will render the UI. The CLI sends a request over a local Unix stream socket and prints the decoded reply.
+
+## Run offline
+
+From the crate root, start the daemon in one terminal.
+
+"'```sh
+~/.cargo/bin/cargo build --offline
+target/debug/matcha-daemon --check --socket target/demo/daemon.sock
+target/debug/matcha-daemon --socket target/demo/daemon.sock
+```
+
+In a second terminal at the same directory, run the client.
+
+```sh
+export MATCHA_SOCKET="$PWD/target/demo/daemon.sock"
+target/debug/matcha-shell msg ping
+target/debug/matcha-shell msg calculator query 2 x 2
+target/debug/matcha-shell msg clipboard add hello world
+target/debug/matcha-shell msg clipboard list
+target/debug/matcha-shell msg translate en-es good morning
+target/debug/matcha-shell msg commands list
+```
+
+Both programs accept `--help` and `--version`. The daemon'"'s "'`--check` validates the resolved socket address and prints it with the protocol version without binding. Normal startup prints the listening path. The client syntax is `matcha-shell msg [--socket PATH] VERB [ARGS...]`. It joins words following `calculator query`, `clipboard add` or the translation direction with spaces. Quote other multiword arguments and shell metacharacters such as `*`. Exit codes are 0 for success, 1 for transport or daemon errors and 2 for CLI usage errors. The daemon validates command arguments.
+
+## Umbriel command swaps
+
+Keep existing key assignments and replace the executed commands. With the binaries on PATH and both processes using the same socket, these are the intended bindings.
+
+| Binding | Command |
+| --- | --- |
+| Mod+Space | `matcha-shell msg launcher toggle` |
+| Super/Mod+V | `matcha-shell msg clipboard toggle` |
+| Mod+K | `matcha-shell msg commands list` |
+| Mod+E | `matcha-shell msg files open` |
+
+These are registry hints. The daemon installs no bindings. Mod+K currently returns action data for a future picker. Files returns a delegation record. The launcher, action picker, menus and Settings search can all consume the same registry.
+
+## Socket and ownership
+
+Both binaries select the first applicable path in this order.
+
+1. `--socket PATH`
+2. Nonempty `MATCHA_SOCKET`
+3. `$XDG_RUNTIME_DIR/matcha/daemon.sock` when the runtime directory is absolute
+4. `/tmp/matcha-<uid>/daemon.sock` using the first UID in `/proc/self/status`
+
+New parent directories request mode 0700 subject to umask. Existing directory permissions are preserved. The daemon sets socket mode 0600. A non-socket, including a symlink, is refused. A successful probe means a daemon is already running. Only connection refusal permits removing a stale socket and rebinding. Other errors propagate.
+
+Use a private, trusted directory. Authentication relies entirely on filesystem permissions. There is no peer credential check, directory ownership validation or protection against concurrent path replacement. There is no signal cleanup, so stopping the process can leave a stale socket.
+
+## Wire protocol v1
+
+Each frame starts with a four-byte unsigned big-endian byte count followed by up to 65,536 bytes of UTF-8. The count excludes the prefix. Separate fields with literal tabs. Escape each field once before joining. Percent becomes `%25`, tab `%09`, LF `%0A` and CR `%0D`. Split before decoding. Empty fields survive. The following layouts use spaces to represent field separators.
+
+```text
+1 ID VERB [ARG ...]
+1 ID ok [FIELD ...]
+1 ID err CODE MESSAGE
+```
+
+IDs are unsigned decimal u64 values. The server echoes the numeric ID, using zero when it cannot recover one. It processes frames in order until EOF, with a five-second read timeout. Unsupported versions receive a v1 E_VERSION reply. Oversized requests, invalid UTF-8, invalid escapes and truncated frames get E_FRAME when possible, then the connection closes. An oversized reply, including a large history listing, yields E_FRAME without pagination. CLI output joins fields with spaces except for help, commands list and clipboard list, which print one field per line. Embedded newlines remain literal.
+
+| Verb and arguments | Successful fields | Command errors |
+| --- | --- | --- |
+| `ping` | `pong` | — |
+| `status` | `protocol=1 panels=N dock=N clipboard=N notifications=N wallpaper=N` | — |
+| `help`, `commands list` | One field per registry row containing verb, usage, description and hint separated by decoded tabs | — |
+| `launcher ACTION`, `clipboard ACTION`, `control-center ACTION`, `notifications ACTION`, `wallpaper ACTION`, `dock ACTION` | `shown` or `hidden` | E_BAD_ARGS |
+| `panel-toggle PANEL`, `panel-show PANEL`, `panel-hide PANEL` | Same as panel ACTION | E_BAD_ARGS |
+| `dock-toggle`, `dock-show`, `dock-hide` | Same as dock ACTION | — |
+| `wallpaper next`, `wallpaper-next` | Incremented counter | E_INTERNAL |
+| `notifications post TEXT` | Incremented count, text discarded | E_BAD_ARGS, E_INTERNAL |
+| `notifications clear` | `0` | — |
+| `lock` | `delegated=matcha-lock executed=false` | — |
+| `files open` | `delegated=matcha-files executed=false` | — |
+| `calculator query EXPR` | Numeric result | E_CALC |
+| `translate DIRECTION TEXT` | Translated text and `stub=true` | E_BAD_ARGS |
+| `clipboard list` | Newest first, one field per entry formatted as `ID pinned TEXT` or `ID unpinned TEXT` | E_FRAME |
+| `clipboard add TEXT` | New or reused ID | E_BAD_ARGS, E_INTERNAL |
+| `clipboard pin ID`, `clipboard unpin ID`, `clipboard remove ID` | Affected ID | E_BAD_ARGS, E_NOT_FOUND |
+| `clipboard clear` | Number of remaining entries | — |
+
+ACTION is toggle, show or hide. PANEL is any of the five panel names above, excluding dock. All start hidden and counts start at zero. Status counts visible panels, dock visibility as 0 or 1, history entries, notifications and wallpaper advances.
+
+Unknown verbs return E_UNKNOWN_VERB. All known verbs can return E_BAD_ARGS for incorrect arguments. E_FRAME also covers missing verbs and malformed IDs. E_INTERNAL covers unavailable shared state or exhausted counters.
+
+The calculator supports decimal numbers, parentheses, unary minus, `+`, `-`, `*`, `x`, `/`, and the words plus, minus and times. It accepts a leading “what is” and trailing question mark. It uses floating-point arithmetic with bounded parser depth. Parse failures, division by zero and nonfinite results return E_CALC.
+
+Translation is an offline dictionary stub for `en-es` and `es-en`. It recognizes phrases such as “good morning” and “buenos dias”, normalizes whitespace and brackets unknown words. Clipboard IDs increase from 1. Exact duplicates move to the front with the same ID and pin status. Clear preserves pins. At 100 entries the oldest unpinned item is evicted. If all are pinned, a new distinct item returns E_BAD_ARGS.
+
+## Verification
+
+```sh
+~/.cargo/bin/cargo test --offline
+./smoke.sh
+```
+
+The VM run passed 10 of 10 unit tests and 1 of 5 integration tests (non-socket refusal). Four integration tests and smoke startup failed at Unix socket binding with EPERM in the sandbox. Real round trips, pipelining over a socket, malformed socket traffic, stale and live socket behavior and permission checks remain unverified. The unit suite exercises the same frame loop in memory. The smoke script uses a fresh runtime directory under target, checks CLI output, stops the daemon and prints PASS only on success.
+
+## Integration files and limits
+
+- `Cargo.toml` and `Cargo.lock` define the package with no dependencies. Cargo discovers both binaries automatically.
+- `src/lib.rs` exposes path selection, bind, serve, client and framing helpers, plus unit tests.
+- `src/state.rs` holds the command registry, dispatcher, clipboard and dictionary. `src/calc.rs` parses expressions.
+- `src/bin/matcha-daemon.rs` and `src/bin/matcha-shell.rs` are the process entry points.
+- `tests/socket.rs` and `smoke.sh` cover real sockets and CLI behavior.
+
+Each connection gets a thread. A shared `Arc<Mutex<State>>` serializes command handling. There is no connection cap or D-Bus interface. Clipboard data is process memory only, with no Wayland integration or persistence. Lock and Files are delegated without executing processes. Plugins are planned as local-only and remain unimplemented.
+EOF
+bash -n smoke.sh; ls -l smoke.sh; cat Cargo.lock' in /home/hatch/workspace/swarm2-daemon
+ succeeded in 321ms:
+-rwxrwx--- 1 root root 1381 Dec 24 05:15 smoke.sh
+# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "matcha-daemon-ipc"
+version = "0.1.0"
+
+codex
+Implemented the std-only Rust crate in `~/workspace/swarm2-daemon`, including both binaries, shared IPC library, command registry, tests, executable `smoke.sh`, and README.
+
+**Verification**
+
+| Check | Result |
+|---|---|
+| Offline build | Passed, no warnings |
+| Unit tests | 10/10 passed |
+| Integration tests | 1/5 passed |
+| Smoke test | Blocked at socket binding |
+
+The VM sandbox denied Unix socket binding with `EPERM`. Automatic approval review rejected the unrestricted reruns. The real-socket tests remain intact, so end-to-end verification is incomplete.
+
+Everything stayed within the requested directory. No dependencies, network access, or publishing.
+tokens used
+39,757
+Implemented the std-only Rust crate in `~/workspace/swarm2-daemon`, including both binaries, shared IPC library, command registry, tests, executable `smoke.sh`, and README.
+
+**Verification**
+
+| Check | Result |
+|---|---|
+| Offline build | Passed, no warnings |
+| Unit tests | 10/10 passed |
+| Integration tests | 1/5 passed |
+| Smoke test | Blocked at socket binding |
+
+The VM sandbox denied Unix socket binding with `EPERM`. Automatic approval review rejected the unrestricted reruns. The real-socket tests remain intact, so end-to-end verification is incomplete.
+
+Everything stayed within the requested directory. No dependencies, network access, or publishing.

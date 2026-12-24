@@ -1,0 +1,47 @@
+   Compiling matcha-daemon-ipc v0.1.0 (/home/hatch/workspace/swarm2-daemon)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.91s
+     Running unittests src/lib.rs (target/debug/build/matcha-daemon-ipc/a0a01f4f21d6dd70/out/matcha_daemon_ipc-a0a01f4f21d6dd70)
+
+running 10 tests
+test tests::errors ... ok
+test pipelined_frames ... ok
+test tests::framing ... ok
+test tests::clipboard ... ok
+test tests::paths ... ok
+test tests::registry ... ok
+test tests::full_pinned ... ok
+test tests::translation ... ok
+test tests::visibility ... ok
+test tests::arithmetic ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/bin/matcha-daemon.rs (target/debug/build/matcha-daemon-ipc/49e8f378b63df966/out/matcha_daemon-49e8f378b63df966)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/matcha-shell.rs (target/debug/build/matcha-daemon-ipc/2326c702c4d344e0/out/matcha_shell-2326c702c4d344e0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/socket.rs (target/debug/build/matcha-daemon-ipc/66cb78d66808d8ee/out/socket-66cb78d66808d8ee)
+
+running 5 tests
+test preserve_file ... ok
+test stale_and_live ... ok
+test malformed ... ok
+test pipeline ... ok
+test round_trip ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests matcha_daemon_ipc
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
