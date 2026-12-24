@@ -61,27 +61,33 @@ fn primary() -> Color { Color::from_rgba(DARK.text_primary) }
 fn secondary() -> Color { Color::from_rgba(DARK.text_secondary) }
 fn accent() -> Color { Color::from_rgba(DARK.accent_sage) }
 
-/// Menu bar: clear default = NO background quad, NO blur region (locked).
-/// Tinted = glass slab + blur region. Input = menu/tray hitboxes only,
-/// never the full strip. Exclusive zone 32. Tray glyphs are real Breeze
-/// symbolic icons tinted to text color; clock is Geist like the menus.
+/// Menu bar: macOS-style tinted glass by default (Brayan 2026-12-24:
+/// clear bar over olive wallpaper felt light/unpolished). Default =
+/// dark olive-neutral scrim alpha 0.40 + blur; tinted = 0.58; solid =
+/// 0.96 no blur. Input = menu/tray hitboxes only, never full strip.
 pub fn menu_bar(width: f32, tinted: bool, solid: bool) -> Surface {
     menu_bar_live(width, tinted, solid, "Files", "Wed Dec 23  10:12 PM")
 }
 pub fn menu_bar_live(width: f32, tinted: bool, solid: bool, app: &str, clock: &str) -> Surface {
     let mut s = Surface { logical_size: (width, BAR_H), exclusive_zone: 32, ..Default::default() };
-    if tinted {
+    {
         let slab = Rect::new(0.0, 0.0, width, BAR_H);
-        s.quads.push(Quad::new(slab, 0.0, glass_color(solid), QuadKind::Glass));
+        let alpha = if solid { 0.96 } else if tinted { 0.58 } else { 0.40 };
+        s.quads.push(Quad::new(slab, 0.0,
+            Color::hex(0x141a10, alpha), QuadKind::Glass));
+        // Specular bottom hairline: glass edge, macOS-style.
+        s.quads.push(Quad::new(Rect::new(0.0, BAR_H - 1.0, width, 1.0), 0.0,
+            Color::hex(0xffffff, 0.09), QuadKind::Hairline));
         if !solid { s.blur_regions.push(slab); }
     }
     // Typography (Brayan 2026-12-24: weights/spacing looked odd):
     // ONE size (13 Geist) and ONE baseline y for app, menus, and clock.
-    // App semibold 600, menus/clock regular 400, nothing else. Gaps are
+    // App bold 700, menus/clock medium 500 (400 Geist thins out on
+    // blur over mid-tone wallpaper; AGY/Astra 2026-12-24). Gaps are
     // measured from estimated Geist text width, not fixed hitbox widths,
     // so visual spacing is uniform macOS-style (~20px between labels).
-    const BAR_TEXT: f32 = 13.0;
-    const BAR_Y: f32 = 8.5; // optically centered in 32px bar
+    const BAR_TEXT: f32 = 13.5;
+    const BAR_Y: f32 = 8.0; // optically centered in 32px bar
     fn text_w(label: &str, weight: u16) -> f32 {
         // Geist advance estimate at 13px; semibold runs ~4% wider.
         let w: f32 = label.chars().map(|c| match c {
@@ -92,13 +98,13 @@ pub fn menu_bar_live(width: f32, tinted: bool, solid: bool, app: &str, clock: &s
             c if c.is_ascii_digit() => 7.0,
             _ => 6.9,
         }).sum();
-        if weight >= 600 { w * 1.04 } else { w }
+        if weight >= 600 { w * 1.06 } else { w * 1.02 }
     }
     let menus: [(&str, u16); 6] = [
-        (app, 600), ("File", 400), ("Edit", 400),
-        ("View", 400), ("Go", 400), ("Window", 400),
+        (app, 700), ("File", 500), ("Edit", 500),
+        ("View", 500), ("Go", 500), ("Window", 500),
     ];
-    let mut x = 16.0;
+    let mut x = 18.0;
     for (i, (label, weight)) in menus.iter().enumerate() {
         let w = text_w(label, *weight);
         s.input_regions.push(Rect::new(x - 8.0, 2.0, w + 16.0, BAR_H - 4.0));
@@ -109,27 +115,27 @@ pub fn menu_bar_live(width: f32, tinted: bool, solid: bool, app: &str, clock: &s
     // Right cluster: tray icons on a uniform 28px pitch, optically
     // centered (16px glyph in 32px bar = y 8), then clock in the same
     // Geist 13/400 on the same baseline, right pad matches left pad.
-    let clock_w = text_w(clock, 400);
-    let clock_x = width - 16.0 - clock_w;
+    let clock_w = text_w(clock, 500);
+    let clock_x = width - 18.0 - clock_w;
     s.input_regions.push(Rect::new(clock_x - 8.0, 2.0, clock_w + 16.0, BAR_H - 4.0));
-    s.texts.push(TextItem::new(clock_x, BAR_Y, clock_w + 4.0, clock, BAR_TEXT, primary()).right());
-    let mut rx = clock_x - 20.0 - 16.0;
+    s.texts.push(TextItem::new(clock_x, BAR_Y, clock_w + 4.0, clock, BAR_TEXT, primary()).weight(500).right());
+    let mut rx = clock_x - 18.0 - 17.0;
     for rel in [
         "status/22/battery-100-symbolic.svg",
         "status/22/audio-volume-high-symbolic.svg",
         "status/22/network-wireless-connected-100-symbolic.svg",
     ] {
-        s.input_regions.push(Rect::new(rx - 6.0, 2.0, 28.0, BAR_H - 4.0));
+        s.input_regions.push(Rect::new(rx - 4.5, 2.0, 26.0, BAR_H - 4.0));
         s.icons.push(
-            IconItem::new(Rect::new(rx, 8.0, 16.0, 16.0), breeze_icon(rel))
+            IconItem::new(Rect::new(rx, 7.5, 17.0, 17.0), breeze_icon(rel))
                 .tinted(primary()).headroom(1.4),
         );
-        rx -= 28.0;
+        rx -= 26.0;
     }
     // Control center (Matcha-owned) at the far left of the tray cluster.
-    s.input_regions.push(Rect::new(rx - 6.0, 2.0, 28.0, BAR_H - 4.0));
+    s.input_regions.push(Rect::new(rx - 4.5, 2.0, 26.0, BAR_H - 4.0));
     s.icons.push(IconItem::new(
-        Rect::new(rx, 8.0, 16.0, 16.0), owned_icon("control-center.svg"),
+        Rect::new(rx - 0.5, 7.0, 18.0, 18.0), owned_icon("control-center.svg"),
     ).headroom(1.4));
     s
 }
@@ -756,26 +762,27 @@ pub fn clipboard(entries: &[(String, bool)], selected: usize, solid: bool) -> Su
 mod tests {
     use super::*;
     #[test]
-    fn clear_bar_has_no_glass_no_blur_real_text_and_tray() {
+    fn default_bar_tinted_glass_real_text_and_tray() {
         let s = menu_bar(1920.0, false, false);
-        assert!(s.quads.iter().all(|q| q.kind != QuadKind::Glass));
-        assert!(s.blur_regions.is_empty());
+        let g = s.quads.iter().find(|q| q.kind == QuadKind::Glass).unwrap();
+        assert!((g.color.3 - 0.40).abs() < 1e-6, "default scrim alpha");
+        assert_eq!(s.blur_regions.len(), 1);
         assert_eq!(s.exclusive_zone, 32);
         let input_area: f32 = s.input_regions.iter().map(|r| r.w * r.h).sum();
         assert!(input_area < 1920.0 * BAR_H * 0.6, "input {input_area}");
-        assert!(s.texts.iter().any(|t| t.text == "Files" && t.weight == 600));
-        assert!(s.texts.iter().all(|t| t.size == 13.0 && t.y == 8.5), "one size, one baseline");
-        assert!(s.texts.iter().filter(|t| t.text != "Files").all(|t| t.weight == 400));
+        assert!(s.texts.iter().any(|t| t.text == "Files" && t.weight == 700));
+        assert!(s.texts.iter().all(|t| t.size == 13.5 && t.y == 8.0), "one size, one baseline");
+        assert!(s.texts.iter().filter(|t| t.text != "Files").all(|t| t.weight == 500));
         assert!(s.texts.iter().any(|t| t.text.contains("PM") && !t.mono), "Geist clock");
         assert_eq!(s.icons.len(), 4, "3 breeze tray + owned control center");
         assert!(s.icons[..3].iter().all(|i| i.tint.is_some()), "symbolic tray tinted");
         assert!(s.icons[3].tint.is_none(), "owned icon untouched");
     }
     #[test]
-    fn tinted_bar_glass_is_088() {
+    fn tinted_bar_glass_is_058() {
         let s = menu_bar(1920.0, true, false);
         let g = s.quads.iter().find(|q| q.kind == QuadKind::Glass).unwrap();
-        assert!((g.color.3 - 0.88).abs() < 1e-6);
+        assert!((g.color.3 - 0.58).abs() < 1e-6);
         assert_eq!(s.blur_regions.len(), 1);
         assert!(menu_bar(1920.0, true, true).blur_regions.is_empty(), "solid needs no blur");
     }
