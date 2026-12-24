@@ -819,6 +819,24 @@ impl App {
         if let Some(v) = get("localsend=") {
             self.cc.localsend_available = v == "1";
         }
+        for (key, is_wifi) in [
+            ("airplane_wifi_before=", true),
+            ("airplane_bluetooth_before=", false),
+        ] {
+            if let Some(v) = get(key) {
+                let parsed = match v {
+                    "1" => Some(true),
+                    "0" => Some(false),
+                    _ => None,
+                };
+                let (rw, rb) = self.cc.remembered_radios();
+                if is_wifi {
+                    self.cc.set_remembered_radios(parsed, rb);
+                } else {
+                    self.cc.set_remembered_radios(rw, parsed);
+                }
+            }
+        }
     }
 
     /// Slider set: model first for responsiveness, then the real
@@ -868,9 +886,7 @@ impl App {
     }
 
     fn toggle_mute(&mut self) {
-        let want = !self.cc.muted;
-        match self.daemon_control(&["control-center", "mute",
-                                    if want { "on" } else { "off" }]) {
+        match self.daemon_control(&["control-center", "mute", "toggle"]) {
             DaemonControl::Ok(fields) => self.apply_cc_fields(&fields),
             DaemonControl::NotConnected => {
                 let mut controls = surfaces_core::system_controls::Controls::from_env();
@@ -883,7 +899,7 @@ impl App {
                         }
                     }
                 } else {
-                    want
+                    !self.cc.muted
                 };
                 if controls.set_muted(target).is_ok() {
                     self.cc.muted = target;
@@ -1247,16 +1263,79 @@ impl App {
                     }
                 } else if tile == Tile::Airplane {
                     let want = !self.cc.airplane;
-                    let (rw, rb) = if want {
-                        (self.cc.wifi, self.cc.bluetooth)
+                    if want {
+                        let rep = controls.apply_airplane(
+                            true,
+                            surfaces_core::system_controls::RadioState {
+                                wifi: Some(self.cc.wifi),
+                                bluetooth: Some(self.cc.bluetooth),
+                            },
+                        );
+                        if rep.error.is_none() {
+                            self.cc.set_airplane_state(
+                                true,
+                                rep.radios.wifi,
+                                rep.radios.bluetooth,
+                            );
+                        } else {
+                            if let surfaces_core::system_controls::RadioOp::Applied(w) = rep.wifi {
+                                self.cc.wifi = w;
+                            } else if let Ok(w) = controls.wifi() {
+                                self.cc.wifi = w;
+                            }
+                            if let surfaces_core::system_controls::RadioOp::Applied(b) = rep.bluetooth {
+                                self.cc.bluetooth = b;
+                            } else if let Ok(b) = controls.bluetooth() {
+                                self.cc.bluetooth = b;
+                            }
+                            if let Some(e) = rep.error {
+                                eprintln!("matcha-shell-ui: airplane enter failed: {e}");
+                            }
+                        }
                     } else {
-                        self.cc.remembered_radios()
-                    };
-                    if let Ok(res) = controls.transition_airplane(
-                        want,
-                        surfaces_core::system_controls::RadioState { wifi: rw, bluetooth: rb },
-                    ) {
-                        self.cc.set_airplane_state(want, res.radios.wifi, res.radios.bluetooth);
+                        let (rw, rb) = self.cc.remembered_radios();
+                        if rw.is_none() && rb.is_none() {
+                            eprintln!("matcha-shell-ui: refusing local airplane exit (remembered radio state unknown)");
+                        } else {
+                            let rep = controls.apply_airplane(
+                                false,
+                                surfaces_core::system_controls::RadioState {
+                                    wifi: rw,
+                                    bluetooth: rb,
+                                },
+                            );
+                            let any_applied = matches!(rep.wifi, surfaces_core::system_controls::RadioOp::Applied(_))
+                                || matches!(rep.bluetooth, surfaces_core::system_controls::RadioOp::Applied(_));
+                            let any_failed = matches!(rep.wifi, surfaces_core::system_controls::RadioOp::Failed(_))
+                                || matches!(rep.bluetooth, surfaces_core::system_controls::RadioOp::Failed(_));
+                            if rep.error.is_none() {
+                                self.cc.set_airplane_state(
+                                    false,
+                                    rep.radios.wifi,
+                                    rep.radios.bluetooth,
+                                );
+                            } else if any_failed && !any_applied {
+                                if let Some(e) = rep.error {
+                                    eprintln!("matcha-shell-ui: airplane exit failed: {e}");
+                                }
+                            } else {
+                                self.cc.airplane = false;
+                                self.cc.set_remembered_radios(None, None);
+                                if let surfaces_core::system_controls::RadioOp::Applied(w) = rep.wifi {
+                                    self.cc.wifi = w;
+                                } else if let Ok(w) = controls.wifi() {
+                                    self.cc.wifi = w;
+                                }
+                                if let surfaces_core::system_controls::RadioOp::Applied(b) = rep.bluetooth {
+                                    self.cc.bluetooth = b;
+                                } else if let Ok(b) = controls.bluetooth() {
+                                    self.cc.bluetooth = b;
+                                }
+                                if let Some(e) = rep.error {
+                                    eprintln!("matcha-shell-ui: airplane exit incomplete: {e}");
+                                }
+                            }
+                        }
                     }
                 } else if self.cc.tile_enabled(tile) {
                     let want = if controls.is_live() {

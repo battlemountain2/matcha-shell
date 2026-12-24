@@ -649,6 +649,128 @@ mod tests {
     }
 
     #[test]
+    fn daemon_airplane_is_idempotent_and_safe() {
+        use surfaces_core::system_controls::{Controls, MockRunner};
+        // N1: fresh live mock daemon, radios disabled, explicit `airplane off`
+        // with no prior entry executes ZERO radio setters.
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "disabled\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: no\n");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock.clone()), true));
+        assert_eq!(&send(&mut s, "control-center tile airplane off")[3..],
+                   ["tile=airplane", "state=off", "executed=false"]);
+        assert!(mock.calls().is_empty(), "airplane off with no entry must run no commands: {:?}", mock.calls());
+
+        // N2/N3: enter twice with initial wifi=on, bt=on, exit once -> restores
+        // original states without ever calling `rfkill block all` or `nmcli radio all`.
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "enabled\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: yes\n");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock.clone()), true));
+        assert_eq!(&send(&mut s, "control-center tile airplane on")[3..],
+                   ["tile=airplane", "state=on", "executed=true"]);
+        let st = send(&mut s, "status");
+        assert!(st.iter().any(|x| x == "airplane_wifi_before=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "airplane_bluetooth_before=1"), "{st:?}");
+        // Even if hardware now reads disabled, repeated `airplane on` is a no-op
+        // and preserves the initial capture.
+        let calls_after_first = mock.calls().len();
+        assert_eq!(&send(&mut s, "control-center tile airplane on")[3..],
+                   ["tile=airplane", "state=on", "executed=false"]);
+        assert_eq!(mock.calls().len(), calls_after_first, "repeated enter must be a no-op");
+        assert_eq!(&send(&mut s, "control-center tile airplane off")[3..],
+                   ["tile=airplane", "state=off", "executed=true"]);
+        assert!(mock.calls().iter().all(|c| !c.contains("block all") && !c.contains("radio all")),
+                "airplane must stay scoped to wifi+bluetooth: {:?}", mock.calls());
+        let exit_calls = &mock.calls()[calls_after_first..];
+        assert_eq!(exit_calls, ["nmcli radio wifi on", "bluetoothctl power on"]);
+        let st = send(&mut s, "status");
+        assert!(st.iter().any(|x| x == "tile_wifi=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "tile_bluetooth=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "airplane_wifi_before=unknown"), "{st:?}");
+        assert!(st.iter().any(|x| x == "airplane_bluetooth_before=unknown"), "{st:?}");
+
+        // M4: failed wifi capture preserves unknown (never falls back to default true),
+        // exit skips wifi setter and returns E_CONTROL honestly.
+        let mock = MockRunner::new()
+            .on_fail("nmcli radio wifi", "nm down")
+            .on_fail("rfkill list wlan", "no rfkill")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: no\n");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock.clone()), true));
+        assert_eq!(&send(&mut s, "control-center tile airplane on")[3..],
+                   ["tile=airplane", "state=on", "executed=true"]);
+        let st = send(&mut s, "status");
+        assert!(st.iter().any(|x| x == "airplane_wifi_before=unknown"), "{st:?}");
+        assert!(st.iter().any(|x| x == "airplane_bluetooth_before=0"), "{st:?}");
+        let calls_before_exit = mock.calls().len();
+        let reply = send(&mut s, "control-center tile airplane off");
+        assert_eq!(&reply[2..4], ["err", "E_CONTROL"], "{reply:?}");
+        assert!(reply[4].contains("wifi"), "{reply:?}");
+        let exit_calls = &mock.calls()[calls_before_exit..];
+        assert!(exit_calls.iter().all(|c| !c.starts_with("nmcli radio wifi ") && !c.contains("rfkill unblock wlan")),
+                "must never restore unknown wifi: {exit_calls:?}");
+        assert!(exit_calls.contains(&"bluetoothctl power off".to_string()), "{exit_calls:?}");
+        let st = send(&mut s, "status");
+        assert!(st.iter().any(|x| x == "tile_airplane=0"), "{st:?}");
+        assert!(st.iter().any(|x| x == "wifi_known=0"), "{st:?}");
+
+        // M4: partial entry failure keeps airplane off and reconciles actual state.
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "enabled\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: yes\n")
+            .on_fail("bluetoothctl power off", "bt down")
+            .on_fail("rfkill block bluetooth", "no rfkill");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock), true));
+        let reply = send(&mut s, "control-center tile airplane on");
+        assert_eq!(&reply[2..4], ["err", "E_CONTROL"], "{reply:?}");
+        let st = send(&mut s, "status");
+        assert!(st.iter().any(|x| x == "tile_airplane=0"), "{st:?}");
+        assert!(st.iter().any(|x| x == "tile_wifi=0"), "{st:?}");
+        assert!(st.iter().any(|x| x == "tile_bluetooth=1"), "{st:?}");
+
+        // M4: total exit failure stays in airplane and preserves remembered radios.
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "enabled\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: yes\n")
+            .on_fail("nmcli radio wifi on", "denied")
+            .on_fail("rfkill unblock wlan", "denied")
+            .on_fail("bluetoothctl power on", "denied")
+            .on_fail("rfkill unblock bluetooth", "denied");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock), true));
+        assert_eq!(&send(&mut s, "control-center tile airplane on")[3..],
+                   ["tile=airplane", "state=on", "executed=true"]);
+        let reply = send(&mut s, "control-center tile airplane off");
+        assert_eq!(&reply[2..4], ["err", "E_CONTROL"], "{reply:?}");
+        let st = send(&mut s, "status");
+        assert!(st.iter().any(|x| x == "tile_airplane=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "airplane_wifi_before=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "airplane_bluetooth_before=1"), "{st:?}");
+
+        // M4: partial exit failure (wifi restored, bluetooth failed) exits airplane
+        // so wifi=on is never masked, and reconciles both radios.
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "enabled\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: yes\n")
+            .on_fail("bluetoothctl power on", "denied")
+            .on_fail("rfkill unblock bluetooth", "denied");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock), true));
+        assert_eq!(&send(&mut s, "control-center tile airplane on")[3..],
+                   ["tile=airplane", "state=on", "executed=true"]);
+        let reply = send(&mut s, "control-center tile airplane off");
+        assert_eq!(&reply[2..4], ["err", "E_CONTROL"], "{reply:?}");
+        let st = send(&mut s, "status");
+        assert!(st.iter().any(|x| x == "tile_airplane=0"), "{st:?}");
+        assert!(st.iter().any(|x| x == "tile_wifi=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "wifi_known=1"), "{st:?}");
+    }
+
+    #[test]
     fn daemon_airplane_and_volume_unmute_failures() {
         use surfaces_core::system_controls::{Controls, MockRunner};
         // Enter airplane with wifi=off, bt=on; exit restores wifi=off, bt=on.

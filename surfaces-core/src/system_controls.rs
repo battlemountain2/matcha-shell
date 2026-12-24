@@ -65,7 +65,7 @@ pub struct Output {
 
 /// Command execution seam. The real runner (`SystemRunner`) is crate-private
 /// and additionally gated by `MATCHA_CONTROLS=live`; tests inject `MockRunner`
-/// and assert exact argv without touching the machine.
+/// to record calls without touching the machine.
 pub trait Runner: Send {
     fn run(&mut self, program: &str, args: &[&str]) -> Result<Output>;
     fn spawn_detached(&mut self, program: &str, args: &[&str]) -> Result<()>;
@@ -261,16 +261,40 @@ impl Outcome {
 }
 
 /// Remembered Wi-Fi/Bluetooth power states across airplane transitions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `None` means unknown (never captured, or live probe failed) — exit skips
+/// restoring that radio rather than inventing a state that could re-enable it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RadioState {
-    pub wifi: bool,
-    pub bluetooth: bool,
+    pub wifi: Option<bool>,
+    pub bluetooth: Option<bool>,
+}
+
+/// Per-radio outcome for an airplane enter/exit transition.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RadioOp {
+    DryRun,
+    /// Pre-airplane state was unknown, so exit safely skipped this radio.
+    SkippedUnknown,
+    Applied(bool),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AirplaneReport {
+    pub outcome: Outcome,
+    /// On enter: freshly captured pre-airplane states (`None` if probe failed).
+    /// On exit: the remembered states requested.
+    pub radios: RadioState,
+    pub wifi: RadioOp,
+    pub bluetooth: RadioOp,
+    pub warnings: Vec<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AirplaneOutcome {
     pub outcome: Outcome,
-    /// On enter: freshly captured (or caller fallback) pre-airplane states.
+    /// On enter: freshly captured pre-airplane states (`None` if probe failed).
     /// On exit: the restored states.
     pub radios: RadioState,
 }
@@ -472,86 +496,203 @@ impl Controls {
             Some(("rfkill", vec![if on { "unblock" } else { "block" }, "bluetooth"])))
     }
     /// Centralized airplane transition shared by daemon and UI local fallback.
-    /// - Enter: captures actual Wi-Fi/Bluetooth power (in live mode, falling
-    ///   back to `radios`), runs `rfkill block all`, or on rfkill failure runs
-    ///   `nmcli radio all off` AND `bluetoothctl`/rfkill Bluetooth off so the
-    ///   model never claims both off when only Wi-Fi was cut.
-    /// - Exit: restores only the remembered Wi-Fi/Bluetooth states (without
-    ///   unblocking unrelated devices) and propagates any restore failure.
+    /// Manages Wi-Fi and Bluetooth only (same scope on enter and exit; never
+    /// `rfkill block all` or `nmcli radio all`).
+    /// - Enter: in live mode, captures actual Wi-Fi/Bluetooth power with no
+    ///   fallback to cached/default values (`None` if probe fails), then turns
+    ///   both managed radios off.
+    /// - Exit: restores only radios whose remembered state is `Some(...)`,
+    ///   safely skipping `None` (unknown) radios and reporting an error.
+    pub fn apply_airplane(
+        &mut self,
+        on: bool,
+        radios: RadioState,
+    ) -> AirplaneReport {
+        if on {
+            if !self.live {
+                return AirplaneReport {
+                    outcome: Outcome::dry(vec![
+                        "nmcli radio wifi off".into(),
+                        "bluetoothctl power off".into(),
+                    ]),
+                    radios,
+                    wifi: RadioOp::DryRun,
+                    bluetooth: RadioOp::DryRun,
+                    warnings: Vec::new(),
+                    error: None,
+                };
+            }
+            let mut warnings = Vec::new();
+            let wifi_cap = match self.wifi() {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    warnings.push(format!("wifi capture unknown: {e}"));
+                    None
+                }
+            };
+            let bt_cap = match self.bluetooth() {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    warnings.push(format!("bluetooth capture unknown: {e}"));
+                    None
+                }
+            };
+            let remembered = RadioState { wifi: wifi_cap, bluetooth: bt_cap };
+            let mut plan = Vec::new();
+            let mut errs = Vec::new();
+            let mut ok_parts = Vec::new();
+            let wifi_op = match self.set_wifi(false) {
+                Ok(w) => {
+                    plan.extend(w.plan);
+                    ok_parts.push("wifi");
+                    RadioOp::Applied(false)
+                }
+                Err(e) => {
+                    errs.push(format!("wifi: {e}"));
+                    RadioOp::Failed(e.to_string())
+                }
+            };
+            let bt_op = match self.set_bluetooth(false) {
+                Ok(b) => {
+                    plan.extend(b.plan);
+                    ok_parts.push("bluetooth");
+                    RadioOp::Applied(false)
+                }
+                Err(e) => {
+                    errs.push(format!("bluetooth: {e}"));
+                    RadioOp::Failed(e.to_string())
+                }
+            };
+            let error = if errs.is_empty() {
+                None
+            } else if ok_parts.is_empty() {
+                Some(format!("airplane enter failed ({})", errs.join("; ")))
+            } else {
+                Some(format!(
+                    "partial airplane enter (off: {}; failed: {})",
+                    ok_parts.join(", "),
+                    errs.join("; "),
+                ))
+            };
+            AirplaneReport {
+                outcome: Outcome::ran(plan),
+                radios: remembered,
+                wifi: wifi_op,
+                bluetooth: bt_op,
+                warnings,
+                error,
+            }
+        } else {
+            if !self.live {
+                let mut plan = Vec::new();
+                let mut skipped = Vec::new();
+                let wifi_op = match radios.wifi {
+                    Some(w) => {
+                        if let Ok(out) = self.set_wifi(w) { plan.extend(out.plan); }
+                        RadioOp::DryRun
+                    }
+                    None => {
+                        skipped.push("wifi");
+                        RadioOp::SkippedUnknown
+                    }
+                };
+                let bt_op = match radios.bluetooth {
+                    Some(b) => {
+                        if let Ok(out) = self.set_bluetooth(b) { plan.extend(out.plan); }
+                        RadioOp::DryRun
+                    }
+                    None => {
+                        skipped.push("bluetooth");
+                        RadioOp::SkippedUnknown
+                    }
+                };
+                let error = if skipped.is_empty() {
+                    None
+                } else {
+                    Some(format!(
+                        "airplane exit skipped unknown radio(s): {}",
+                        skipped.join(", "),
+                    ))
+                };
+                return AirplaneReport {
+                    outcome: Outcome::dry(plan),
+                    radios,
+                    wifi: wifi_op,
+                    bluetooth: bt_op,
+                    warnings: Vec::new(),
+                    error,
+                };
+            }
+            let mut plan = Vec::new();
+            let mut errs = Vec::new();
+            let mut skipped = Vec::new();
+            let wifi_op = match radios.wifi {
+                Some(w) => match self.set_wifi(w) {
+                    Ok(out) => {
+                        plan.extend(out.plan);
+                        RadioOp::Applied(w)
+                    }
+                    Err(e) => {
+                        errs.push(format!("wifi: {e}"));
+                        RadioOp::Failed(e.to_string())
+                    }
+                },
+                None => {
+                    skipped.push("wifi");
+                    RadioOp::SkippedUnknown
+                }
+            };
+            let bt_op = match radios.bluetooth {
+                Some(b) => match self.set_bluetooth(b) {
+                    Ok(out) => {
+                        plan.extend(out.plan);
+                        RadioOp::Applied(b)
+                    }
+                    Err(e) => {
+                        errs.push(format!("bluetooth: {e}"));
+                        RadioOp::Failed(e.to_string())
+                    }
+                },
+                None => {
+                    skipped.push("bluetooth");
+                    RadioOp::SkippedUnknown
+                }
+            };
+            let error = if errs.is_empty() && skipped.is_empty() {
+                None
+            } else {
+                let mut parts = Vec::new();
+                if !errs.is_empty() {
+                    parts.push(format!("failed: {}", errs.join("; ")));
+                }
+                if !skipped.is_empty() {
+                    parts.push(format!("skipped unknown radio(s): {}", skipped.join(", ")));
+                }
+                Some(format!("airplane exit restore incomplete ({})", parts.join("; ")))
+            };
+            AirplaneReport {
+                outcome: Outcome::ran(plan),
+                radios,
+                wifi: wifi_op,
+                bluetooth: bt_op,
+                warnings: Vec::new(),
+                error,
+            }
+        }
+    }
     pub fn transition_airplane(
         &mut self,
         on: bool,
         radios: RadioState,
     ) -> Result<AirplaneOutcome> {
-        if on {
-            let remembered = if self.live {
-                RadioState {
-                    wifi: self.wifi().unwrap_or(radios.wifi),
-                    bluetooth: self.bluetooth().unwrap_or(radios.bluetooth),
-                }
-            } else {
-                radios
-            };
-            if !self.live {
-                return Ok(AirplaneOutcome {
-                    outcome: Outcome::dry(vec!["rfkill block all".into()]),
-                    radios: remembered,
-                });
-            }
-            let mut plan = vec!["rfkill block all".to_string()];
-            if self.run_ok("rfkill", &["block", "all"]).is_ok() {
-                return Ok(AirplaneOutcome {
-                    outcome: Outcome::ran(plan),
-                    radios: remembered,
-                });
-            }
-            // Fallback: nmcli misses Bluetooth, so cut both explicitly.
-            plan.push("nmcli radio all off".to_string());
-            self.run_ok("nmcli", &["radio", "all", "off"])?;
-            let bt_out = self.set_bluetooth(false).map_err(|bt_err| {
-                ControlError::Failed(format!(
-                    "airplane fallback cut wifi via nmcli, but bluetooth off failed: {bt_err}"))
-            })?;
-            plan.extend(bt_out.plan);
-            Ok(AirplaneOutcome {
-                outcome: Outcome::ran(plan),
-                radios: remembered,
-            })
-        } else {
-            let wifi_out = self.set_wifi(radios.wifi);
-            let bt_out = self.set_bluetooth(radios.bluetooth);
-            if !self.live {
-                let mut plan = Vec::new();
-                if let Ok(w) = wifi_out { plan.extend(w.plan); }
-                if let Ok(b) = bt_out { plan.extend(b.plan); }
-                return Ok(AirplaneOutcome {
-                    outcome: Outcome::dry(plan),
-                    radios,
-                });
-            }
-            let mut plan = Vec::new();
-            let mut errs = Vec::new();
-            match wifi_out {
-                Ok(w) => plan.extend(w.plan),
-                Err(e) => errs.push(format!("wifi: {e}")),
-            }
-            match bt_out {
-                Ok(b) => plan.extend(b.plan),
-                Err(e) => errs.push(format!("bluetooth: {e}")),
-            }
-            if errs.is_empty() {
-                Ok(AirplaneOutcome {
-                    outcome: Outcome::ran(plan),
-                    radios,
-                })
-            } else {
-                Err(ControlError::Failed(format!(
-                    "airplane exit restore failed ({})", errs.join("; "))))
-            }
+        let rep = self.apply_airplane(on, radios);
+        match rep.error {
+            None => Ok(AirplaneOutcome { outcome: rep.outcome, radios: rep.radios }),
+            Some(msg) => Err(ControlError::Failed(msg)),
         }
     }
     pub fn set_airplane(&mut self, on: bool) -> Result<Outcome> {
-        self.transition_airplane(on, RadioState { wifi: true, bluetooth: true })
+        self.transition_airplane(on, RadioState { wifi: Some(true), bluetooth: Some(true) })
             .map(|a| a.outcome)
     }
 
@@ -745,6 +886,11 @@ impl Controls {
 
     /// Panel-show refresh. Each probe fails independently to `None`.
     pub fn snapshot(&mut self) -> Snapshot {
+        // Re-probe confirmed keyboard absence on snapshot so newly exposed
+        // `*kbd*` LEDs are discovered without restarting the daemon.
+        if matches!(self.keyboard_device, Some(None)) {
+            self.keyboard_device = None;
+        }
         let (volume, muted) = match self.volume() {
             Ok((v, m)) => (Some(v), Some(m)),
             Err(_) => (None, None),
@@ -1040,7 +1186,8 @@ mod tests {
             "nmcli radio wifi off", "rfkill block wlan",
             "bluetoothctl power on", "rfkill unblock bluetooth",
             "nmcli radio wifi", "bluetoothctl show", // capture pre-airplane state
-            "rfkill block all", // airplane cuts every radio
+            "nmcli radio wifi off", "rfkill block wlan",
+            "bluetoothctl power off", // scoped airplane: wifi + bluetooth only
         ]);
     }
 
@@ -1056,17 +1203,27 @@ mod tests {
 
     #[test]
     fn airplane_transition_captures_restores_and_propagates_errors() {
-        // Enter captures live hardware (wifi off, bt on) opposite caller default.
+        // Enter captures live hardware (wifi off, bt on) ignoring caller fallback,
+        // and only toggles managed radios (never `rfkill block all` / `nmcli radio all`).
         let mock = MockRunner::new()
             .on("nmcli radio wifi", "disabled\n")
             .on("bluetoothctl show", "Controller AA\n\tPowered: yes\n");
         let mut c = live(mock.clone());
-        let enter = c.transition_airplane(true, RadioState { wifi: true, bluetooth: false }).unwrap();
-        assert_eq!(enter.radios, RadioState { wifi: false, bluetooth: true });
+        let enter = c.transition_airplane(
+            true,
+            RadioState { wifi: Some(true), bluetooth: Some(false) },
+        ).unwrap();
+        assert_eq!(enter.radios, RadioState { wifi: Some(false), bluetooth: Some(true) });
         assert!(enter.outcome.executed);
-        assert!(mock.calls().contains(&"rfkill block all".to_string()));
+        assert_eq!(mock.calls(), [
+            "nmcli radio wifi",
+            "bluetoothctl show",
+            "nmcli radio wifi off",
+            "bluetoothctl power off",
+        ]);
+        assert!(mock.calls().iter().all(|call| !call.contains("block all") && !call.contains("radio all")));
 
-        // Exit restores only remembered radios (no rfkill unblock all).
+        // Exit restores only remembered radios (same managed scope).
         let mock = MockRunner::new();
         let mut c = live(mock.clone());
         let exit = c.transition_airplane(false, enter.radios).unwrap();
@@ -1076,13 +1233,18 @@ mod tests {
             "bluetoothctl power on",
         ]);
 
-        // Fallback on rfkill failure must also cut Bluetooth; bt fail errors.
+        // Partial entry failure (wifi off ok, bluetooth off fails) reports both.
         let mock = MockRunner::new()
-            .on_fail("rfkill block all", "rfkill missing")
+            .on("nmcli radio wifi", "enabled\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: yes\n")
             .on_fail("bluetoothctl power off", "bt down")
             .on_fail("rfkill block bluetooth", "no rfkill");
         let mut c = live(mock);
-        let err = c.transition_airplane(true, RadioState { wifi: true, bluetooth: true }).unwrap_err();
+        let err = c.transition_airplane(
+            true,
+            RadioState { wifi: Some(true), bluetooth: Some(true) },
+        ).unwrap_err();
+        assert!(err.to_string().contains("partial"), "{err}");
         assert!(err.to_string().contains("bluetooth"), "{err}");
 
         // Exit restore failure propagates error instead of silent ignore.
@@ -1090,8 +1252,77 @@ mod tests {
             .on_fail("bluetoothctl power on", "blocked")
             .on_fail("rfkill unblock bluetooth", "denied");
         let mut c = live(mock);
-        let err = c.transition_airplane(false, RadioState { wifi: true, bluetooth: true }).unwrap_err();
+        let err = c.transition_airplane(
+            false,
+            RadioState { wifi: Some(true), bluetooth: Some(true) },
+        ).unwrap_err();
         assert!(err.to_string().contains("bluetooth"), "{err}");
+    }
+
+    #[test]
+    fn airplane_failed_capture_preserves_unknown_and_skips_unsafe_restore() {
+        // Failed wifi capture MUST remain None (never fall back to caller Some(true)).
+        let mock = MockRunner::new()
+            .on_fail("nmcli radio wifi", "nm down")
+            .on_fail("rfkill list wlan", "no rfkill")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: no\n");
+        let mut c = live(mock.clone());
+        let rep = c.apply_airplane(
+            true,
+            RadioState { wifi: Some(true), bluetooth: Some(true) },
+        );
+        assert!(rep.error.is_none(), "{rep:?}");
+        assert_eq!(rep.radios, RadioState { wifi: None, bluetooth: Some(false) });
+        assert!(rep.warnings.iter().any(|w| w.contains("wifi")), "{rep:?}");
+
+        // Exit with unknown wifi skips wifi setter completely and errors honestly.
+        let mock = MockRunner::new();
+        let mut c = live(mock.clone());
+        let err = c.transition_airplane(false, rep.radios).unwrap_err();
+        assert!(err.to_string().contains("wifi"), "{err}");
+        assert_eq!(mock.calls(), ["bluetoothctl power off"]);
+
+        // Exit with both unknown runs zero setters and errors honestly.
+        let mock = MockRunner::new();
+        let mut c = live(mock.clone());
+        let err = c.transition_airplane(
+            false,
+            RadioState { wifi: None, bluetooth: None },
+        ).unwrap_err();
+        assert!(err.to_string().contains("wifi") && err.to_string().contains("bluetooth"), "{err}");
+        assert!(mock.calls().is_empty(), "must not run setters for unknown radios: {:?}", mock.calls());
+    }
+
+    #[test]
+    fn keyboard_confirmed_absence_reprobes_on_snapshot() {
+        let mock = MockRunner::new()
+            .on("brightnessctl --list -m", "intel_backlight,backlight,720,72%,1000\n");
+        let mut c = live(mock.clone());
+        let s1 = c.snapshot();
+        assert_eq!(s1.keyboard, None);
+        assert!(s1.keyboard_absent);
+
+        // Device later appears; next snapshot must re-probe and discover it.
+        mock.inner.lock().unwrap().replies.insert(
+            "brightnessctl --list -m".to_string(),
+            Ok(Output {
+                success: true,
+                stdout: "intel_backlight,backlight,720,72%,1000\n\
+                         tpacpi::kbd_backlight,leds,1,50%,2\n".to_string(),
+                stderr: String::new(),
+            }),
+        );
+        mock.inner.lock().unwrap().replies.insert(
+            "brightnessctl -d tpacpi::kbd_backlight -m info".to_string(),
+            Ok(Output {
+                success: true,
+                stdout: "tpacpi::kbd_backlight,leds,1,50%,2\n".to_string(),
+                stderr: String::new(),
+            }),
+        );
+        let s2 = c.snapshot();
+        assert_eq!(s2.keyboard, Some(0.5));
+        assert!(!s2.keyboard_absent);
     }
 
     #[test]

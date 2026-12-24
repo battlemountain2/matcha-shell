@@ -2,10 +2,11 @@
 
 Control-center sliders/toggles drive the real system. The backend is
 `surfaces-core/src/system_controls.rs`: argv-only commands, 3s timeout,
-no shell, parsers fixture-tested, `MockRunner` asserts exact argv in
-tests. The daemon owns execution; shell-ui sends verbs and mirrors the
-subscribe status (`brightness=`, `volume=`, `muted=`, `keyboard=`,
-`localsend=`, `controls_live=`).
+no shell, parsers fixture-tested, `MockRunner` records argv strings in
+tests (permissive mock; see Remaining Risks). The daemon owns execution;
+shell-ui sends verbs and mirrors the subscribe status (`brightness=`,
+`volume=`, `muted=`, `keyboard=`, `localsend=`, `controls_live=`,
+`airplane_wifi_before=`, `airplane_bluetooth_before=`).
 
 ## Safety gate
 
@@ -28,10 +29,10 @@ the same env).
 | Volume / mute | `pactl get-sink-volume/mute @DEFAULT_SINK@` | `pactl set-sink-volume/mute @DEFAULT_SINK@` (raise unmutes; unmute failure propagates as `E_CONTROL` and reconciles actual state) | none |
 | Wi-Fi | `nmcli radio wifi`, `rfkill list wlan`, sysfs `/sys/class/rfkill` | `nmcli radio wifi on/off` | `rfkill unblock/block wlan` |
 | Bluetooth | `bluetoothctl show` (`Powered:`) | `bluetoothctl power on/off` | `rfkill unblock/block bluetooth` |
-| Airplane (Edit Controls) | model + fresh radio capture on live enter | `rfkill block all`; exit restores remembered Wi-Fi/Bluetooth via `Controls::transition_airplane` (errors propagated) | `nmcli radio all off` **and** `bluetoothctl`/rfkill Bluetooth off |
+| Airplane (Edit Controls) | model + fresh Wi-Fi/Bluetooth capture on first off->on transition only (no cached fallback; unknown preserved as `None`) | idempotent: enter runs `nmcli radio wifi off` and `bluetoothctl power off` (same Wi-Fi + Bluetooth scope as exit; no `rfkill block all` or `nmcli radio all`); repeated `on` preserves initial capture; `off` with no prior entry is a no-op; exit restores only remembered Wi-Fi/Bluetooth and skips unknown radios with `E_CONTROL` | `rfkill block/unblock wlan` and `rfkill block/unblock bluetooth`; partial failures reconcile actual state via readback; `status` transfers `airplane_wifi_before=` / `airplane_bluetooth_before=` so UI fallback never exits with invented state |
 | Focus | model | internal: notification DND is the same switch, no external tool | n/a |
 | Dark | `gsettings get ... color-scheme`, else xdg-desktop-portal Settings D-Bus via `busctl --user` | `gsettings set color-scheme` (does not force `gtk-theme`, preserving user themes) and `plasma-apply-colorscheme BreezeDark/BreezeLight`; partial failure returns `E_CONTROL` naming failed toolkit(s) | unavailable if neither tool exists |
-| Keyboard backlight | `brightnessctl --list -m` finds the `*kbd*` LED, then `-d DEV -m info` | pill tap cycles off/half/full via `brightnessctl -d DEV set N%` | confirmed no LED: `"No backlight"` (`keyboard_state=absent`); probe error/unprobed: `"Unknown"` (`keyboard_state=unknown`) |
+| Keyboard backlight | `brightnessctl --list -m` finds the `*kbd*` LED (confirmed absence re-probed on `snapshot`), then `-d DEV -m info` | pill tap cycles off/half/full via `brightnessctl -d DEV set N%` | confirmed no LED: `"No backlight"` (`keyboard_state=absent`); probe error/unprobed: `"Unknown"` (`keyboard_state=unknown`) |
 | LocalSend | PATH (`localsend`, `localsend_app`), else `flatpak list --app` | spawn detached (reaped on background thread), panel hides | not installed: pill reads "Not installed", launch errors `E_CONTROL` |
 
 Parsed commands run with `LC_ALL=C` and a 3s total timeout (including
@@ -58,6 +59,10 @@ the model; `status` reports per-control `*_known=0|1` and
 - **LocalSend post-spawn exit (m3):** spawned children are reaped to
   avoid zombies, but immediate non-zero exit after `spawn()` (e.g. a
   failing `flatpak run`) is not reported synchronously.
+- **Permissive mock runner (m2):** `MockRunner` accepts unregistered
+  commands with empty success, always succeeds detached spawns, and
+  flattens argv boundaries into space-joined strings (not strict
+  exact-argv verification).
 - **Per-control error strings & UI badges (M8):** daemon tracks
   `*_known` flags and `keyboard_state`, and shell-ui distinguishes
   keyboard `Unknown` vs `No backlight`; sliders/tiles/LocalSend do not

@@ -11,7 +11,7 @@ use crate::error;
 use matcha_settings_ui::{registry, wallpaper, Picker};
 use surfaces_core::control_center::{ControlCenter, KeyboardState, Tile};
 use surfaces_core::notifications::{Action, NotificationCenter};
-use surfaces_core::system_controls::{ControlError, Controls, RadioState};
+use surfaces_core::system_controls::{ControlError, Controls, RadioOp, RadioState};
 
 /// Mutually exclusive panel group. Dock/menu bar are chrome, not panels.
 pub const PANELS: [&str; 9] = [
@@ -140,6 +140,14 @@ fn percent(s: &str) -> Option<f32> {
     (n.is_finite() && (0.0..=100.0).contains(&n)).then_some(n / 100.0)
 }
 
+fn opt_bool_field(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "unknown",
+    }
+}
+
 impl State {
     /// Inject controls (tests use a mock runner; production uses
     /// `from_env`, live only under MATCHA_CONTROLS=live).
@@ -229,6 +237,8 @@ impl State {
             format!("tile_focus={}", self.cc.is_on(Tile::Focus) as u8),
             format!("tile_dark={}", self.cc.is_on(Tile::Dark) as u8),
             format!("tile_airplane={}", self.cc.is_on(Tile::Airplane) as u8),
+            format!("airplane_wifi_before={}", opt_bool_field(self.cc.remembered_radios().0)),
+            format!("airplane_bluetooth_before={}", opt_bool_field(self.cc.remembered_radios().1)),
             format!("brightness={}", (self.cc.brightness * 100.0).round() as i32),
             format!("brightness_known={}", self.known.brightness as u8),
             format!("volume={}", (self.cc.volume * 100.0).round() as i32),
@@ -358,22 +368,115 @@ impl State {
                         "off" => false,
                         _ => !self.cc.airplane,
                     };
-                    if self.controls.is_live() || want != self.cc.airplane {
-                        let (rw, rb) = if want {
-                            (self.cc.wifi, self.cc.bluetooth)
+                    // Idempotent transitions: `airplane off` with no prior entry
+                    // executes zero setters; repeated `airplane on` preserves the
+                    // initial pre-airplane capture until exit.
+                    if want != self.cc.airplane {
+                        if want {
+                            let rep = self.controls.apply_airplane(
+                                true,
+                                RadioState {
+                                    wifi: Some(self.cc.wifi),
+                                    bluetooth: Some(self.cc.bluetooth),
+                                },
+                            );
+                            if let Some(msg) = rep.error {
+                                // Partial/failed entry: keep airplane off and
+                                // reconcile actual hardware state honestly.
+                                if let RadioOp::Applied(w) = rep.wifi {
+                                    self.cc.wifi = w;
+                                    self.known.wifi = true;
+                                } else if let Ok(w) = self.controls.wifi() {
+                                    self.cc.wifi = w;
+                                    self.known.wifi = true;
+                                } else {
+                                    self.known.wifi = false;
+                                }
+                                if let RadioOp::Applied(b) = rep.bluetooth {
+                                    self.cc.bluetooth = b;
+                                    self.known.bluetooth = true;
+                                } else if let Ok(b) = self.controls.bluetooth() {
+                                    self.cc.bluetooth = b;
+                                    self.known.bluetooth = true;
+                                } else {
+                                    self.known.bluetooth = false;
+                                }
+                                self.bump();
+                                return Err(("E_CONTROL", format!("failed: {msg}")));
+                            }
+                            executed = rep.outcome.executed;
+                            self.cc.set_airplane_state(
+                                true,
+                                rep.radios.wifi,
+                                rep.radios.bluetooth,
+                            );
+                            if executed {
+                                self.known.wifi = true;
+                                self.known.bluetooth = true;
+                            }
+                            self.bump();
                         } else {
-                            self.cc.remembered_radios()
-                        };
-                        let res = self.controls
-                            .transition_airplane(want, RadioState { wifi: rw, bluetooth: rb })
-                            .map_err(control_err)?;
-                        executed = res.outcome.executed;
-                        self.cc.set_airplane_state(want, res.radios.wifi, res.radios.bluetooth);
-                        if executed && !want {
-                            self.known.wifi = true;
-                            self.known.bluetooth = true;
+                            let (rw, rb) = self.cc.remembered_radios();
+                            let rep = self.controls.apply_airplane(
+                                false,
+                                RadioState { wifi: rw, bluetooth: rb },
+                            );
+                            if let Some(msg) = rep.error {
+                                let any_applied = matches!(rep.wifi, RadioOp::Applied(_))
+                                    || matches!(rep.bluetooth, RadioOp::Applied(_));
+                                let any_failed = matches!(rep.wifi, RadioOp::Failed(_))
+                                    || matches!(rep.bluetooth, RadioOp::Failed(_));
+                                if any_failed && !any_applied {
+                                    // Total setter failure: stay in airplane and
+                                    // preserve remembered states for retry.
+                                    if let Ok(w) = self.controls.wifi() {
+                                        self.cc.wifi = w;
+                                        self.known.wifi = true;
+                                    } else {
+                                        self.known.wifi = false;
+                                    }
+                                    if let Ok(b) = self.controls.bluetooth() {
+                                        self.cc.bluetooth = b;
+                                        self.known.bluetooth = true;
+                                    } else {
+                                        self.known.bluetooth = false;
+                                    }
+                                } else {
+                                    // Partial apply or skipped unknown radios: exit
+                                    // airplane so known-on radios are never masked,
+                                    // clear remembered state, and reconcile.
+                                    self.cc.airplane = false;
+                                    self.cc.set_remembered_radios(None, None);
+                                    if let RadioOp::Applied(w) = rep.wifi {
+                                        self.cc.wifi = w;
+                                        self.known.wifi = true;
+                                    } else if let Ok(w) = self.controls.wifi() {
+                                        self.cc.wifi = w;
+                                        self.known.wifi = true;
+                                    } else {
+                                        self.known.wifi = false;
+                                    }
+                                    if let RadioOp::Applied(b) = rep.bluetooth {
+                                        self.cc.bluetooth = b;
+                                        self.known.bluetooth = true;
+                                    } else if let Ok(b) = self.controls.bluetooth() {
+                                        self.cc.bluetooth = b;
+                                        self.known.bluetooth = true;
+                                    } else {
+                                        self.known.bluetooth = false;
+                                    }
+                                }
+                                self.bump();
+                                return Err(("E_CONTROL", format!("failed: {msg}")));
+                            }
+                            executed = rep.outcome.executed;
+                            self.cc.set_airplane_state(false, rep.radios.wifi, rep.radios.bluetooth);
+                            if executed {
+                                if rw.is_some() { self.known.wifi = true; }
+                                if rb.is_some() { self.known.bluetooth = true; }
+                            }
+                            self.bump();
                         }
-                        self.bump();
                     }
                 } else if self.cc.tile_enabled(tile) {
                     if self.controls.is_live() {
