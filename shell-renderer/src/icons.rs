@@ -280,11 +280,11 @@ mod tests {
 
     fn breeze(rel: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../astra-icon-passes/breeze-6.33/icons").join(rel)
+            .join("assets/breeze-fixtures").join(rel)
     }
     fn owned(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../icon-redo-owned/svg").join(name)
+            .join("assets/icons-owned").join(name)
     }
 
     #[test]
