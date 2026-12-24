@@ -85,80 +85,96 @@ fn tile_state(cc: &ControlCenter, tile: Tile) -> &'static str {
     }
 }
 fn module(s: &mut Surface, r: Rect, radius: f32) {
-    s.quads.push(Quad::new(Rect::new(r.x, r.y + 2.0, r.w, r.h), radius, Color::hex(0x000000, 0.22), QuadKind::Solid));
-    s.quads.push(Quad::new(r, radius, Color::hex(0xffffff, 0.075), QuadKind::Solid));
+    // Elevation: soft shadow, 1px specular rim, translucent fill.
+    // Glass levels (Brayan: CC had no opacity feel): panel 0.70,
+    // modules white 0.10 over it, rim white 0.10.
+    s.quads.push(Quad::new(Rect::new(r.x, r.y + 2.0, r.w, r.h), radius, Color::hex(0x000000, 0.20), QuadKind::Solid));
+    s.quads.push(Quad::new(r, radius, Color::hex(0xffffff, 0.10), QuadKind::Solid));
+    s.quads.push(Quad::new(r.inset(1.0), radius - 1.0, Color::hex(0xffffff, 0.085), QuadKind::Solid));
 }
 fn glyph_circle(s: &mut Surface, cx: f32, cy: f32, d: f32, icon: &str, on: bool) {
     let r = Rect::new(cx - d / 2.0, cy - d / 2.0, d, d);
     s.quads.push(Quad::new(Rect::new(r.x, r.y + 1.5, d, d), d / 2.0, Color::hex(0x000000, 0.25), QuadKind::Dot));
-    s.quads.push(Quad::new(r, d / 2.0, if on { Color::hex(0xf4f3ee, 1.0) } else { Color::hex(0xffffff, 0.14) }, QuadKind::Dot));
-    let g = d * 0.58;
-    let tint = if on { Color::hex(0x5f7d55, 1.0) } else { Color::hex(0xf4f3ee, 0.92) };
+    // On = matcha accent circle + dark glyph (macOS colored-circle
+    // grammar, Matcha identity); off = quiet grey + light glyph.
+    s.quads.push(Quad::new(r, d / 2.0, if on { Color::hex(0xa9c98b, 1.0) } else { Color::hex(0xffffff, 0.14) }, QuadKind::Dot));
+    let g = d * 0.56;
+    let tint = if on { Color::hex(0x141a10, 1.0) } else { Color::hex(0xf4f3ee, 0.92) };
     s.icons.push(IconItem::new(Rect::new(cx - g / 2.0, cy - g / 2.0, g, g), owned_icon(icon)).tinted(tint).headroom(2.0));
 }
 
-/// Control center: macOS/iOS pill modules, glyph-in-circle state,
-/// media card, thick slider pills, circles, Edit Controls.
+/// Control center 420x510: macOS pill modules at compact scale,
+/// translucent panel glass (0.70 + Umbriel blur) so wallpaper tint
+/// actually reads, capsule sliders, media card, Edit Controls.
 pub fn control_center(cc: &ControlCenter, solid: bool) -> Surface {
     let l = layout();
-    let mut s = panel_surface(l.panel.w, l.panel.h, solid, 28.0);
+    // Custom panel glass: rim + 0.70 alpha (0.88 read as opaque slab).
+    let panel = Rect::new(0.0, 0.0, l.panel.w, l.panel.h);
+    let mut s = Surface { logical_size: (l.panel.w, l.panel.h),
+        exclusive_zone: -1, input_regions: vec![panel], ..Default::default() };
+    if !solid { s.blur_regions.push(panel.inset(3.0)); }
+    s.quads.push(Quad::new(panel, 28.0, Color::hex(0xffffff, 0.14), QuadKind::Solid));
+    let mut glass = glass_color(solid);
+    if !solid { glass.3 = 0.70; }
+    s.quads.push(Quad::new(panel.inset(1.0), 27.0, glass, QuadKind::Glass));
     for (tile, gr) in &l.tiles {
         let r = Rect::new(gr.x, gr.y, gr.w, gr.h);
-        module(&mut s, r, 36.0);
+        module(&mut s, r, 32.0);
         let on = cc.is_on(*tile);
-        glyph_circle(&mut s, r.x + 36.0, r.y + 36.0, 48.0,
+        glyph_circle(&mut s, r.x + 32.0, r.y + 32.0, 42.0,
                      tile_icon(*tile).file_name().unwrap().to_str().unwrap(), on);
-        s.texts.push(TextItem::new(r.x + 72.0, r.y + 17.0, r.w - 80.0, tile.label(), 14.0, primary()).weight(600));
-        s.texts.push(TextItem::new(r.x + 72.0, r.y + 38.0, r.w - 80.0, tile_state(cc, *tile), 12.0, secondary()));
+        s.texts.push(TextItem::new(r.x + 64.0, r.y + 14.0, r.w - 72.0, tile.label(), 13.5, primary()).weight(600));
+        s.texts.push(TextItem::new(r.x + 64.0, r.y + 35.0, r.w - 72.0, tile_state(cc, *tile), 12.0, secondary()).weight(500));
     }
-    // Media card
+    // Media card 188x138, transport centers at exact quarters.
     let m = Rect::new(l.media_card.x, l.media_card.y, l.media_card.w, l.media_card.h);
-    module(&mut s, m, 28.0);
-    s.quads.push(Quad::new(Rect::new(m.x + 16.0, m.y + 16.0, 56.0, 56.0), 14.0, Color::hex(0x8a4a3a, 1.0), QuadKind::Solid));
-    s.quads.push(Quad::new(Rect::new(m.x + 16.0, m.y + 44.0, 56.0, 28.0), 14.0, Color::hex(0x2c2f2a, 0.85), QuadKind::Solid));
-    s.icons.push(IconItem::new(Rect::new(m.x + 32.0, m.y + 32.0, 24.0, 24.0), owned_icon("cc-media.svg")).tinted(Color::hex(0xf4f3ee, 0.9)).headroom(2.0));
-    s.texts.push(TextItem::new(m.x + 84.0, m.y + 28.0, 92.0, "Not Playing", 14.0, primary()).weight(600));
-    s.texts.push(TextItem::new(m.x + 16.0, m.y + 84.0, m.w - 32.0, &trunc(&cc.sound_output_name, 24), 12.0, secondary()));
+    module(&mut s, m, 24.0);
+    s.quads.push(Quad::new(Rect::new(m.x + 14.0, m.y + 14.0, 48.0, 48.0), 12.0, Color::hex(0x8a4a3a, 1.0), QuadKind::Solid));
+    s.quads.push(Quad::new(Rect::new(m.x + 14.0, m.y + 38.0, 48.0, 24.0), 12.0, Color::hex(0x2c2f2a, 0.85), QuadKind::Solid));
+    s.icons.push(IconItem::new(Rect::new(m.x + 26.0, m.y + 26.0, 24.0, 24.0), owned_icon("cc-media.svg")).tinted(Color::hex(0xf4f3ee, 0.9)).headroom(2.0));
+    s.texts.push(TextItem::new(m.x + 74.0, m.y + 22.0, 100.0, "Not Playing", 13.5, primary()).weight(600));
+    s.texts.push(TextItem::new(m.x + 74.0, m.y + 42.0, 100.0, &trunc(&cc.sound_output_name, 16), 11.5, secondary()).weight(500));
     for (i, icon) in ["cc-prev.svg", "cc-media.svg", "cc-next.svg"].iter().enumerate() {
-        let cx = m.x + 46.0 + i as f32 * 48.0;
-        if i == 1 { glyph_circle(&mut s, cx, m.y + 124.0, 40.0, icon, true); }
-        else { s.icons.push(IconItem::new(Rect::new(cx - 11.0, m.y + 113.0, 22.0, 22.0), owned_icon(icon)).tinted(secondary()).headroom(2.0)); }
+        let cx = m.x + 47.0 + i as f32 * 47.0;
+        if i == 1 { glyph_circle(&mut s, cx, m.y + 102.0, 38.0, icon, true); }
+        else { s.icons.push(IconItem::new(Rect::new(cx - 11.0, m.y + 91.0, 22.0, 22.0), owned_icon(icon)).tinted(secondary()).headroom(2.0)); }
     }
-    // Slider pills: label, glyph, thick track, white thumb
+    // Capsule sliders (macOS): label row, 26px capsule, fill + icon
+    // inside left, percent inside right. No skinny wire track.
     let slider = |s: &mut Surface, card: surfaces_core::geometry::Rect,
                   track: surfaces_core::geometry::Rect, label: &str, icon: &str, value: f32| {
         let card = Rect::new(card.x, card.y, card.w, card.h);
-        module(s, card, 36.0);
-        s.texts.push(TextItem::new(card.x + 20.0, card.y + 12.0, 160.0, label, 14.0, primary()).weight(600));
-        let pct = format!("{}%", (value * 100.0).round() as i32);
-        s.texts.push(TextItem::new(card.right() - 68.0, card.y + 12.0, 48.0, &pct, 12.5, secondary()).mono().right());
-        s.icons.push(IconItem::new(Rect::new(card.x + 18.0, card.y + 38.0, 22.0, 22.0), owned_icon(icon)).tinted(primary()).headroom(2.0));
+        module(s, card, 24.0);
+        s.texts.push(TextItem::new(card.x + 18.0, card.y + 8.0, 160.0, label, 13.5, primary()).weight(600));
         let track = Rect::new(track.x, track.y, track.w, track.h);
-        s.quads.push(Quad::new(track, 3.0, Color::hex(0xffffff, 0.16), QuadKind::Solid));
+        s.quads.push(Quad::new(track, 13.0, Color::hex(0x000000, 0.28), QuadKind::Solid));
         let fill = slider_fill(surfaces_core::geometry::Rect::new(track.x, track.y, track.w, track.h), value);
-        if fill.w > 0.0 {
-            s.quads.push(Quad::new(Rect::new(fill.x, fill.y, fill.w, fill.h), 3.0, accent(), QuadKind::Solid));
+        if fill.w > 26.0 {
+            s.quads.push(Quad::new(Rect::new(fill.x, fill.y, fill.w, fill.h), 13.0,
+                                   Color::hex(0xdfe8d2, 0.95), QuadKind::Solid));
         }
-        let tx = track.x + track.w * value.clamp(0.0, 1.0);
-        s.quads.push(Quad::new(Rect::new(tx - 11.0, track.y - 8.0, 22.0, 22.0), 11.0, Color::hex(0xf4f3ee, 1.0), QuadKind::Dot));
+        let icon_tint = if value > 0.08 { Color::hex(0x2a3324, 1.0) } else { primary() };
+        s.icons.push(IconItem::new(Rect::new(track.x + 10.0, track.y + 4.0, 18.0, 18.0), owned_icon(icon)).tinted(icon_tint).headroom(2.0));
+        let pct = format!("{}%", (value * 100.0).round() as i32);
+        let pct_color = if value > 0.88 { Color::hex(0x2a3324, 1.0) } else { secondary() };
+        s.texts.push(TextItem::new(track.right() - 56.0, track.y + 6.0, 44.0, &pct, 12.0, pct_color).weight(500).right());
     };
     slider(&mut s, l.brightness_card, l.brightness_track, "Display", "cc-display.svg", cc.brightness);
     slider(&mut s, l.volume_card, l.volume_track, "Sound", "cc-sound.svg", cc.effective_volume());
-    // Keyboard pill (visual; backlight model owed) + LocalSend pill
-    let k = Rect::new(l.keyboard_card.x, l.keyboard_card.y, l.keyboard_card.w, l.keyboard_card.h);
-    module(&mut s, k, 36.0);
-    glyph_circle(&mut s, k.x + 36.0, k.y + 36.0, 48.0, "cc-keyboard.svg", false);
-    s.texts.push(TextItem::new(k.x + 72.0, k.y + 16.0, 110.0, "Keyboard", 14.0, primary()).weight(600));
-    s.texts.push(TextItem::new(k.x + 72.0, k.y + 39.0, 110.0, "Backlight", 12.0, secondary()));
-    // LocalSend pill beside Keyboard (Airplane moved to Edit Controls)
-    let ls = Rect::new(l.localsend_card.x, l.localsend_card.y, l.localsend_card.w, l.localsend_card.h);
-    module(&mut s, ls, 36.0);
-    glyph_circle(&mut s, ls.x + 36.0, ls.y + 36.0, 48.0, "cc-localsend.svg", false);
-    s.texts.push(TextItem::new(ls.x + 72.0, ls.y + 16.0, 110.0, "LocalSend", 14.0, primary()).weight(600));
-    s.texts.push(TextItem::new(ls.x + 72.0, ls.y + 39.0, 110.0, "Share nearby", 12.0, secondary()));
+    // Keyboard + LocalSend pills, same grammar as tiles.
+    for (card, icon, title, sub) in [
+        (l.keyboard_card, "cc-keyboard.svg", "Keyboard", "Backlight"),
+        (l.localsend_card, "cc-localsend.svg", "LocalSend", "Share nearby"),
+    ] {
+        let r = Rect::new(card.x, card.y, card.w, card.h);
+        module(&mut s, r, 32.0);
+        glyph_circle(&mut s, r.x + 32.0, r.y + 32.0, 42.0, icon, false);
+        s.texts.push(TextItem::new(r.x + 64.0, r.y + 14.0, 116.0, title, 13.5, primary()).weight(600));
+        s.texts.push(TextItem::new(r.x + 64.0, r.y + 35.0, 116.0, sub, 12.0, secondary()).weight(500));
+    }
     let e = Rect::new(l.edit_pill.x, l.edit_pill.y, l.edit_pill.w, l.edit_pill.h);
-    module(&mut s, e, 18.0);
-    s.texts.push(TextItem::new(e.x, e.y + 9.0, e.w, "Edit Controls", 13.0, secondary()).weight(500).center());
+    module(&mut s, e, 17.0);
+    s.texts.push(TextItem::new(e.x, e.y + 9.0, e.w, "Edit Controls", 12.5, secondary()).weight(500).center());
     s
 }
 

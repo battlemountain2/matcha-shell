@@ -1670,7 +1670,7 @@ impl App {
                     [(layout.brightness_card, true), (layout.volume_card, false)] {
                     if lx >= card.x && lx < card.x + card.w
                         && ly >= card.y && ly < card.y + card.h {
-                        let v = ((lx - card.x - 44.0) / (card.w - 92.0)).clamp(0.0, 1.0);
+                        let v = ((lx - card.x - 16.0) / (card.w - 32.0)).clamp(0.0, 1.0); // capsule track
                         if is_brightness {
                             self.cc.set_brightness(v);
                         } else {

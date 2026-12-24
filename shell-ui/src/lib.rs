@@ -66,7 +66,7 @@ impl Panel {
     pub fn size(self) -> (f32, f32) {
         match self {
             Panel::Launcher | Panel::Clipboard => (880.0, 560.0),
-            Panel::ControlCenter => (420.0, 428.0),
+            Panel::ControlCenter => (420.0, 510.0), // == surfaces-core layout panel
             Panel::Notifications => (380.0, 560.0),
             Panel::Settings => (1060.0, 700.0),
             Panel::Wallpaper => (880.0, 560.0),
