@@ -2,9 +2,10 @@
 //! Surfaces: matcha-bar (clear, exclusive 32), matcha-dock (frosted 0.88,
 //! magnification 1.4, smart auto-hide trigger), matcha-launcher and
 //! matcha-clipboard (exclusive keyboard, created on show).
-//! Presentation is wl_shm from the renderer's transparent CPU path this
-//! slice; wgpu pipelines/scene are shared and offscreen-proven, GPU
-//! swapchain presentation is the next slice (honest limit, see README).
+//! Presentation is wgpu swapchain directly on each layer surface
+//! (transparent clear, frame-callback paced, dirty-only), replacing
+//! the wl_shm CPU raster that lagged in the nested test. wl_shm stays
+//! as a logged fallback only if no wgpu adapter/surface is available.
 //! Daemon owns panel state: Umbriel binds call `matcha-shell msg ...`,
 //! this process polls daemon status and shows/hides to match.
 
@@ -13,6 +14,7 @@ use matcha_launcher::{fuzzy_score, IconRef};
 use matcha_render::icons::IconCache;
 use matcha_render::scene::*;
 use matcha_render::text::TextEngine;
+use matcha_render::gpu::{GpuRenderer, PresentOutcome, PresentTarget};
 use matcha_render::{cpu, Surface};
 use matcha_shell_ui::{Panel, ShellState};
 use smithay_client_toolkit::{
@@ -43,7 +45,7 @@ use std::time::{Duration, Instant};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
-    Connection, QueueHandle,
+    Connection, Proxy, QueueHandle,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,13 +53,17 @@ enum Kind { Bar, Dock, Launcher, Clipboard }
 
 struct Surf {
     kind: Kind,
+    // Dropped before `layer`: wgpu surface must die before wl_surface.
+    target: Option<PresentTarget>,
     layer: LayerSurface,
-    pool: SlotPool,
+    pool: Option<SlotPool>,
     width: u32,
     height: u32,
     configured: bool,
     dirty: bool,
     scale: i32,
+    frame_pending: bool,
+    last_present: Instant,
 }
 
 struct App {
@@ -80,6 +86,9 @@ struct App {
     exit: bool,
     text: TextEngine,
     icons: IconCache,
+    display_ptr: usize,
+    gpu: Option<GpuRenderer>,
+    gpu_failed: bool,
     last_poll: Instant,
     last_dock: Instant,
     dock_hide_at: Option<Instant>,
@@ -304,9 +313,41 @@ impl App {
         };
         ls.set_size(w, h);
         ls.commit();
-        let pool = SlotPool::new(1920 * 600 * 4, &self.shm).expect("shm pool");
-        self.surfaces.push(Surf { kind, layer: ls, pool, width: w.max(1), height: h,
-                                  configured: false, dirty: true, scale: 1 });
+        // wgpu swapchain on this wl_surface; first surface also picks
+        // the adapter (compatible-surface guarantee). SHM pool is only
+        // allocated if GPU presentation is unavailable.
+        let display = self.display_ptr as *mut std::ffi::c_void;
+        let wl_ptr = ls.wl_surface().id().as_ptr() as *mut std::ffi::c_void;
+        let mut target = None;
+        if !self.gpu_failed {
+            let made = match &self.gpu {
+                Some(gpu) => unsafe { gpu.create_wayland_surface(display, wl_ptr) },
+                None => match unsafe { GpuRenderer::with_wayland_surface(display, wl_ptr) } {
+                    Ok((gpu, t)) => {
+                        println!("matcha-shell-ui: wgpu {} ({}) presentation",
+                                 gpu.adapter_name, gpu.adapter_backend);
+                        self.gpu = Some(gpu);
+                        Ok(t)
+                    }
+                    Err(e) => Err(e),
+                },
+            };
+            match made {
+                Ok(t) => target = Some(t),
+                Err(e) => {
+                    eprintln!("wgpu presentation unavailable, wl_shm fallback: {e}");
+                    self.gpu_failed = true;
+                    self.gpu = None;
+                }
+            }
+        }
+        let pool = if target.is_none() {
+            Some(SlotPool::new(1920 * 600 * 4, &self.shm).expect("shm pool"))
+        } else { None };
+        self.surfaces.push(Surf { kind, target, layer: ls, pool, width: w.max(1),
+                                  height: h, configured: false, dirty: true, scale: 1,
+                                  frame_pending: false,
+                                  last_present: Instant::now() - Duration::from_secs(1) });
     }
 
     fn drop_surface(&mut self, kind: Kind) {
@@ -319,7 +360,9 @@ impl App {
             Panel::Clipboard => { self.drop_surface(Kind::Launcher); self.make_surface(qh, Kind::Clipboard); }
             Panel::None => { self.drop_surface(Kind::Launcher); self.drop_surface(Kind::Clipboard); }
         }
-        for s in &mut self.surfaces { s.dirty = true; }
+        for s in &mut self.surfaces {
+            if matches!(s.kind, Kind::Launcher | Kind::Clipboard) { s.dirty = true; }
+        }
     }
 
     fn daemon(&self, args: &[&str]) -> Option<Vec<String>> {
@@ -399,13 +442,73 @@ impl App {
             (s.kind, s.width, s.scale.max(1) as f32)
         };
         let scene = self.scene_for(kind, width);
+        if self.surfaces[idx].target.is_some() && self.gpu.is_some() {
+            for e in cpu::prewarm_surface(&scene, scale, &mut self.icons) {
+                eprintln!("icon: {e}");
+            }
+            let surf = &mut self.surfaces[idx];
+            let wl = surf.layer.wl_surface().clone();
+            if let Ok(region) = Region::new(&self.compositor) {
+                for r in &scene.input_regions {
+                    region.add(r.x as i32, r.y as i32, r.w as i32, r.h as i32);
+                }
+                wl.set_input_region(Some(region.wl_region()));
+            }
+            let _ = surf.layer.set_buffer_scale(scale as u32);
+            let (bw, bh) = scene.buffer_size(scale);
+            wl.damage_buffer(0, 0, bw as i32, bh as i32);
+            // Frame callback before present: present() commits, and the
+            // callback paces the next dirty frame to vsync.
+            wl.frame(qh, wl.clone());
+            let mut target = surf.target.take().expect("checked");
+            let gpu = self.gpu.as_mut().expect("checked");
+            let outcome = gpu.present(&mut target, &scene, scale,
+                                      &mut self.icons, &mut self.text);
+            let surf = &mut self.surfaces[idx];
+            surf.last_present = Instant::now();
+            match outcome {
+                Ok(PresentOutcome::Presented) => {
+                    surf.target = Some(target);
+                    surf.dirty = false;
+                    surf.frame_pending = true;
+                }
+                Ok(PresentOutcome::Skipped) => {
+                    // Keep dirty; frame callback (or the 8ms retry
+                    // throttle in draw_dirty) re-drives it.
+                    surf.target = Some(target);
+                    surf.frame_pending = true;
+                }
+                Ok(PresentOutcome::Reconfigured) => {
+                    surf.target = Some(target);
+                    surf.frame_pending = false;
+                    self.draw(idx, qh);
+                }
+                Err(e) => {
+                    eprintln!("wgpu present failed, wl_shm fallback: {e}");
+                    drop(target);
+                    self.gpu = None;
+                    self.gpu_failed = true;
+                    for s in &mut self.surfaces {
+                        s.target = None;
+                        if s.pool.is_none() {
+                            s.pool = SlotPool::new(1920 * 600 * 4, &self.shm).ok();
+                        }
+                        s.frame_pending = false;
+                        s.dirty = true;
+                    }
+                    self.draw(idx, qh);
+                }
+            }
+            return;
+        }
         for e in cpu::prewarm_surface(&scene, scale, &mut self.icons) {
             eprintln!("icon: {e}");
         }
         let img = cpu::render_transparent(&scene, scale, &mut self.icons, &mut self.text);
         let surf = &mut self.surfaces[idx];
         let (bw, bh) = (img.w as i32, img.h as i32);
-        let Ok((buffer, canvas)) = surf.pool.create_buffer(bw, bh, bw * 4, wl_shm::Format::Argb8888)
+        let Some(pool) = surf.pool.as_mut() else { return };
+        let Ok((buffer, canvas)) = pool.create_buffer(bw, bh, bw * 4, wl_shm::Format::Argb8888)
         else { return };
         for (dst, src) in canvas.chunks_exact_mut(4).zip(img.rgba.chunks_exact(4)) {
             let a = src[3] as u32;
@@ -432,7 +535,13 @@ impl App {
 
     fn draw_dirty(&mut self, qh: &QueueHandle<Self>) {
         for i in 0..self.surfaces.len() {
-            if self.surfaces[i].configured && self.surfaces[i].dirty {
+            let s = &self.surfaces[i];
+            // Dirty-only, frame-callback paced: zero idle redraws,
+            // hover magnification capped at display refresh.
+            let retry = s.frame_pending
+                && s.last_present.elapsed() > Duration::from_millis(50);
+            if s.configured && s.dirty && (!s.frame_pending || retry) {
+                self.surfaces[i].frame_pending = false;
                 self.draw(i, qh);
             }
         }
@@ -474,7 +583,10 @@ impl CompositorHandler for App {
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>,
                          _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>,
-             _: &wl_surface::WlSurface, _: u32) {
+             surface: &wl_surface::WlSurface, _: u32) {
+        for s in &mut self.surfaces {
+            if s.layer.wl_surface() == surface { s.frame_pending = false; }
+        }
         self.draw_dirty(qh);
     }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>,
@@ -546,7 +658,9 @@ impl KeyboardHandler for App {
         };
         if self.mods.logo && event.keysym == Keysym::k {
             self.state.modk_used = true;
-            for s in &mut self.surfaces { s.dirty = true; }
+            for s in &mut self.surfaces {
+                if matches!(s.kind, Kind::Launcher | Kind::Clipboard) { s.dirty = true; }
+            }
             self.draw_dirty(qh);
             return;
         }
@@ -574,7 +688,9 @@ impl KeyboardHandler for App {
                 }
             }
         }
-        for s in &mut self.surfaces { s.dirty = true; }
+        for s in &mut self.surfaces {
+            if matches!(s.kind, Kind::Launcher | Kind::Clipboard) { s.dirty = true; }
+        }
         self.draw_dirty(qh);
     }
     fn repeat_key(&mut self, c: &Connection, qh: &QueueHandle<Self>,
@@ -696,6 +812,8 @@ fn main() {
         apps, dock_apps, clipboard: Vec::new(),
         clock: String::new(), solid, exit: false,
         text: TextEngine::new(), icons: IconCache::default(),
+        display_ptr: conn.display().id().as_ptr() as usize,
+        gpu: None, gpu_failed: false,
         last_poll: Instant::now() - Duration::from_secs(1),
         last_dock: Instant::now(),
         dock_hide_at: None,

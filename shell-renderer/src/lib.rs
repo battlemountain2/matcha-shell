@@ -219,7 +219,8 @@ fn sd_round_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
   let idx = u32(in.pos.x) % 4u + (u32(in.pos.y) % 4u) * 4u;
   let dith = (bayer[idx] / 16.0 - 0.5) / 255.0;
   let rgb = in.color.rgb + vec3(dith);
-  return vec4(rgb, in.color.a * cover);
+  let a = in.color.a * cover;
+  return vec4(rgb * a, a); // premultiplied: Wayland surface contract
 }
 "#;
 

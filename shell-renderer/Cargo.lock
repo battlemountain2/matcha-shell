@@ -628,6 +628,7 @@ dependencies = [
  "matcha-theme",
  "png",
  "pollster",
+ "raw-window-handle",
  "resvg",
  "wgpu",
 ]

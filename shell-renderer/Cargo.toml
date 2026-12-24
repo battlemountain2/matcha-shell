@@ -17,10 +17,11 @@ wgpu = { version = "30", optional = true }
 glyphon = { version = "0.12", optional = true }
 pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
+raw-window-handle = { version = "0.6", optional = true }
 
 [features]
 default = []
-gpu = ["dep:wgpu", "dep:glyphon", "dep:pollster", "dep:bytemuck"]
+gpu = ["dep:wgpu", "dep:glyphon", "dep:pollster", "dep:bytemuck", "dep:raw-window-handle"]
 
 [profile.dev]
 debug = 0
