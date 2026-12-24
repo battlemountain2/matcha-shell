@@ -1,0 +1,2522 @@
+Reading additional input from stdin. Close stdin to start the turn.
+WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.
+- To review requests yourself, run this turn from the TUI.
+- To change the thread's saved reviewer, pass `--config 'approvals_reviewer="auto_review"'` to `codex exec resume`.
+- To disable approval prompts for this and future turns, pass `--config 'approval_policy="never"'` to `codex exec resume`.
+OpenAI Codex v0.179.0
+--------
+workdir: /home/hatch/workspace/matcha-eng-menubar-tray
+model: gpt-6.3-astra
+provider: openai
+approval: on-request
+sandbox: read-only
+reasoning effort: none
+reasoning summaries: none
+session id: 01a2aa42-e3b4-7483-ad57-cf0c77ffcee6
+--------
+user
+You are Astra (Codex), design/code critic in Brayan's fleet. Helium (AGY) built Phase 1 of Slice A menu bar + tray. Read fleet-logs/helium-brief.md and fleet-logs/helium-phase1.log, then critique tray/src/model.rs, tray/src/host.rs, tray/tests/bus.rs, tray/README.md. Read-only: do not edit anything. Focus: StatusNotifierWatcher/Host spec correctness, DBusMenu correctness, signal matching (unique vs well-known names), lifecycle/cleanup, races, error handling, test quality (what is faked or missing), API shape for shell-ui integration. Helium already flagged 4 open risks in its log: confirm, refute, or sharpen each, and add anything it missed. Be efficient: you have already explored in a prior interrupted run; go straight to findings. Output: findings ordered by severity with file:line, each with a concrete fix. End with a short verdict: safe to build Phase 2/3 on this, or fix-first list.
+codex
+I’ll check Helium’s four risks against the implementation and tests, then rank the findings with line references and concrete fixes. I’ll keep the review read-only.
+exec
+/bin/bash -lc 'cat fleet-logs/helium-brief.md; tail -45 fleet-logs/helium-phase1.log; wc -l tray/{src/*.rs,tests/bus.rs,README.md}' in /home/hatch/workspace/matcha-eng-menubar-tray
+ succeeded in 0ms:
+# Slice A: menu bar + tray — Helium (AGY) build brief
+
+Fleet roles (Brayan, 2026-12-24): Helium/AGY builds implementation,
+Astra/Codex critiques design/code, coordinator integrates + verifies.
+Logs must use those names: Astra = Codex, Helium = AGY.
+
+## Where
+- Worktree: ~/workspace/matcha-eng-menubar-tray
+- Branch: feature/eng-menubar-tray, base feature/design-overhaul 1c3e4f8
+- VM only. Live matcha untouched: no SSH, no installs, no deploys.
+- Do NOT commit or push. Leave the working tree; coordinator verifies,
+  commits, pushes.
+- Do not touch ~/Personal or ~/Brain. No agent logs/drafts in Personal.
+- cargo is at ~/.cargo/bin/cargo (export PATH=$HOME/.cargo/bin:$PATH).
+  VM is slow (1.5 CPU): builds take minutes, use timeout 115 per call
+  and incremental reruns. Baseline: shell-renderer cargo test 30/30.
+
+## Design source of truth
+- ~/workspace/design-brief-pack/TOKENS.md + COMPONENTS.md (read the
+  menu-bar sections). Universal design workflow: real references
+  (macOS Tahoe / iOS status bar + menus), optically centered, macOS
+  depth, no vibecoded labels, no fake status icons.
+- Locked: Geist UI, Maple Mono numbers, glass 0.88 panels, blur owned
+  by Umbriel (publish blur regions, never fake blur), dock peak 1.4,
+  existing apps keep real/Breeze icons, custom icons only for
+  Matcha-owned surfaces, Mod+K language (no Cmd).
+- Menu bar background setting exists (settings crate: clear default /
+  frosted / solid). Brayan 2026-12-24: clear bar over wallpaper felt
+  unpolished, so the current default is a tinted scrim (alpha 0.40) +
+  blur; tinted 0.58; solid 0.96. Keep that ladder, polish it.
+
+## Current state (coordinator draft, uncommitted)
+New crate `tray/` (matcha-tray, zbus 5 async-io, futures-lite,
+async-channel; Cargo.lock generated, zbus 5.19 fetched):
+- src/model.rs: TrayItem/MenuNode/Pixmap model + pure parsers for
+  SNI properties and DBusMenu layout (mnemonics, toggles, shortcuts,
+  pixmap ARGB->RGBA, best-size pick, service normalization) + unit
+  tests. Parsers are total (bad peer data -> defaults, no panics).
+- src/host.rs: tray thread. Claims org.kde.StatusNotifierWatcher when
+  free and serves the watcher interface; otherwise registers as
+  StatusNotifierHost with the existing watcher and mirrors its items.
+  Signal-driven (item New* signals debounced 120ms, NameOwnerChanged
+  cleanup, watcher death -> claim, replacement -> host mode),
+  DBusMenu AboutToShow/GetLayout/Event, Activate/SecondaryActivate/
+  ContextMenu/Scroll, reconnect with backoff, Unavailable event when
+  no session bus.
+- src/lib.rs: spawn() -> TrayHandle { commands, events }.
+Known compile errors (cargo check --tests, 8 errors):
+1. async_io crate not a direct dependency (Timer used in host.rs):
+   add async-io = "2" to tray/Cargo.toml.
+2. futures_lite::future::Either does not exist: futures-lite race
+   returns Either from futures_lite::future? Check actual API
+   (futures_lite::future::race returns Either in futures-lite 2.x?
+   compiler says no: use match on race of tagged futures instead).
+3. model.rs as_str/unwrap lifetime specifiers.
+4. host.rs add_match_rule error type mismatch (zbus::fdo::Error vs
+   zbus::Error): map_err into zbus::Error or handle separately.
+5. conn.executor().spawn(fut) needs a name arg: spawn(fut, "name").
+6. model.rs test Dict::new takes &Signature.
+
+## Phase 1 (this dispatch): tray crate green + integration proof
+1. Fix the compile errors above with minimal changes. Keep the
+   architecture; flag in your reply if any part is unsound.
+2. `cargo test` in tray/ green (unit tests in model.rs).
+3. Add integration test tray/tests/bus.rs:
+   - Spawn a private dbus-daemon (--session --print-address --fork?
+     manage PID, kill at end). Skip gracefully if dbus-daemon missing.
+   - Point DBUS_SESSION_BUS_ADDRESS at it (single test fn, sequential
+     phases, env mutation contained).
+   - Fake SNI item on a second zbus connection: serve
+     org.kde.StatusNotifierItem properties (Id, Title, Status,
+     IconName, IconPixmap with a real 22x22 ARGB pixmap, Menu path,
+     ItemIsMenu=false) + Activate/SecondaryActivate/ContextMenu/Scroll
+     recording calls, and com.canonical.dbusmenu (GetLayout with
+     label/checkmark/separator/submenu/disabled/hidden entries,
+     Event recording, AboutToShow). Register with the watcher.
+   - Assert via matcha_tray::spawn(): Ready{watcher:true}, Items
+     contains the fake item with parsed fields + pixmap; Click
+     Primary reaches the item; OpenMenu returns parsed MenuNode tree;
+     MenuEvent reaches the menu; item disconnect removes it.
+   - Phase 2 (host-only): pre-claim the watcher name with a dummy
+     connection serving a minimal watcher (or reuse: start fake item
+     + a stub watcher that lists it), then spawn tray and assert
+     Ready{watcher:false} and the item is mirrored.
+   - Independent-peer check: use busctl/gdbus (subprocess) against
+     our watcher: introspect org.kde.StatusNotifierWatcher, read
+     RegisteredStatusNotifierItems, call RegisterStatusNotifierItem
+     with a bogus service and confirm no crash + item dropped after
+     failed fetch. This validates wire compat beyond zbus<->zbus.
+4. tray/README.md: architecture, watcher/host modes, fallback
+   contract, known limits.
+5. Reply with: files changed, test results (exact counts), anything
+   you changed from the draft design and why, open risks.
+
+## Phase 2 (next dispatch, for context): renderer scene
+- shell-renderer/src/scene.rs menu bar: iOS/macOS polish. One type
+  size 13, app semibold 600, menus 500, one baseline, measured widths
+  accepted from caller (estimate fallback), left pad 16, uniform
+  label gaps, hover/open pill (white 0.12, radius 6), tray glyphs
+  18px on 28px pitch, attention dot, overflow cap + chevron,
+  control-center + clock right cluster, glass ladder scrim/tinted/
+  solid with specular hairlines. Layout returns hitboxes
+  (AppMenu/Tray(key)/Overflow/ControlCenter/Clock).
+- Tray icon source: themed icon path (symbolic tinted) or pixmap via
+  synthetic cache key (IconCache pre-seeded; CPU/GPU paths unchanged).
+- Menu scene builder: macOS menu (radius 12, glass, rim, shadow,
+  28px rows, check/radio column, 16px icons, shortcut right,
+  separator hairlines, submenu chevron + flyout column, hover pill,
+  disabled dimmed, scroll cap) + hit rows.
+- App/Window fallback menus per COMPONENTS.md (no dead File/Edit):
+  app menu = Settings, Lock, Quit <app>; Window = real window list
+  with focused checkmark + Minimize/Close. Flag this design call.
+- No fake battery/wifi/volume icons when tray is empty/unavailable:
+  honest fallback = control center + clock only.
+
+## Phase 3 (later dispatch): shell-ui wiring + proofs
+- Wire TrayHandle into shell-ui App: drain events in tick, bar scene
+  from live items, pointer routing (left Activate / ItemIsMenu or
+  right-click opens DBusMenu, middle SecondaryActivate, wheel
+  Scroll), menu overlay surface (matcha-menu namespace, fullscreen
+  catcher, exclusive keyboard, Esc/outside dismiss, arrows/enter),
+  tooltip on hover, icon-theme lookup (icon_theme_path first, then
+  breeze-dark/breeze/hicolor status+apps), pixmap cache seeding,
+  config menu_bar mapping, proof renders (bar closeups scrim/tinted/
+  solid + hover + attention + overflow, tray menu + submenu, app
+  menu, desktop composite) at 2x for critique.
+Phase 1 complete. No commits or pushes were made, and nothing outside `tray/` was touched.
+
+Note: on entry, `cargo check --tests` already compiled cleanly with 1 warning (`WatcherMsg::HostRegistered(String)` dead field) — the 8 compile errors listed in the brief had already been fixed in the working tree. Running our new integration test caught two real runtime bugs in `tray/src/host.rs`, both fixed below.
+
+### Files changed
+- [model.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/tray/src/model.rs) — extracted `apply_menu_prop` and added `menu_from_parts(id, props, children)` to parse concrete `(ia{sv}av)` DBusMenu roots without duplicating property parsing.
+- [host.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/tray/src/host.rs) — fixed `GetLayout` deserialization signature, fixed signal-task/connection cleanup on `serve()` exit, and removed unused `String` payload from `WatcherMsg::HostRegistered` (0 warnings).
+- [bus.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/tray/tests/bus.rs) — added end-to-end integration test against a private `dbus-daemon --session --print-address --nofork` (skips cleanly if missing): Phase 1 watcher mode (fake SNI + DBusMenu, 22×22 ARGB pixmap, Click/Scroll, `AboutToShow`/`GetLayout`/`MenuEvent`/`CloseMenu`, independent `busctl` introspect/`get-property`/bogus `RegisterStatusNotifierItem` drop check, disconnect cleanup, watcher-name release after `Shutdown`) and Phase 2 host-only mode (stub watcher + pre-registered item).
+- [README.md](file:///home/hatch/workspace/matcha-eng-menubar-tray/tray/README.md) — documented architecture, watcher/host modes, fallback contract, known limits, and test coverage.
+
+### Test results
+Command: `export PATH=$HOME/.cargo/bin:$PATH && cd tray && timeout 115 cargo test -- --nocapture` (0 warnings)
+- Unit tests (`src/lib.rs`): **5 passed, 0 failed, 0 ignored** (0.00s)
+- Integration tests (`tests/bus.rs`): **1 passed, 0 failed, 0 ignored** (0.17s)
+- Doc-tests (`matcha_tray`): **0 passed, 0 failed, 0 ignored** (0.00s)
+- Total: **6 passed, 0 failed, 0 ignored**
+
+### Design changes from draft and why
+1. **DBusMenu `GetLayout` reply deserialization (`host.rs`, `model.rs`)**: `host.rs` deserialized `GetLayout` as `(u32, OwnedValue)` (`(uv)`), which failed against real `com.canonical.dbusmenu` peers returning `(u(ia{sv}av))`. Switched to `(u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>))` and added `menu_from_parts` sharing `apply_menu_prop` with `menu_from_layout_depth`.
+2. **Shutdown / reconnect connection leak (`host.rs`)**: `serve()` spawned the signal pump with `.detach()`, holding a `sig_conn = conn.clone()` indefinitely after `Shutdown` or disconnect so `org.kde.StatusNotifierWatcher` was never released. Switched to retaining the `Task`, dropping it on loop exit, and calling `host.conn.close().await`.
+3. **Dead-code warning cleanup (`host.rs`)**: changed `WatcherMsg::HostRegistered(String)` to `WatcherMsg::HostRegistered` since the name wasn't read.
+
+### Open risks
+- **Well-known bus name signal mismatch (`host.rs`)**: `NewIcon`/`PropertiesChanged`/`LayoutUpdated` signals carry the peer's unique bus name (`:1.x`) as header sender, not a well-known name (`org.example.App`). Items registered by well-known name won't match update signals until their unique owner is tracked; `ITEM_IFACE` matching also ignores `path` (`i.bus_name == sender || i.path == path && i.bus_name == sender` simplifies to `i.bus_name == sender`).
+- **Debounce starvation (`host.rs`)**: the 120ms debounce `Timer` is recreated on every loop iteration, so continuous signal bursts faster than 120ms can defer `refresh_dirty` indefinitely.
+- **Watcher signal completeness (`host.rs`)**: `fetch_item` drops unreadable items from `WatcherState` without emitting `StatusNotifierItemUnregistered`; `RegisterStatusNotifierItem` emits `StatusNotifierItemRegistered` before `GetAll` validates the item; `NameOwnerChanged` drops vanished hosts without emitting `StatusNotifierHostUnregistered`.
+- **Sequential calls on host loop (`host.rs`)**: a hung item/menu peer can stall the tray loop for up to the 3s method timeout.
+EXIT:0
+  848 tray/src/host.rs
+   19 tray/src/lib.rs
+  630 tray/src/model.rs
+  724 tray/tests/bus.rs
+   53 tray/README.md
+ 2274 total
+
+exec
+/bin/bash -lc 'nl -ba tray/src/host.rs' in /home/hatch/workspace/matcha-eng-menubar-tray
+ succeeded in 0ms:
+     1	//! Session-bus tray host: StatusNotifierWatcher + StatusNotifierHost +
+     2	//! DBusMenu client, on one dedicated thread.
+     3	//!
+     4	//! Mode selection is the real-world one: if nobody owns
+     5	//! `org.kde.StatusNotifierWatcher` we claim it and serve the watcher
+     6	//! interface (apps register with us); if a watcher already exists
+     7	//! (Noctalia/Plasma still running) we register as a host with it and
+     8	//! mirror its item list. Either way the shell sees the same events.
+     9	//! If the watcher later dies we claim the name; if we lose it to a
+    10	//! replacement we fall back to host mode. No session bus at all:
+    11	//! `TrayEvent::Unavailable`, retried with backoff, bar stays honest
+    12	//! (control center + clock only, no fake status icons).
+    13	//!
+    14	//! Everything is signal-driven: item property signals, NameOwnerChanged
+    15	//! for cleanup, DBusMenu LayoutUpdated while a menu is open. The only
+    16	//! timer is a 120ms debounce coalescing icon-animation signal bursts.
+    17	
+    18	use crate::model::{
+    19	    item_from_properties, item_key, menu_from_parts, normalize_service, MenuNode, TrayItem,
+    20	};
+    21	use std::collections::{HashMap, HashSet};
+    22	use std::sync::{Arc, Mutex};
+    23	use std::time::Duration;
+    24	use zbus::message::Type as MessageType;
+    25	use zbus::zvariant::{OwnedValue, Value};
+    26	use zbus::{interface, Connection, MatchRule, MessageStream};
+    27	
+    28	pub const WATCHER_NAME: &str = "org.kde.StatusNotifierWatcher";
+    29	pub const WATCHER_PATH: &str = "/StatusNotifierWatcher";
+    30	const ITEM_IFACE: &str = "org.kde.StatusNotifierItem";
+    31	const WATCHER_IFACE: &str = "org.kde.StatusNotifierWatcher";
+    32	const MENU_IFACE: &str = "com.canonical.dbusmenu";
+    33	const PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
+    34	
+    35	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    36	pub enum ClickKind {
+    37	    Primary,
+    38	    Secondary,
+    39	    Context,
+    40	}
+    41	
+    42	#[derive(Clone, Debug)]
+    43	pub enum TrayCommand {
+    44	    /// Activate / SecondaryActivate / ContextMenu at screen coords.
+    45	    Click { key: String, kind: ClickKind, x: i32, y: i32 },
+    46	    Scroll { key: String, delta: i32, horizontal: bool },
+    47	    /// Fetch the item's DBusMenu layout (reply: MenuOpened/MenuFailed).
+    48	    OpenMenu { key: String },
+    49	    MenuEvent { key: String, id: i32 },
+    50	    /// Menu closed in the UI: stop tracking layout updates for it.
+    51	    CloseMenu,
+    52	    Shutdown,
+    53	}
+    54	
+    55	#[derive(Clone, Debug)]
+    56	pub enum TrayEvent {
+    57	    /// Full item list, registration order. Sent on every change.
+    58	    Items(Vec<TrayItem>),
+    59	    MenuOpened { key: String, root: MenuNode },
+    60	    /// Layout changed under an open menu (app-driven refresh).
+    61	    MenuUpdated { key: String, root: MenuNode },
+    62	    /// Item has no DBusMenu (or fetch failed): UI falls back to
+    63	    /// ContextMenu(x, y) so the app can show its own menu.
+    64	    MenuFailed { key: String, reason: String },
+    65	    /// No session bus / connection lost. Bar shows fallback cluster.
+    66	    Unavailable(String),
+    67	    /// Connected; `watcher` = we own the watcher name.
+    68	    Ready { watcher: bool },
+    69	    Log(String),
+    70	}
+    71	
+    72	pub struct TrayHandle {
+    73	    pub commands: async_channel::Sender<TrayCommand>,
+    74	    pub events: async_channel::Receiver<TrayEvent>,
+    75	}
+    76	
+    77	impl TrayHandle {
+    78	    pub fn send(&self, cmd: TrayCommand) {
+    79	        let _ = self.commands.try_send(cmd);
+    80	    }
+    81	    pub fn try_recv(&self) -> Option<TrayEvent> {
+    82	        self.events.try_recv().ok()
+    83	    }
+    84	}
+    85	
+    86	/// Spawn the tray thread. Never blocks the caller; bus absence is an
+    87	/// event, not an error.
+    88	pub fn spawn() -> TrayHandle {
+    89	    let (cmd_tx, cmd_rx) = async_channel::bounded(64);
+    90	    let (ev_tx, ev_rx) = async_channel::bounded(64);
+    91	    std::thread::Builder::new()
+    92	        .name("matcha-tray".into())
+    93	        .spawn(move || {
+    94	            zbus::block_on(run(cmd_rx, ev_tx));
+    95	        })
+    96	        .expect("spawn tray thread");
+    97	    TrayHandle { commands: cmd_tx, events: ev_rx }
+    98	}
+    99	
+   100	async fn run(cmd_rx: async_channel::Receiver<TrayCommand>, ev_tx: async_channel::Sender<TrayEvent>) {
+   101	    let mut backoff = Duration::from_secs(2);
+   102	    loop {
+   103	        match connect().await {
+   104	            Ok(conn) => {
+   105	                backoff = Duration::from_secs(2);
+   106	                match serve(conn, &cmd_rx, &ev_tx).await {
+   107	                    ServeEnd::Shutdown => return,
+   108	                    ServeEnd::Disconnected(reason) => {
+   109	                        let _ = ev_tx.try_send(TrayEvent::Unavailable(reason));
+   110	                        let _ = ev_tx.try_send(TrayEvent::Items(Vec::new()));
+   111	                    }
+   112	                }
+   113	            }
+   114	            Err(e) => {
+   115	                let _ = ev_tx.try_send(TrayEvent::Unavailable(format!("session bus: {e}")));
+   116	            }
+   117	        }
+   118	        // Wait out the backoff, but stay responsive to Shutdown.
+   119	        let delay = backoff;
+   120	        let timer = async {
+   121	            async_io::Timer::after(delay).await;
+   122	            false
+   123	        };
+   124	        let shutdown = async {
+   125	            loop {
+   126	                match cmd_rx.recv().await {
+   127	                    Ok(TrayCommand::Shutdown) | Err(_) => return true,
+   128	                    Ok(_) => continue,
+   129	                }
+   130	            }
+   131	        };
+   132	        futures_lite::pin!(timer, shutdown);
+   133	        if futures_lite::future::race(timer, shutdown).await {
+   134	            return;
+   135	        }
+   136	        backoff = (backoff * 2).min(Duration::from_secs(30));
+   137	    }
+   138	}
+   139	
+   140	async fn connect() -> zbus::Result<Connection> {
+   141	    zbus::connection::Builder::session()?
+   142	        .method_timeout(Duration::from_secs(3))
+   143	        .build()
+   144	        .await
+   145	}
+   146	
+   147	enum ServeEnd {
+   148	    Shutdown,
+   149	    Disconnected(String),
+   150	}
+   151	
+   152	// --- Watcher interface (served whether or not we own the name, so a
+   153	// later claim needs no re-registration of the object) ---
+   154	
+   155	#[derive(Default)]
+   156	struct WatcherState {
+   157	    items: Vec<String>, // keys, registration order
+   158	    hosts: Vec<String>,
+   159	}
+   160	
+   161	enum WatcherMsg {
+   162	    ItemRegistered(String), // key
+   163	    HostRegistered,
+   164	}
+   165	
+   166	struct Watcher {
+   167	    state: Arc<Mutex<WatcherState>>,
+   168	    notify: async_channel::Sender<WatcherMsg>,
+   169	}
+   170	
+   171	#[interface(name = "org.kde.StatusNotifierWatcher")]
+   172	impl Watcher {
+   173	    async fn register_status_notifier_item(
+   174	        &self,
+   175	        service: &str,
+   176	        #[zbus(header)] header: zbus::message::Header<'_>,
+   177	        #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+   178	    ) {
+   179	        let sender = header.sender().map(|s| s.as_str()).unwrap_or_default();
+   180	        let Some((bus, path)) = normalize_service(service, sender) else {
+   181	            return;
+   182	        };
+   183	        let key = item_key(&bus, &path);
+   184	        let fresh = {
+   185	            let mut st = self.state.lock().unwrap();
+   186	            if st.items.contains(&key) {
+   187	                false
+   188	            } else {
+   189	                st.items.push(key.clone());
+   190	                true
+   191	            }
+   192	        };
+   193	        if fresh {
+   194	            let _ = Self::status_notifier_item_registered(&emitter, &key).await;
+   195	            let _ = self.notify.try_send(WatcherMsg::ItemRegistered(key));
+   196	        }
+   197	    }
+   198	
+   199	    async fn register_status_notifier_host(
+   200	        &self,
+   201	        service: &str,
+   202	        #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+   203	    ) {
+   204	        let first = {
+   205	            let mut st = self.state.lock().unwrap();
+   206	            if !st.hosts.iter().any(|h| h == service) {
+   207	                st.hosts.push(service.to_string());
+   208	            }
+   209	            st.hosts.len() == 1
+   210	        };
+   211	        if first {
+   212	            let _ = Self::status_notifier_host_registered(&emitter).await;
+   213	        }
+   214	        let _ = self.notify.try_send(WatcherMsg::HostRegistered);
+   215	    }
+   216	
+   217	    #[zbus(property)]
+   218	    fn registered_status_notifier_items(&self) -> Vec<String> {
+   219	        self.state.lock().unwrap().items.clone()
+   220	    }
+   221	
+   222	    #[zbus(property)]
+   223	    fn is_status_notifier_host_registered(&self) -> bool {
+   224	        !self.state.lock().unwrap().hosts.is_empty()
+   225	    }
+   226	
+   227	    #[zbus(property)]
+   228	    fn protocol_version(&self) -> i32 {
+   229	        0
+   230	    }
+   231	
+   232	    #[zbus(signal)]
+   233	    async fn status_notifier_item_registered(
+   234	        emitter: &zbus::object_server::SignalEmitter<'_>,
+   235	        service: &str,
+   236	    ) -> zbus::Result<()>;
+   237	
+   238	    #[zbus(signal)]
+   239	    async fn status_notifier_item_unregistered(
+   240	        emitter: &zbus::object_server::SignalEmitter<'_>,
+   241	        service: &str,
+   242	    ) -> zbus::Result<()>;
+   243	
+   244	    #[zbus(signal)]
+   245	    async fn status_notifier_host_registered(
+   246	        emitter: &zbus::object_server::SignalEmitter<'_>,
+   247	    ) -> zbus::Result<()>;
+   248	
+   249	    #[zbus(signal)]
+   250	    async fn status_notifier_host_unregistered(
+   251	        emitter: &zbus::object_server::SignalEmitter<'_>,
+   252	    ) -> zbus::Result<()>;
+   253	}
+   254	
+   255	// --- Host loop ---
+   256	
+   257	struct Host {
+   258	    conn: Connection,
+   259	    ev: async_channel::Sender<TrayEvent>,
+   260	    watcher_state: Arc<Mutex<WatcherState>>,
+   261	    is_watcher: bool,
+   262	    host_name: String,
+   263	    /// key -> item (None = registered, properties not fetched yet)
+   264	    items: Vec<(String, Option<TrayItem>)>,
+   265	    dirty: HashSet<String>,
+   266	    open_menu: Option<String>,
+   267	}
+   268	
+   269	impl Host {
+   270	    fn log(&self, msg: String) {
+   271	        let _ = self.ev.try_send(TrayEvent::Log(msg));
+   272	    }
+   273	    fn emit_items(&self) {
+   274	        let items: Vec<TrayItem> =
+   275	            self.items.iter().filter_map(|(_, i)| i.clone()).collect();
+   276	        let _ = self.ev.try_send(TrayEvent::Items(items));
+   277	    }
+   278	    fn known(&self, key: &str) -> bool {
+   279	        self.items.iter().any(|(k, _)| k == key)
+   280	    }
+   281	
+   282	    async fn add_item(&mut self, key: &str) {
+   283	        if self.known(key) {
+   284	            return;
+   285	        }
+   286	        self.items.push((key.to_string(), None));
+   287	        self.fetch_item(key).await;
+   288	        self.emit_items();
+   289	    }
+   290	
+   291	    async fn remove_item(&mut self, key: &str) {
+   292	        let before = self.items.len();
+   293	        self.items.retain(|(k, _)| k != key);
+   294	        self.dirty.remove(key);
+   295	        if self.open_menu.as_deref() == Some(key) {
+   296	            self.open_menu = None;
+   297	        }
+   298	        if self.is_watcher {
+   299	            let removed = {
+   300	                let mut st = self.watcher_state.lock().unwrap();
+   301	                let n = st.items.len();
+   302	                st.items.retain(|k| k != key);
+   303	                st.items.len() != n
+   304	            };
+   305	            if removed {
+   306	                if let Ok(emitter) =
+   307	                    zbus::object_server::SignalEmitter::new(&self.conn, WATCHER_PATH)
+   308	                {
+   309	                    let _ = Watcher::status_notifier_item_unregistered(&emitter, key).await;
+   310	                }
+   311	            }
+   312	        }
+   313	        if self.items.len() != before {
+   314	            self.emit_items();
+   315	        }
+   316	    }
+   317	
+   318	    async fn fetch_item(&mut self, key: &str) {
+   319	        let Some((bus, path)) = split_key(key) else { return };
+   320	        match get_all(&self.conn, &bus, &path, ITEM_IFACE).await {
+   321	            Ok(props) => {
+   322	                let item = item_from_properties(&bus, &path, &props);
+   323	                if let Some(slot) = self.items.iter_mut().find(|(k, _)| k == key) {
+   324	                    slot.1 = Some(item);
+   325	                }
+   326	            }
+   327	            Err(e) => {
+   328	                // Registered but unreadable (crashed between register
+   329	                // and fetch, or no such object): drop it rather than
+   330	                // showing a dead slot. NameOwnerChanged would also
+   331	                // clean it up, this is just faster.
+   332	                self.log(format!("tray item {key} unreadable, dropping: {e}"));
+   333	                self.items.retain(|(k, _)| k != key);
+   334	                if self.is_watcher {
+   335	                    self.watcher_state.lock().unwrap().items.retain(|k| k != key);
+   336	                }
+   337	            }
+   338	        }
+   339	    }
+   340	
+   341	    async fn refresh_dirty(&mut self) {
+   342	        if self.dirty.is_empty() {
+   343	            return;
+   344	        }
+   345	        let keys: Vec<String> = self.dirty.drain().collect();
+   346	        for key in &keys {
+   347	            if self.known(key) {
+   348	                self.fetch_item(key).await;
+   349	            }
+   350	        }
+   351	        self.emit_items();
+   352	    }
+   353	
+   354	    fn item(&self, key: &str) -> Option<&TrayItem> {
+   355	        self.items.iter().find(|(k, _)| k == key).and_then(|(_, i)| i.as_ref())
+   356	    }
+   357	
+   358	    async fn call_item(&self, key: &str, method: &str, body: &(i32, i32)) {
+   359	        let Some(item) = self.item(key) else { return };
+   360	        let (bus, path) = (item.bus_name.clone(), item.path.clone());
+   361	        if let Err(e) = self
+   362	            .conn
+   363	            .call_method(Some(bus.as_str()), path.as_str(), Some(ITEM_IFACE), method, body)
+   364	            .await
+   365	        {
+   366	            self.log(format!("tray {method} on {key} failed: {e}"));
+   367	        }
+   368	    }
+   369	
+   370	    async fn fetch_menu(&self, key: &str) -> Result<MenuNode, String> {
+   371	        let item = self.item(key).ok_or("unknown tray item")?;
+   372	        let menu_path = item.menu_path.clone().ok_or("item exports no DBusMenu")?;
+   373	        let bus = item.bus_name.clone();
+   374	        // AboutToShow lets the app refresh before we read the layout;
+   375	        // its boolean reply ("layout changed") is advisory, we always
+   376	        // fetch fresh.
+   377	        let _ = self
+   378	            .conn
+   379	            .call_method(
+   380	                Some(bus.as_str()),
+   381	                menu_path.as_str(),
+   382	                Some(MENU_IFACE),
+   383	                "AboutToShow",
+   384	                &(0i32,),
+   385	            )
+   386	            .await;
+   387	        let reply = self
+   388	            .conn
+   389	            .call_method(
+   390	                Some(bus.as_str()),
+   391	                menu_path.as_str(),
+   392	                Some(MENU_IFACE),
+   393	                "GetLayout",
+   394	                &(0i32, -1i32, Vec::<String>::new()),
+   395	            )
+   396	            .await
+   397	            .map_err(|e| format!("GetLayout: {e}"))?;
+   398	        let (_revision, (id, props, children)): (
+   399	            u32,
+   400	            (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>),
+   401	        ) = reply
+   402	            .body()
+   403	            .deserialize()
+   404	            .map_err(|e| format!("GetLayout reply: {e}"))?;
+   405	        Ok(menu_from_parts(id, &props, &children))
+   406	    }
+   407	
+   408	    async fn handle_command(&mut self, cmd: TrayCommand) -> Option<ServeEnd> {
+   409	        match cmd {
+   410	            TrayCommand::Shutdown => return Some(ServeEnd::Shutdown),
+   411	            TrayCommand::Click { key, kind, x, y } => {
+   412	                let method = match kind {
+   413	                    ClickKind::Primary => "Activate",
+   414	                    ClickKind::Secondary => "SecondaryActivate",
+   415	                    ClickKind::Context => "ContextMenu",
+   416	                };
+   417	                self.call_item(&key, method, &(x, y)).await;
+   418	            }
+   419	            TrayCommand::Scroll { key, delta, horizontal } => {
+   420	                if let Some(item) = self.item(&key) {
+   421	                    let (bus, path) = (item.bus_name.clone(), item.path.clone());
+   422	                    let orientation = if horizontal { "horizontal" } else { "vertical" };
+   423	                    if let Err(e) = self
+   424	                        .conn
+   425	                        .call_method(
+   426	                            Some(bus.as_str()),
+   427	                            path.as_str(),
+   428	                            Some(ITEM_IFACE),
+   429	                            "Scroll",
+   430	                            &(delta, orientation),
+   431	                        )
+   432	                        .await
+   433	                    {
+   434	                        self.log(format!("tray Scroll on {key} failed: {e}"));
+   435	                    }
+   436	                }
+   437	            }
+   438	            TrayCommand::OpenMenu { key } => match self.fetch_menu(&key).await {
+   439	                Ok(root) => {
+   440	                    self.open_menu = Some(key.clone());
+   441	                    let _ = self.ev.try_send(TrayEvent::MenuOpened { key, root });
+   442	                }
+   443	                Err(reason) => {
+   444	                    let _ = self.ev.try_send(TrayEvent::MenuFailed { key, reason });
+   445	                }
+   446	            },
+   447	            TrayCommand::MenuEvent { key, id } => {
+   448	                if let Some(item) = self.item(&key) {
+   449	                    if let Some(menu_path) = item.menu_path.clone() {
+   450	                        let bus = item.bus_name.clone();
+   451	                        let timestamp = std::time::SystemTime::now()
+   452	                            .duration_since(std::time::UNIX_EPOCH)
+   453	                            .map(|d| d.as_millis() as u32)
+   454	                            .unwrap_or(0);
+   455	                        if let Err(e) = self
+   456	                            .conn
+   457	                            .call_method(
+   458	                                Some(bus.as_str()),
+   459	                                menu_path.as_str(),
+   460	                                Some(MENU_IFACE),
+   461	                                "Event",
+   462	                                &(id, "clicked", Value::I32(0), timestamp),
+   463	                            )
+   464	                            .await
+   465	                        {
+   466	                            self.log(format!("tray menu Event {id} on {key} failed: {e}"));
+   467	                        }
+   468	                    }
+   469	                }
+   470	            }
+   471	            TrayCommand::CloseMenu => {
+   472	                if let Some(key) = self.open_menu.take() {
+   473	                    // Tell the app its menu closed (DBusMenu "closed"
+   474	                    // event on the root id) so it can drop state.
+   475	                    if let Some(item) = self.item(&key) {
+   476	                        if let Some(menu_path) = item.menu_path.clone() {
+   477	                            let bus = item.bus_name.clone();
+   478	                            let _ = self
+   479	                                .conn
+   480	                                .call_method(
+   481	                                    Some(bus.as_str()),
+   482	                                    menu_path.as_str(),
+   483	                                    Some(MENU_IFACE),
+   484	                                    "Event",
+   485	                                    &(0i32, "closed", Value::I32(0), 0u32),
+   486	                                )
+   487	                                .await;
+   488	                        }
+   489	                    }
+   490	                }
+   491	            }
+   492	        }
+   493	        None
+   494	    }
+   495	
+   496	    /// One incoming signal. Returns Some(end) only on disconnect.
+   497	    async fn handle_signal(&mut self, msg: &zbus::Message) {
+   498	        let header = msg.header();
+   499	        let iface = header.interface().map(|i| i.as_str()).unwrap_or_default();
+   500	        let member = header.member().map(|m| m.as_str()).unwrap_or_default();
+   501	        let sender = header.sender().map(|s| s.as_str()).unwrap_or_default().to_string();
+   502	        let path = header.path().map(|p| p.as_str()).unwrap_or_default().to_string();
+   503	
+   504	        match (iface, member) {
+   505	            ("org.freedesktop.DBus", "NameOwnerChanged") => {
+   506	                let Ok((name, _old, new_owner)) =
+   507	                    msg.body().deserialize::<(String, String, String)>()
+   508	                else {
+   509	                    return;
+   510	                };
+   511	                if name == WATCHER_NAME {
+   512	                    if new_owner.is_empty() && !self.is_watcher {
+   513	                        // Watcher died: claim the name. Items watch
+   514	                        // for this and re-register with us.
+   515	                        self.become_watcher().await;
+   516	                    } else if !new_owner.is_empty() && self.is_watcher
+   517	                        && Some(new_owner.as_str())
+   518	                            != self.conn.unique_name().map(|n| n.as_str())
+   519	                    {
+   520	                        // Replaced by another watcher: mirror it.
+   521	                        self.become_host().await;
+   522	                    }
+   523	                    return;
+   524	                }
+   525	                if new_owner.is_empty() {
+   526	                    // An item's bus name vanished (app quit/crashed).
+   527	                    let dead: Vec<String> = self
+   528	                        .items
+   529	                        .iter()
+   530	                        .filter(|(_, i)| {
+   531	                            i.as_ref().map(|i| i.bus_name == name).unwrap_or(false)
+   532	                        })
+   533	                        .map(|(k, _)| k.clone())
+   534	                        .collect();
+   535	                    for key in dead {
+   536	                        self.remove_item(&key).await;
+   537	                    }
+   538	                    if self.is_watcher {
+   539	                        let mut st = self.watcher_state.lock().unwrap();
+   540	                        st.hosts.retain(|h| h != &name);
+   541	                    }
+   542	                }
+   543	            }
+   544	            (WATCHER_IFACE, "StatusNotifierItemRegistered") if !self.is_watcher => {
+   545	                if let Ok(service) = msg.body().deserialize::<String>() {
+   546	                    if let Some((bus, p)) = normalize_service(&service, &sender) {
+   547	                        self.add_item(&item_key(&bus, &p)).await;
+   548	                    }
+   549	                }
+   550	            }
+   551	            (WATCHER_IFACE, "StatusNotifierItemUnregistered") if !self.is_watcher => {
+   552	                if let Ok(service) = msg.body().deserialize::<String>() {
+   553	                    if let Some((bus, p)) = normalize_service(&service, &sender) {
+   554	                        self.remove_item(&item_key(&bus, &p)).await;
+   555	                    }
+   556	                }
+   557	            }
+   558	            (ITEM_IFACE, _) => {
+   559	                // NewIcon/NewTitle/NewStatus/NewToolTip/... from an
+   560	                // item: mark dirty, refetch after the debounce.
+   561	                if let Some((key, _)) = self.items.iter().find(|(_, i)| {
+   562	                    i.as_ref()
+   563	                        .map(|i| i.bus_name == sender || i.path == path && i.bus_name == sender)
+   564	                        .unwrap_or(false)
+   565	                }) {
+   566	                    let key = key.clone();
+   567	                    self.dirty.insert(key);
+   568	                }
+   569	            }
+   570	            (PROPS_IFACE, "PropertiesChanged") => {
+   571	                if let Some((key, _)) = self.items.iter().find(|(_, i)| {
+   572	                    i.as_ref().map(|i| i.bus_name == sender && i.path == path).unwrap_or(false)
+   573	                }) {
+   574	                    let key = key.clone();
+   575	                    self.dirty.insert(key);
+   576	                }
+   577	            }
+   578	            (MENU_IFACE, "LayoutUpdated") | (MENU_IFACE, "ItemsPropertiesUpdated") => {
+   579	                if let Some(key) = self.open_menu.clone() {
+   580	                    let is_ours = self
+   581	                        .item(&key)
+   582	                        .map(|i| i.bus_name == sender && i.menu_path.as_deref() == Some(&path))
+   583	                        .unwrap_or(false);
+   584	                    if is_ours {
+   585	                        if let Ok(root) = self.fetch_menu(&key).await {
+   586	                            let _ = self.ev.try_send(TrayEvent::MenuUpdated { key, root });
+   587	                        }
+   588	                    }
+   589	                }
+   590	            }
+   591	            _ => {}
+   592	        }
+   593	    }
+   594	
+   595	    async fn become_watcher(&mut self) {
+   596	        match try_claim_watcher(&self.conn).await {
+   597	            Ok(true) => {
+   598	                self.is_watcher = true;
+   599	                {
+   600	                    let mut st = self.watcher_state.lock().unwrap();
+   601	                    st.items = self.items.iter().map(|(k, _)| k.clone()).collect();
+   602	                    if !st.hosts.contains(&self.host_name) {
+   603	                        st.hosts.push(self.host_name.clone());
+   604	                    }
+   605	                }
+   606	                self.log("tray: claimed StatusNotifierWatcher".into());
+   607	                let _ = self.ev.try_send(TrayEvent::Ready { watcher: true });
+   608	            }
+   609	            Ok(false) => {
+   610	                self.log("tray: StatusNotifierWatcher already owned".into());
+   611	            }
+   612	            Err(e) => self.log(format!("tray: watcher claim failed: {e}")),
+   613	        }
+   614	    }
+   615	
+   616	    async fn become_host(&mut self) {
+   617	        self.is_watcher = false;
+   618	        self.register_with_watcher().await;
+   619	        let _ = self.ev.try_send(TrayEvent::Ready { watcher: false });
+   620	    }
+   621	
+   622	    /// Host mode: register ourselves and mirror the watcher's list.
+   623	    async fn register_with_watcher(&mut self) {
+   624	        let _ = self
+   625	            .conn
+   626	            .call_method(
+   627	                Some(WATCHER_NAME),
+   628	                WATCHER_PATH,
+   629	                Some(WATCHER_IFACE),
+   630	                "RegisterStatusNotifierHost",
+   631	                &(self.host_name.as_str(),),
+   632	            )
+   633	            .await;
+   634	        if let Ok(props) = get_all(&self.conn, WATCHER_NAME, WATCHER_PATH, WATCHER_IFACE).await {
+   635	            if let Some(Value::Array(arr)) =
+   636	                props.get("RegisteredStatusNotifierItems").map(|v| &**v)
+   637	            {
+   638	                let services: Vec<String> = arr
+   639	                    .inner()
+   640	                    .iter()
+   641	                    .filter_map(|v| match v {
+   642	                        Value::Str(s) => Some(s.to_string()),
+   643	                        _ => None,
+   644	                    })
+   645	                    .collect();
+   646	                for service in services {
+   647	                    if let Some((bus, p)) = normalize_service(&service, "") {
+   648	                        self.add_item(&item_key(&bus, &p)).await;
+   649	                    }
+   650	                }
+   651	            }
+   652	        }
+   653	    }
+   654	}
+   655	
+   656	fn split_key(key: &str) -> Option<(String, String)> {
+   657	    let i = key.find('/')?;
+   658	    Some((key[..i].to_string(), key[i..].to_string()))
+   659	}
+   660	
+   661	async fn try_claim_watcher(conn: &Connection) -> zbus::Result<bool> {
+   662	    let reply = conn
+   663	        .request_name_with_flags(
+   664	            WATCHER_NAME,
+   665	            zbus::fdo::RequestNameFlags::DoNotQueue.into(),
+   666	        )
+   667	        .await?;
+   668	    Ok(matches!(
+   669	        reply,
+   670	        zbus::fdo::RequestNameReply::PrimaryOwner | zbus::fdo::RequestNameReply::AlreadyOwner
+   671	    ))
+   672	}
+   673	
+   674	async fn get_all(
+   675	    conn: &Connection,
+   676	    bus: &str,
+   677	    path: &str,
+   678	    iface: &str,
+   679	) -> zbus::Result<HashMap<String, OwnedValue>> {
+   680	    let reply = conn
+   681	        .call_method(Some(bus), path, Some(PROPS_IFACE), "GetAll", &(iface,))
+   682	        .await?;
+   683	    reply.body().deserialize()
+   684	}
+   685	
+   686	async fn serve(
+   687	    conn: Connection,
+   688	    cmd_rx: &async_channel::Receiver<TrayCommand>,
+   689	    ev_tx: &async_channel::Sender<TrayEvent>,
+   690	) -> ServeEnd {
+   691	    let watcher_state = Arc::new(Mutex::new(WatcherState::default()));
+   692	    let (watcher_tx, watcher_rx) = async_channel::bounded::<WatcherMsg>(64);
+   693	    if let Err(e) = conn
+   694	        .object_server()
+   695	        .at(
+   696	            WATCHER_PATH,
+   697	            Watcher { state: watcher_state.clone(), notify: watcher_tx },
+   698	        )
+   699	        .await
+   700	    {
+   701	        return ServeEnd::Disconnected(format!("object server: {e}"));
+   702	    }
+   703	
+   704	    // Host name first (unique per process; suffix if a stale one lingers).
+   705	    let mut host_name = format!("org.kde.StatusNotifierHost-{}", std::process::id());
+   706	    for n in 0..8 {
+   707	        match conn.request_name(host_name.as_str()).await {
+   708	            Ok(()) => break,
+   709	            Err(_) => {
+   710	                host_name = format!("org.kde.StatusNotifierHost-{}-{n}", std::process::id())
+   711	            }
+   712	        }
+   713	    }
+   714	
+   715	    let is_watcher = matches!(try_claim_watcher(&conn).await, Ok(true));
+   716	
+   717	    // Signal match rules: item signals, property changes, menu
+   718	    // updates, watcher registrations (host mode), name ownership.
+   719	    let rules = [
+   720	        MatchRule::builder().msg_type(MessageType::Signal).interface(ITEM_IFACE).unwrap().build(),
+   721	        MatchRule::builder().msg_type(MessageType::Signal).interface(WATCHER_IFACE).unwrap().build(),
+   722	        MatchRule::builder().msg_type(MessageType::Signal).interface(MENU_IFACE).unwrap().build(),
+   723	        MatchRule::builder()
+   724	            .msg_type(MessageType::Signal)
+   725	            .interface(PROPS_IFACE)
+   726	            .unwrap()
+   727	            .member("PropertiesChanged")
+   728	            .unwrap()
+   729	            .build(),
+   730	        MatchRule::builder()
+   731	            .msg_type(MessageType::Signal)
+   732	            .sender("org.freedesktop.DBus")
+   733	            .unwrap()
+   734	            .interface("org.freedesktop.DBus")
+   735	            .unwrap()
+   736	            .member("NameOwnerChanged")
+   737	            .unwrap()
+   738	            .build(),
+   739	    ];
+   740	    for rule in rules {
+   741	        let added = match zbus::fdo::DBusProxy::new(&conn).await {
+   742	            Ok(proxy) => proxy.add_match_rule(rule).await.map_err(zbus::Error::from),
+   743	            Err(e) => Err(e),
+   744	        };
+   745	        if let Err(e) = added {
+   746	            let _ = ev_tx.try_send(TrayEvent::Log(format!("tray AddMatch failed: {e}")));
+   747	        }
+   748	    }
+   749	
+   750	    // Pump signals into a channel so the main loop selects on two
+   751	    // channel receives (+ debounce timer) instead of three streams.
+   752	    let (sig_tx, sig_rx) = async_channel::bounded::<zbus::Message>(128);
+   753	    let sig_task = {
+   754	        let sig_conn = conn.clone();
+   755	        conn.executor().spawn(
+   756	            async move {
+   757	                let mut stream = MessageStream::from(&sig_conn);
+   758	                use futures_lite::StreamExt;
+   759	                while let Some(msg) = stream.next().await {
+   760	                    if let Ok(msg) = msg {
+   761	                        if msg.message_type() == MessageType::Signal
+   762	                            && sig_tx.try_send(msg).is_err()
+   763	                        {
+   764	                            // Full: drop; next signal/refetch heals state.
+   765	                        }
+   766	                    }
+   767	                }
+   768	            },
+   769	            "matcha-tray-signals",
+   770	        )
+   771	    };
+   772	
+   773	    let mut host = Host {
+   774	        conn,
+   775	        ev: ev_tx.clone(),
+   776	        watcher_state,
+   777	        is_watcher,
+   778	        host_name,
+   779	        items: Vec::new(),
+   780	        dirty: HashSet::new(),
+   781	        open_menu: None,
+   782	    };
+   783	    if is_watcher {
+   784	        let mut st = host.watcher_state.lock().unwrap();
+   785	        st.hosts.push(host.host_name.clone());
+   786	        drop(st);
+   787	        host.log("tray: serving as StatusNotifierWatcher + host".into());
+   788	    } else {
+   789	        host.log("tray: watcher exists, registering as host".into());
+   790	        host.register_with_watcher().await;
+   791	    }
+   792	    let _ = ev_tx.try_send(TrayEvent::Ready { watcher: is_watcher });
+   793	    host.emit_items();
+   794	
+   795	    enum Wake {
+   796	        Cmd(Option<TrayCommand>),
+   797	        Signal(Option<zbus::Message>),
+   798	        Watcher(Option<WatcherMsg>),
+   799	        Debounce,
+   800	    }
+   801	
+   802	    let end = loop {
+   803	        if host.conn.is_closed() {
+   804	            break ServeEnd::Disconnected("session bus connection closed".into());
+   805	        }
+   806	        let cmd_fut = async { Wake::Cmd(cmd_rx.recv().await.ok()) };
+   807	        let sig_fut = async { Wake::Signal(sig_rx.recv().await.ok()) };
+   808	        let watch_fut = async { Wake::Watcher(watcher_rx.recv().await.ok()) };
+   809	        let has_dirty = !host.dirty.is_empty();
+   810	        let debounce_fut = async {
+   811	            if !has_dirty {
+   812	                futures_lite::future::pending::<()>().await;
+   813	            } else {
+   814	                async_io::Timer::after(Duration::from_millis(120)).await;
+   815	            }
+   816	            Wake::Debounce
+   817	        };
+   818	        futures_lite::pin!(cmd_fut, sig_fut, watch_fut, debounce_fut);
+   819	        let wake = futures_lite::future::race(
+   820	            futures_lite::future::race(cmd_fut, sig_fut),
+   821	            futures_lite::future::race(watch_fut, debounce_fut),
+   822	        )
+   823	        .await;
+   824	        match wake {
+   825	            Wake::Cmd(None) => break ServeEnd::Shutdown,
+   826	            Wake::Cmd(Some(cmd)) => {
+   827	                if let Some(end) = host.handle_command(cmd).await {
+   828	                    break end;
+   829	                }
+   830	            }
+   831	            Wake::Signal(None) => {
+   832	                break ServeEnd::Disconnected("session bus stream ended".into());
+   833	            }
+   834	            Wake::Signal(Some(msg)) => host.handle_signal(&msg).await,
+   835	            Wake::Watcher(Some(WatcherMsg::ItemRegistered(key))) => {
+   836	                if host.is_watcher {
+   837	                    host.add_item(&key).await;
+   838	                }
+   839	            }
+   840	            Wake::Watcher(Some(WatcherMsg::HostRegistered)) => {}
+   841	            Wake::Watcher(None) => {}
+   842	            Wake::Debounce => host.refresh_dirty().await,
+   843	        }
+   844	    };
+   845	    drop(sig_task);
+   846	    let _ = host.conn.close().await;
+   847	    end
+   848	}
+
+exec
+/bin/bash -lc "nl -ba tray/src/model.rs | head -455; nl -ba tray/README.md; grep -nE 'fn |assert|sleep|skip|return;|Ready|set_var' tray/tests/bus.rs" in /home/hatch/workspace/matcha-eng-menubar-tray
+ succeeded in 0ms:
+     1	//! Tray data model + pure parsing of StatusNotifierItem properties and
+     2	//! DBusMenu layouts. No bus access here: the host feeds `zvariant`
+     3	//! values in, the shell consumes plain structs. Every parser is total:
+     4	//! a malformed property from a broken app degrades to a default, never
+     5	//! a panic (tray apps are the least trustworthy peers on the bus).
+     6	
+     7	use std::collections::HashMap;
+     8	use zbus::zvariant::{OwnedValue, Value};
+     9	
+    10	/// One icon pixmap as sent by the app: ARGB32, network byte order per
+    11	/// the StatusNotifierItem spec (`a(iiay)`), straight alpha.
+    12	#[derive(Clone, Debug, PartialEq, Eq)]
+    13	pub struct Pixmap {
+    14	    pub width: u32,
+    15	    pub height: u32,
+    16	    /// ARGB bytes, 4 per pixel, length == width*height*4 (validated).
+    17	    pub argb: Vec<u8>,
+    18	}
+    19	
+    20	impl Pixmap {
+    21	    /// Convert to straight-alpha RGBA8 (renderer order).
+    22	    pub fn to_rgba(&self) -> Vec<u8> {
+    23	        let mut out = Vec::with_capacity(self.argb.len());
+    24	        for px in self.argb.chunks_exact(4) {
+    25	            out.extend_from_slice(&[px[1], px[2], px[3], px[0]]);
+    26	        }
+    27	        out
+    28	    }
+    29	    /// Cheap content hash so the shell can key its icon cache on the
+    30	    /// pixmap revision (animated icons must not serve stale rasters).
+    31	    pub fn revision(&self) -> u64 {
+    32	        // FNV-1a over geometry + bytes.
+    33	        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    34	        for b in self.width.to_le_bytes().iter().chain(&self.height.to_le_bytes())
+    35	            .chain(self.argb.iter())
+    36	        {
+    37	            h ^= *b as u64;
+    38	            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    39	        }
+    40	        h
+    41	    }
+    42	}
+    43	
+    44	/// Pick the pixmap to display at `target_px` physical pixels: the
+    45	/// smallest one that is at least target (downsample, never upscale),
+    46	/// else the largest available.
+    47	pub fn best_pixmap(pixmaps: &[Pixmap], target_px: u32) -> Option<&Pixmap> {
+    48	    let mut best: Option<&Pixmap> = None;
+    49	    for p in pixmaps {
+    50	        let side = p.width.max(p.height);
+    51	        best = Some(match best {
+    52	            None => p,
+    53	            Some(b) => {
+    54	                let bs = b.width.max(b.height);
+    55	                if side >= target_px && (bs < target_px || side < bs) {
+    56	                    p
+    57	                } else if bs < target_px && side > bs {
+    58	                    p
+    59	                } else {
+    60	                    b
+    61	                }
+    62	            }
+    63	        });
+    64	    }
+    65	    best
+    66	}
+    67	
+    68	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    69	pub enum Status {
+    70	    Passive,
+    71	    Active,
+    72	    NeedsAttention,
+    73	}
+    74	impl Status {
+    75	    pub fn parse(s: &str) -> Status {
+    76	        match s {
+    77	            "Passive" => Status::Passive,
+    78	            "NeedsAttention" => Status::NeedsAttention,
+    79	            _ => Status::Active,
+    80	        }
+    81	    }
+    82	}
+    83	
+    84	#[derive(Clone, Debug, Default, PartialEq, Eq)]
+    85	pub struct Tooltip {
+    86	    pub icon_name: String,
+    87	    pub title: String,
+    88	    pub text: String,
+    89	}
+    90	
+    91	/// One registered StatusNotifierItem, fully resolved.
+    92	#[derive(Clone, Debug, PartialEq)]
+    93	pub struct TrayItem {
+    94	    /// Stable key: `bus-name/object/path`. Unique per registration.
+    95	    pub key: String,
+    96	    /// Bus name to call methods on (well-known or unique `:1.x`).
+    97	    pub bus_name: String,
+    98	    /// Object path of the item interface.
+    99	    pub path: String,
+   100	    pub id: String,
+   101	    pub title: String,
+   102	    pub category: String,
+   103	    pub status: Status,
+   104	    pub icon_name: String,
+   105	    pub icon_theme_path: String,
+   106	    pub icon_pixmaps: Vec<Pixmap>,
+   107	    pub attention_icon_name: String,
+   108	    pub attention_pixmaps: Vec<Pixmap>,
+   109	    pub overlay_icon_name: String,
+   110	    pub overlay_pixmaps: Vec<Pixmap>,
+   111	    pub tooltip: Tooltip,
+   112	    /// DBusMenu object path (`Menu` property), if the app exports one.
+   113	    pub menu_path: Option<String>,
+   114	    /// `ItemIsMenu`: primary click opens the menu instead of Activate.
+   115	    pub item_is_menu: bool,
+   116	    pub window_id: i32,
+   117	}
+   118	
+   119	impl TrayItem {
+   120	    /// Display label for menus/tooltips: title, else id, else bus name.
+   121	    pub fn label(&self) -> &str {
+   122	        if !self.title.is_empty() {
+   123	            &self.title
+   124	        } else if !self.id.is_empty() {
+   125	            &self.id
+   126	        } else {
+   127	            &self.bus_name
+   128	        }
+   129	    }
+   130	    /// Icon name to show right now (attention icon wins when the item
+   131	    /// needs attention and provides one).
+   132	    pub fn current_icon_name(&self) -> &str {
+   133	        if self.status == Status::NeedsAttention && !self.attention_icon_name.is_empty() {
+   134	            &self.attention_icon_name
+   135	        } else {
+   136	            &self.icon_name
+   137	        }
+   138	    }
+   139	    pub fn current_pixmaps(&self) -> &[Pixmap] {
+   140	        if self.status == Status::NeedsAttention && !self.attention_pixmaps.is_empty() {
+   141	            &self.attention_pixmaps
+   142	        } else {
+   143	            &self.icon_pixmaps
+   144	        }
+   145	    }
+   146	}
+   147	
+   148	/// Normalize a `RegisterStatusNotifierItem` service argument (or a
+   149	/// `RegisteredStatusNotifierItems` entry) into (bus_name, path).
+   150	/// Apps pass a bare bus name (path defaults to `/StatusNotifierItem`),
+   151	/// `bus.name/object/path`, or just `/object/path` (bus = sender).
+   152	pub fn normalize_service(service: &str, sender: &str) -> Option<(String, String)> {
+   153	    let service = service.trim();
+   154	    if service.is_empty() {
+   155	        if sender.is_empty() {
+   156	            return None;
+   157	        }
+   158	        return Some((sender.to_string(), "/StatusNotifierItem".into()));
+   159	    }
+   160	    if let Some(path) = service.strip_prefix('/') {
+   161	        if sender.is_empty() {
+   162	            return None;
+   163	        }
+   164	        return Some((sender.to_string(), format!("/{path}")));
+   165	    }
+   166	    match service.find('/') {
+   167	        Some(i) => Some((service[..i].to_string(), service[i..].to_string())),
+   168	        None => Some((service.to_string(), "/StatusNotifierItem".into())),
+   169	    }
+   170	}
+   171	
+   172	pub fn item_key(bus_name: &str, path: &str) -> String {
+   173	    format!("{bus_name}{path}")
+   174	}
+   175	
+   176	// --- zvariant extraction helpers (all total, default on mismatch) ---
+   177	
+   178	fn as_str<'a>(v: &'a Value<'_>) -> Option<&'a str> {
+   179	    match v {
+   180	        Value::Str(s) => Some(s.as_str()),
+   181	        Value::ObjectPath(p) => Some(p.as_str()),
+   182	        Value::Value(inner) => as_str(inner),
+   183	        _ => None,
+   184	    }
+   185	}
+   186	fn as_bool(v: &Value<'_>) -> Option<bool> {
+   187	    match v {
+   188	        Value::Bool(b) => Some(*b),
+   189	        Value::Value(inner) => as_bool(inner),
+   190	        _ => None,
+   191	    }
+   192	}
+   193	fn as_i32(v: &Value<'_>) -> Option<i32> {
+   194	    match v {
+   195	        Value::I32(n) => Some(*n),
+   196	        Value::I16(n) => Some(*n as i32),
+   197	        Value::U32(n) => i32::try_from(*n).ok(),
+   198	        Value::Value(inner) => as_i32(inner),
+   199	        _ => None,
+   200	    }
+   201	}
+   202	fn unwrap<'a, 'v>(v: &'a Value<'v>) -> &'a Value<'v> {
+   203	    match v {
+   204	        Value::Value(inner) => unwrap(inner),
+   205	        other => other,
+   206	    }
+   207	}
+   208	
+   209	fn parse_pixmaps(v: &Value<'_>) -> Vec<Pixmap> {
+   210	    let Value::Array(arr) = unwrap(v) else { return Vec::new() };
+   211	    let mut out = Vec::new();
+   212	    for entry in arr.inner() {
+   213	        let Value::Structure(st) = unwrap(entry) else { continue };
+   214	        let f = st.fields();
+   215	        if f.len() != 3 {
+   216	            continue;
+   217	        }
+   218	        let (Some(w), Some(h)) = (as_i32(&f[0]), as_i32(&f[1])) else { continue };
+   219	        if w <= 0 || h <= 0 || w > 1024 || h > 1024 {
+   220	            continue; // absurd geometry: broken/hostile peer
+   221	        }
+   222	        let Value::Array(bytes) = unwrap(&f[2]) else { continue };
+   223	        let argb: Vec<u8> = bytes
+   224	            .inner()
+   225	            .iter()
+   226	            .filter_map(|b| match unwrap(b) {
+   227	                Value::U8(n) => Some(*n),
+   228	                _ => None,
+   229	            })
+   230	            .collect();
+   231	        if argb.len() != (w * h * 4) as usize {
+   232	            continue; // truncated pixmap: skip, themed icon may still work
+   233	        }
+   234	        out.push(Pixmap { width: w as u32, height: h as u32, argb });
+   235	    }
+   236	    out
+   237	}
+   238	
+   239	fn parse_tooltip(v: &Value<'_>) -> Tooltip {
+   240	    let Value::Structure(st) = unwrap(v) else { return Tooltip::default() };
+   241	    let f = st.fields();
+   242	    if f.len() != 4 {
+   243	        return Tooltip::default();
+   244	    }
+   245	    Tooltip {
+   246	        icon_name: as_str(&f[0]).unwrap_or_default().to_string(),
+   247	        title: as_str(&f[2]).unwrap_or_default().to_string(),
+   248	        text: as_str(&f[3]).unwrap_or_default().to_string(),
+   249	    }
+   250	}
+   251	
+   252	/// Build a TrayItem from a `Properties.GetAll` reply. Missing or
+   253	/// mistyped properties fall back to spec defaults.
+   254	pub fn item_from_properties(
+   255	    bus_name: &str,
+   256	    path: &str,
+   257	    props: &HashMap<String, OwnedValue>,
+   258	) -> TrayItem {
+   259	    let get = |k: &str| props.get(k).map(|v| &**v);
+   260	    let s = |k: &str| get(k).and_then(as_str).unwrap_or_default().to_string();
+   261	    TrayItem {
+   262	        key: item_key(bus_name, path),
+   263	        bus_name: bus_name.to_string(),
+   264	        path: path.to_string(),
+   265	        id: s("Id"),
+   266	        title: s("Title"),
+   267	        category: s("Category"),
+   268	        status: Status::parse(&s("Status")),
+   269	        icon_name: s("IconName"),
+   270	        icon_theme_path: s("IconThemePath"),
+   271	        icon_pixmaps: get("IconPixmap").map(parse_pixmaps).unwrap_or_default(),
+   272	        attention_icon_name: s("AttentionIconName"),
+   273	        attention_pixmaps: get("AttentionIconPixmap").map(parse_pixmaps).unwrap_or_default(),
+   274	        overlay_icon_name: s("OverlayIconName"),
+   275	        overlay_pixmaps: get("OverlayIconPixmap").map(parse_pixmaps).unwrap_or_default(),
+   276	        tooltip: get("ToolTip").map(parse_tooltip).unwrap_or_default(),
+   277	        menu_path: get("Menu")
+   278	            .and_then(as_str)
+   279	            .filter(|p| p.starts_with('/') && *p != "/")
+   280	            .map(str::to_string),
+   281	        item_is_menu: get("ItemIsMenu").and_then(as_bool).unwrap_or(false),
+   282	        window_id: get("WindowId").and_then(as_i32).unwrap_or(0),
+   283	    }
+   284	}
+   285	
+   286	// --- DBusMenu ---
+   287	
+   288	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+   289	pub enum ToggleKind {
+   290	    None,
+   291	    Checkmark,
+   292	    Radio,
+   293	}
+   294	
+   295	#[derive(Clone, Debug, PartialEq)]
+   296	pub struct MenuNode {
+   297	    pub id: i32,
+   298	    pub label: String,
+   299	    pub enabled: bool,
+   300	    pub visible: bool,
+   301	    pub separator: bool,
+   302	    pub icon_name: String,
+   303	    /// PNG bytes (`icon-data`), if provided.
+   304	    pub icon_data: Vec<u8>,
+   305	    pub toggle: ToggleKind,
+   306	    /// -1 unknown, 0 off, 1 on (DBusMenu toggle-state).
+   307	    pub toggle_state: i32,
+   308	    /// Display shortcut, e.g. "Ctrl+S" (empty when none).
+   309	    pub shortcut: String,
+   310	    pub children: Vec<MenuNode>,
+   311	}
+   312	
+   313	impl MenuNode {
+   314	    pub fn is_submenu(&self) -> bool {
+   315	        !self.children.is_empty()
+   316	    }
+   317	    /// Visible children only (hidden entries never render or take keys).
+   318	    pub fn visible_children(&self) -> Vec<&MenuNode> {
+   319	        self.children.iter().filter(|c| c.visible).collect()
+   320	    }
+   321	}
+   322	
+   323	/// Strip the mnemonic marker from a DBusMenu label. GTK exports `_`,
+   324	/// Qt/KDE may export `&`; a doubled marker is a literal. `&` only
+   325	/// counts when glued to a word character (`Save &Close`), so
+   326	/// "Fish & Chips" keeps its ampersand.
+   327	pub fn strip_mnemonic(label: &str) -> String {
+   328	    let mut out = String::with_capacity(label.len());
+   329	    let mut chars = label.chars().peekable();
+   330	    while let Some(c) = chars.next() {
+   331	        if c == '_' || c == '&' {
+   332	            match chars.peek() {
+   333	                Some(&next) if next == c => {
+   334	                    out.push(c);
+   335	                    chars.next();
+   336	                }
+   337	                Some(&next) if next.is_alphanumeric() => {
+   338	                    // mnemonic marker: drop it, keep the letter
+   339	                }
+   340	                _ => out.push(c),
+   341	            }
+   342	        } else {
+   343	            out.push(c);
+   344	        }
+   345	    }
+   346	    out
+   347	}
+   348	
+   349	fn format_shortcut(v: &Value<'_>) -> String {
+   350	    // aas: [["Control", "s"]] (first chord wins for display)
+   351	    let Value::Array(outer) = unwrap(v) else { return String::new() };
+   352	    let Some(first) = outer.inner().first() else { return String::new() };
+   353	    let Value::Array(keys) = unwrap(first) else { return String::new() };
+   354	    let parts: Vec<String> = keys
+   355	        .inner()
+   356	        .iter()
+   357	        .filter_map(as_str)
+   358	        .map(|k| match k {
+   359	            "Control" | "Ctrl" => "Ctrl".to_string(),
+   360	            "Mod4" | "Super" | "Meta" => "Super".to_string(),
+   361	            "Mod1" | "Alt" => "Alt".to_string(),
+   362	            other if other.chars().count() == 1 => other.to_uppercase(),
+   363	            other => other.to_string(),
+   364	        })
+   365	        .collect();
+   366	    parts.join("+")
+   367	}
+   368	
+   369	/// Build a MenuNode from a concrete DBusMenu `(ia{sv}av)` reply root.
+   370	/// `GetLayout` returns `(u(ia{sv}av))` on the wire (a concrete struct,
+   371	/// not a variant), while nested children arrive inside `av`.
+   372	pub fn menu_from_parts(
+   373	    id: i32,
+   374	    props: &HashMap<String, OwnedValue>,
+   375	    children: &[OwnedValue],
+   376	) -> MenuNode {
+   377	    let mut node = MenuNode {
+   378	        id,
+   379	        label: String::new(),
+   380	        enabled: true,
+   381	        visible: true,
+   382	        separator: false,
+   383	        icon_name: String::new(),
+   384	        icon_data: Vec::new(),
+   385	        toggle: ToggleKind::None,
+   386	        toggle_state: -1,
+   387	        shortcut: String::new(),
+   388	        children: Vec::new(),
+   389	    };
+   390	    for (k, val) in props {
+   391	        apply_menu_prop(&mut node, k, val);
+   392	    }
+   393	    node.children = children
+   394	        .iter()
+   395	        .filter_map(|c| menu_from_layout_depth(c, 1))
+   396	        .collect();
+   397	    node
+   398	}
+   399	
+   400	fn apply_menu_prop(node: &mut MenuNode, k: &str, val: &Value<'_>) {
+   401	    match k {
+   402	        "label" => node.label = strip_mnemonic(as_str(val).unwrap_or_default()),
+   403	        "enabled" => node.enabled = as_bool(val).unwrap_or(true),
+   404	        "visible" => node.visible = as_bool(val).unwrap_or(true),
+   405	        "icon-name" => node.icon_name = as_str(val).unwrap_or_default().to_string(),
+   406	        "icon-data" => {
+   407	            if let Value::Array(bytes) = unwrap(val) {
+   408	                node.icon_data = bytes
+   409	                    .inner()
+   410	                    .iter()
+   411	                    .filter_map(|b| match unwrap(b) {
+   412	                        Value::U8(n) => Some(*n),
+   413	                        _ => None,
+   414	                    })
+   415	                    .collect();
+   416	            }
+   417	        }
+   418	        "type" => node.separator = as_str(val) == Some("separator"),
+   419	        "toggle-type" => {
+   420	            node.toggle = match as_str(val) {
+   421	                Some("checkmark") => ToggleKind::Checkmark,
+   422	                Some("radio") => ToggleKind::Radio,
+   423	                _ => ToggleKind::None,
+   424	            }
+   425	        }
+   426	        "toggle-state" => node.toggle_state = as_i32(val).unwrap_or(-1),
+   427	        "shortcut" => node.shortcut = format_shortcut(val),
+   428	        _ => {}
+   429	    }
+   430	}
+   431	
+   432	/// Parse one DBusMenu layout node `(ia{sv}av)` recursively.
+   433	/// Depth-capped: a cyclic/hostile menu cannot blow the stack.
+   434	pub fn menu_from_layout(v: &Value<'_>) -> Option<MenuNode> {
+   435	    menu_from_layout_depth(v, 0)
+   436	}
+   437	
+   438	fn menu_from_layout_depth(v: &Value<'_>, depth: usize) -> Option<MenuNode> {
+   439	    if depth > 8 {
+   440	        return None;
+   441	    }
+   442	    let Value::Structure(st) = unwrap(v) else { return None };
+   443	    let f = st.fields();
+   444	    if f.len() != 3 {
+   445	        return None;
+   446	    }
+   447	    let id = as_i32(&f[0])?;
+   448	    let mut node = MenuNode {
+   449	        id,
+   450	        label: String::new(),
+   451	        enabled: true,
+   452	        visible: true,
+   453	        separator: false,
+   454	        icon_name: String::new(),
+   455	        icon_data: Vec::new(),
+     1	# matcha-tray
+     2	
+     3	Session-bus system tray crate for Matcha Shell implementing `org.kde.StatusNotifierWatcher`, `org.kde.StatusNotifierHost`, and a `com.canonical.dbusmenu` client.
+     4	
+     5	## Architecture
+     6	
+     7	- **`src/lib.rs`**: Public re-exports (`spawn`, `TrayHandle`, `TrayCommand`, `TrayEvent`, `ClickKind`, `TrayItem`, `MenuNode`, `Pixmap`, `Status`, `ToggleKind`, `best_pixmap`).
+     8	- **`src/model.rs`**: Pure data model and total parsers for StatusNotifierItem `Properties.GetAll` maps and DBusMenu layouts (`menu_from_parts` for concrete `(u(ia{sv}av))` `GetLayout` replies, `menu_from_layout` for variant-wrapped child nodes). No D-Bus I/O; malformed peer values degrade to defaults rather than panicking.
+     9	  - `Pixmap`: ARGB32 network-order validation (rejects `<= 0`, `> 1024`, or truncated buffers), `to_rgba()` conversion, FNV-1a `revision()` cache key, and `best_pixmap(pixmaps, target_px)` selection (smallest `>= target`, else largest).
+    10	  - `normalize_service`: handles bare bus name, `bus.name/object/path`, and sender-relative `/object/path`.
+    11	  - `strip_mnemonic`: strips GTK `_` and word-adjacent KDE `&` markers while preserving doubled escapes and `"Fish & Chips"`.
+    12	  - `MenuNode`: recursion depth-capped at 8; supports labels, separators, checkmarks/radios (`toggle-state`), shortcuts (`aas`), icons (`icon-name` / `icon-data`), disabled, hidden (`visible_children()`), and nested submenus.
+    13	- **`src/host.rs`**: Single dedicated background thread (`matcha-tray`) running `zbus::block_on` with a 3s method timeout. The shell UI never touches D-Bus; it communicates solely through bounded (`64`) `async-channel` queues (`TrayCommand` / `TrayEvent`).
+    14	  - Signal-driven via `MessageStream` match rules (`StatusNotifierItem`, `StatusNotifierWatcher`, `com.canonical.dbusmenu`, `Properties.PropertiesChanged`, `DBus.NameOwnerChanged`).
+    15	  - Coalesces item signal bursts with a 120ms debounce before refetching `GetAll`.
+    16	  - On `OpenMenu`, calls `AboutToShow(0)` (advisory) followed by `GetLayout(0, -1, [])`. `MenuEvent` sends `clicked`; `CloseMenu` sends `closed` on root id `0`.
+    17	
+    18	## Watcher / Host Modes
+    19	
+    20	Mode is chosen automatically on startup and adapts at runtime via `NameOwnerChanged`:
+    21	
+    22	1. **Watcher mode (`Ready { watcher: true }`)**: When `org.kde.StatusNotifierWatcher` is unowned, the crate claims it (`DoNotQueue`), serves the watcher interface at `/StatusNotifierWatcher`, records registrations, emits `StatusNotifierItemRegistered` / `Unregistered` and `StatusNotifierHostRegistered`, and mirrors items directly into `TrayEvent::Items`.
+    23	2. **Host-only mode (`Ready { watcher: false }`)**: When another watcher already owns the name (e.g., Noctalia or Plasma), the crate registers as `org.kde.StatusNotifierHost-<pid>` (with collision suffix retry), reads `RegisteredStatusNotifierItems`, and follows watcher registration/unregistration signals.
+    24	3. **Transitions**: If an external watcher dies (`new_owner == ""`), the crate attempts to claim the name and switch to watcher mode. If replaced by another watcher, it falls back to host mode. The watcher object stays exported at `/StatusNotifierWatcher` in both modes so claiming requires no re-registration.
+    25	
+    26	## Fallback Contract
+    27	
+    28	- **No session bus / lost connection**: emits `TrayEvent::Unavailable(reason)` and clears items with `TrayEvent::Items(vec![])`, then retries with exponential backoff (2s, 4s, ..., capped at 30s) while remaining responsive to `TrayCommand::Shutdown`.
+    29	- **Unreadable / bogus item**: if `Properties.GetAll` fails after registration, the item is logged and dropped from both `Host` and `WatcherState` instead of exposing a dead slot.
+    30	- **No DBusMenu / layout failure**: `OpenMenu` emits `TrayEvent::MenuFailed { key, reason }` so the UI can fall back to `TrayCommand::Click { kind: ClickKind::Context, .. }` (`ContextMenu(x, y)`).
+    31	- **Honest empty state**: zero items or `Unavailable` surface explicitly to the shell so the menu bar renders its honest fallback (control center + clock only) with no fake battery/wifi/volume icons.
+    32	
+    33	## Known Limits
+    34	
+    35	- **Signal sender matching for well-known bus names**: `NewIcon`/`PropertiesChanged`/`LayoutUpdated` signals always carry the peer's unique bus name (`:1.x`) as header sender. Items registered via a well-known name (`org.example.App/...`) do not yet store their resolved unique owner, so their property/menu update signals will not match. In addition, the `ITEM_IFACE` signal predicate currently omits the `path` check for connections exporting multiple items.
+    36	- **Debounce starvation under continuous animation**: the 120ms timer is recreated on each loop iteration; signals arriving faster than every 120ms can delay `refresh_dirty` until the burst pauses.
+    37	- **Bogus item unregister signal**: when `fetch_item` drops an unreadable item in watcher mode, it removes it from `WatcherState` without emitting `StatusNotifierItemUnregistered` (other hosts watching our watcher won't receive a removal signal for that failed entry).
+    38	- **Pre-validation registration signal**: `RegisterStatusNotifierItem` emits `StatusNotifierItemRegistered` immediately before `GetAll` confirms the item exists.
+    39	- **Host unregister signal**: `NameOwnerChanged` removes vanished hosts from `WatcherState`, but does not emit `StatusNotifierHostUnregistered` when the last host leaves.
+    40	- **Sequential bus calls**: `fetch_item` and `fetch_menu` run on the main host task, so an unresponsive peer can stall the loop for up to the 3s method timeout.
+    41	- **Hard caps**: pixmaps are capped at `1024x1024`, DBusMenu recursion at depth `8`, and command/event channels at `64` messages (`try_send` drops on overflow).
+    42	- **Out of scope here**: icon-theme resolution, pixmap cache keying, tooltip display, and menu rendering belong to `shell-renderer` / `shell-ui`.
+    43	
+    44	## Tests
+    45	
+    46	```sh
+    47	cargo test
+    48	```
+    49	
+    50	- **Unit tests (`src/model.rs`)**: `normalize_service`, ARGB-to-RGBA conversion & `best_pixmap` & revision hashing, SNI property parsing with defaults/invalid pixmaps, mnemonic stripping, and DBusMenu layout parsing.
+    51	- **Integration test (`tests/bus.rs`)**: spawns a private `dbus-daemon --session --print-address --nofork` (skipped cleanly if missing) and runs two sequential phases:
+    52	  1. Watcher mode with a fake SNI + DBusMenu peer (22x22 ARGB pixmap, clicks, scroll, `AboutToShow`, `GetLayout`, `MenuEvent`, `CloseMenu`, independent `busctl` introspect / `get-property` / bogus `RegisterStatusNotifierItem` check, and disconnect cleanup).
+    53	  2. Host-only mode against a stub watcher with a pre-registered item.
+6://!    registers, we assert parsed properties/pixmap, Click/Scroll,
+11://!    existing item; `matcha_tray::spawn()` emits `Ready{watcher:false}`,
+40:    fn start() -> Option<Self> {
+50:                eprintln!("skipping bus integration test: dbus-daemon not found");
+67:        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &address);
+73:    fn drop(&mut self) {
+75:            Some(v) => std::env::set_var("DBUS_SESSION_BUS_ADDRESS", v),
+93:fn make_22x22_argb() -> Vec<u8> {
+98:                // Fixed sentinel pixel for exact ARGB->RGBA assertion.
+118:    fn id(&self) -> String {
+123:    fn title(&self) -> String {
+128:    fn category(&self) -> String {
+133:    fn status(&self) -> String {
+138:    fn icon_name(&self) -> String {
+143:    fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+148:    fn menu(&self) -> OwnedObjectPath {
+153:    fn item_is_menu(&self) -> bool {
+157:    fn activate(&self, x: i32, y: i32) {
+161:    fn secondary_activate(&self, x: i32, y: i32) {
+168:    fn context_menu(&self, x: i32, y: i32) {
+172:    fn scroll(&self, delta: i32, orientation: &str) {
+185:fn owned(v: Value<'static>) -> OwnedValue {
+189:fn menu_tuple(
+201:fn menu_child(
+225:    fn about_to_show(&self, id: i32) -> bool {
+230:    fn get_layout(
+297:    fn event(&self, id: i32, event_id: &str, _data: Value<'_>, _timestamp: u32) {
+314:    fn register_status_notifier_item(&self, _service: &str) {}
+316:    fn register_status_notifier_host(&self, service: &str) {
+321:    fn registered_status_notifier_items(&self) -> Vec<String> {
+326:    fn is_status_notifier_host_registered(&self) -> bool {
+331:    fn protocol_version(&self) -> i32 {
+338:fn wait_event<T>(
+354:            std::thread::sleep(Duration::from_millis(10));
+360:fn wait_until(timeout: Duration, label: &str, mut cond: impl FnMut() -> bool) {
+364:            return;
+366:        std::thread::sleep(Duration::from_millis(15));
+371:fn have_cmd(cmd: &str) -> bool {
+381:fn run_busctl_check(bus_addr: &str, expected_item_key: &str) {
+383:        eprintln!("skipping independent busctl check: busctl not available");
+384:        return;
+393:    assert!(
+406:        assert!(text.contains(needle), "introspect missing {needle}:\n{text}");
+422:    assert!(
+428:    assert!(
+449:    assert!(
+477:fn session_bus_end_to_end() {
+479:        return;
+487:    let is_watcher = wait_event(&tray, timeout, "Ready", |ev| match ev {
+488:        TrayEvent::Ready { watcher } => Some(watcher),
+491:    assert!(is_watcher, "expected Ready {{ watcher: true }} in Phase 1");
+538:    assert_eq!(items.len(), 1);
+540:    assert_eq!(item.title, "Fake App");
+541:    assert_eq!(item.status, Status::NeedsAttention);
+542:    assert_eq!(item.icon_name, "fake-icon");
+543:    assert_eq!(item.menu_path.as_deref(), Some(MENU_PATH));
+544:    assert!(!item.item_is_menu);
+545:    assert_eq!(item.icon_pixmaps.len(), 1);
+546:    assert_eq!(item.icon_pixmaps[0].width, 22);
+547:    assert_eq!(item.icon_pixmaps[0].height, 22);
+548:    assert_eq!(item.icon_pixmaps[0].argb, pixmap);
+549:    assert_eq!(&item.icon_pixmaps[0].to_rgba()[..4], &[0x10, 0x80, 0xe0, 0xff]);
+579:    assert_eq!(
+596:    assert_eq!(*about_to_show.lock().unwrap(), vec![0]);
+597:    assert_eq!(root.children.len(), 6);
+599:    assert_eq!(visible.len(), 5, "hidden entry must be filtered");
+600:    assert_eq!(visible[0].label, "Open");
+601:    assert_eq!(visible[1].label, "Muted");
+602:    assert_eq!(visible[1].toggle, ToggleKind::Checkmark);
+603:    assert_eq!(visible[1].toggle_state, 1);
+604:    assert_eq!(visible[1].shortcut, "Ctrl+M");
+605:    assert!(visible[2].separator);
+606:    assert_eq!(visible[3].label, "Disabled Item");
+607:    assert!(!visible[3].enabled);
+608:    assert_eq!(visible[4].label, "Output");
+609:    assert!(visible[4].is_submenu());
+610:    assert_eq!(visible[4].children.len(), 1);
+611:    assert_eq!(visible[4].children[0].label, "Speakers");
+612:    assert_eq!(visible[4].children[0].toggle, ToggleKind::Radio);
+613:    assert_eq!(visible[4].children[0].toggle_state, 1);
+654:                return;
+703:    let is_watcher = wait_event(&host_tray, timeout, "Phase 2 Ready", |ev| match ev {
+704:        TrayEvent::Ready { watcher } => Some(watcher),
+707:    assert!(!is_watcher, "expected Ready {{ watcher: false }} in Phase 2");
+713:    assert_eq!(mirrored.len(), 1);
+714:    assert_eq!(mirrored[0].title, "Mirrored App");
+715:    assert_eq!(mirrored[0].icon_pixmaps[0].width, 22);
+716:    assert_eq!(mirrored[0].icon_pixmaps[0].height, 22);
+717:    assert!(
+
+exec
+/bin/bash -lc "nl -ba tray/tests/bus.rs | sed -n '225,248p;450,475p;510,535p;615,724p'; cat tray/src/lib.rs; tail -150 tray/src/model.rs" in /home/hatch/workspace/matcha-eng-menubar-tray
+ succeeded in 0ms:
+   225	    fn about_to_show(&self, id: i32) -> bool {
+   226	        self.about_to_show.lock().unwrap().push(id);
+   227	        false
+   228	    }
+   229	
+   230	    fn get_layout(
+   231	        &self,
+   232	        _parent_id: i32,
+   233	        _recursion_depth: i32,
+   234	        _property_names: Vec<String>,
+   235	    ) -> (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) {
+   236	        let open = menu_child(1, vec![("label", Value::Str(Str::from("_Open")))], vec![]);
+   237	        let muted = menu_child(
+   238	            2,
+   239	            vec![
+   240	                ("label", Value::Str(Str::from("_Muted"))),
+   241	                ("toggle-type", Value::Str(Str::from("checkmark"))),
+   242	                ("toggle-state", Value::I32(1)),
+   243	                (
+   244	                    "shortcut",
+   245	                    Value::Array(zbus::zvariant::Array::from(vec![Value::Array(
+   246	                        zbus::zvariant::Array::from(vec![
+   247	                            Value::Str(Str::from("Control")),
+   248	                            Value::Str(Str::from("m")),
+   450	        reg.status.success(),
+   451	        "busctl RegisterStatusNotifierItem failed: {}",
+   452	        String::from_utf8_lossy(&reg.stderr)
+   453	    );
+   454	
+   455	    wait_until(Duration::from_secs(5), "bogus item dropped", || {
+   456	        let out = Command::new("busctl")
+   457	            .env("DBUS_SESSION_BUS_ADDRESS", bus_addr)
+   458	            .args([
+   459	                "--user",
+   460	                "get-property",
+   461	                WATCHER_NAME,
+   462	                WATCHER_PATH,
+   463	                WATCHER_IFACE,
+   464	                "RegisteredStatusNotifierItems",
+   465	            ])
+   466	            .output()
+   467	            .expect("poll busctl get-property");
+   468	        if !out.status.success() {
+   469	            return false;
+   470	        }
+   471	        let s = String::from_utf8_lossy(&out.stdout);
+   472	        !s.contains(bogus) && s.contains(expected_item_key)
+   473	    });
+   474	}
+   475	
+   510	            .unwrap()
+   511	            .serve_at(
+   512	                MENU_PATH,
+   513	                FakeMenu {
+   514	                    about_to_show: about_to_show.clone(),
+   515	                    events: menu_events.clone(),
+   516	                },
+   517	            )
+   518	            .unwrap()
+   519	            .build()
+   520	            .await
+   521	            .unwrap();
+   522	        conn.call_method(
+   523	            Some(WATCHER_NAME),
+   524	            WATCHER_PATH,
+   525	            Some(WATCHER_IFACE),
+   526	            "RegisterStatusNotifierItem",
+   527	            &(ITEM_PATH,),
+   528	        )
+   529	        .await
+   530	        .unwrap();
+   531	        conn
+   532	    });
+   533	
+   534	    let items = wait_event(&tray, timeout, "Items with fake-app", |ev| match ev {
+   535	        TrayEvent::Items(list) if list.iter().any(|i| i.id == "fake-app") => Some(list),
+   615	    // MenuEvent + CloseMenu reach the menu.
+   616	    tray.send(TrayCommand::MenuEvent { key: item_key.clone(), id: 2 });
+   617	    wait_until(timeout, "menu clicked event", || {
+   618	        menu_events
+   619	            .lock()
+   620	            .unwrap()
+   621	            .contains(&(2, "clicked".to_string()))
+   622	    });
+   623	    tray.send(TrayCommand::CloseMenu);
+   624	    wait_until(timeout, "menu closed event", || {
+   625	        menu_events
+   626	            .lock()
+   627	            .unwrap()
+   628	            .contains(&(0, "closed".to_string()))
+   629	    });
+   630	
+   631	    // Independent peer check via busctl subprocess.
+   632	    run_busctl_check(&daemon.address, &item_key);
+   633	
+   634	    // Disconnecting the item removes it.
+   635	    drop(item_conn);
+   636	    wait_event(&tray, timeout, "empty Items after disconnect", |ev| match ev {
+   637	        TrayEvent::Items(list) if list.is_empty() => Some(()),
+   638	        _ => None,
+   639	    });
+   640	
+   641	    // Cleanly shut down Phase 1 tray so Phase 2 can pre-claim the watcher.
+   642	    tray.send(TrayCommand::Shutdown);
+   643	    drop(tray);
+   644	    zbus::block_on(async {
+   645	        let probe = Connection::session().await.unwrap();
+   646	        let dbus = zbus::fdo::DBusProxy::new(&probe).await.unwrap();
+   647	        let deadline = Instant::now() + timeout;
+   648	        while Instant::now() < deadline {
+   649	            let owned = dbus
+   650	                .name_has_owner(WATCHER_NAME.try_into().unwrap())
+   651	                .await
+   652	                .unwrap();
+   653	            if !owned {
+   654	                return;
+   655	            }
+   656	            async_io::Timer::after(Duration::from_millis(20)).await;
+   657	        }
+   658	        panic!("watcher name was not released after Shutdown");
+   659	    });
+   660	
+   661	    // =========================================================================
+   662	    // Phase 2: host-only mode (stub watcher already owns the name)
+   663	    // =========================================================================
+   664	    let host_items = Arc::new(Mutex::new(Vec::<String>::new()));
+   665	    let stub_hosts = Arc::new(Mutex::new(Vec::<String>::new()));
+   666	    let (_stub_watcher_conn, _host_item_conn) = zbus::block_on(async {
+   667	        let watcher_conn = zbus::connection::Builder::session()
+   668	            .unwrap()
+   669	            .name(WATCHER_NAME)
+   670	            .unwrap()
+   671	            .serve_at(
+   672	                WATCHER_PATH,
+   673	                StubWatcher {
+   674	                    items: host_items.clone(),
+   675	                    hosts: stub_hosts.clone(),
+   676	                },
+   677	            )
+   678	            .unwrap()
+   679	            .build()
+   680	            .await
+   681	            .unwrap();
+   682	        let item_conn = zbus::connection::Builder::session()
+   683	            .unwrap()
+   684	            .serve_at(
+   685	                ITEM_PATH,
+   686	                FakeItem {
+   687	                    id: "mirrored-app".into(),
+   688	                    title: "Mirrored App".into(),
+   689	                    pixmap: pixmap.clone(),
+   690	                    calls: Arc::new(Mutex::new(Vec::new())),
+   691	                },
+   692	            )
+   693	            .unwrap()
+   694	            .build()
+   695	            .await
+   696	            .unwrap();
+   697	        let unique = item_conn.unique_name().unwrap().to_string();
+   698	        host_items.lock().unwrap().push(format!("{unique}{ITEM_PATH}"));
+   699	        (watcher_conn, item_conn)
+   700	    });
+   701	
+   702	    let host_tray = matcha_tray::spawn();
+   703	    let is_watcher = wait_event(&host_tray, timeout, "Phase 2 Ready", |ev| match ev {
+   704	        TrayEvent::Ready { watcher } => Some(watcher),
+   705	        _ => None,
+   706	    });
+   707	    assert!(!is_watcher, "expected Ready {{ watcher: false }} in Phase 2");
+   708	
+   709	    let mirrored = wait_event(&host_tray, timeout, "mirrored item", |ev| match ev {
+   710	        TrayEvent::Items(list) if list.iter().any(|i| i.id == "mirrored-app") => Some(list),
+   711	        _ => None,
+   712	    });
+   713	    assert_eq!(mirrored.len(), 1);
+   714	    assert_eq!(mirrored[0].title, "Mirrored App");
+   715	    assert_eq!(mirrored[0].icon_pixmaps[0].width, 22);
+   716	    assert_eq!(mirrored[0].icon_pixmaps[0].height, 22);
+   717	    assert!(
+   718	        !stub_hosts.lock().unwrap().is_empty(),
+   719	        "expected tray to call RegisterStatusNotifierHost"
+   720	    );
+   721	
+   722	    host_tray.send(TrayCommand::Shutdown);
+   723	    drop(host_tray);
+   724	}
+//! Matcha Shell system tray: real StatusNotifierItem/AppIndicator
+//! integration over the session bus.
+//!
+//! `spawn()` starts one thread that owns the bus connection: it claims
+//! `org.kde.StatusNotifierWatcher` when free (serving registrations
+//! itself) or registers as a `StatusNotifierHost` with the existing
+//! watcher, mirrors the item list, follows item signals, and fetches
+//! DBusMenu layouts on demand. The shell UI only exchanges
+//! `TrayCommand`/`TrayEvent` values; it never touches D-Bus.
+//!
+//! Fallback contract: no session bus, no watcher, or zero items all
+//! surface as events (`Unavailable` / empty `Items`) so the menu bar
+//! renders its honest fallback cluster instead of fake status icons.
+
+pub mod host;
+pub mod model;
+
+pub use host::{spawn, ClickKind, TrayCommand, TrayEvent, TrayHandle};
+pub use model::{best_pixmap, MenuNode, Pixmap, Status, ToggleKind, TrayItem};
+
+    fn owned(v: Value<'static>) -> OwnedValue {
+        OwnedValue::try_from(v).unwrap()
+    }
+    fn pixmap_value(w: i32, h: i32, argb: Vec<u8>) -> Value<'static> {
+        let bytes: Vec<Value<'static>> = argb.into_iter().map(Value::U8).collect();
+        let arr = Array::from(bytes);
+        Value::Structure(Structure::from((w, h, arr)))
+    }
+
+    #[test]
+    fn normalize_service_forms() {
+        assert_eq!(
+            normalize_service("org.example.App", ":1.9"),
+            Some(("org.example.App".into(), "/StatusNotifierItem".into()))
+        );
+        assert_eq!(
+            normalize_service("org.example.App/StatusNotifierItem", ":1.9"),
+            Some(("org.example.App".into(), "/StatusNotifierItem".into()))
+        );
+        assert_eq!(
+            normalize_service(":1.42/org/ayatana/NotificationItem/x", ""),
+            Some((":1.42".into(), "/org/ayatana/NotificationItem/x".into()))
+        );
+        assert_eq!(
+            normalize_service("/StatusNotifierItem", ":1.9"),
+            Some((":1.9".into(), "/StatusNotifierItem".into()))
+        );
+        assert_eq!(normalize_service("", ":1.9"),
+                   Some((":1.9".into(), "/StatusNotifierItem".into())));
+        assert_eq!(normalize_service("", ""), None);
+        assert_eq!(normalize_service("/x", ""), None);
+    }
+
+    #[test]
+    fn pixmap_argb_to_rgba_and_best_pick() {
+        let p = Pixmap { width: 1, height: 1, argb: vec![0x80, 0x10, 0x20, 0x30] };
+        assert_eq!(p.to_rgba(), vec![0x10, 0x20, 0x30, 0x80]);
+        let mk = |s: u32| Pixmap { width: s, height: s, argb: vec![0; (s * s * 4) as usize] };
+        let set = vec![mk(16), mk(22), mk(48), mk(24)];
+        assert_eq!(best_pixmap(&set, 36).unwrap().width, 48, "smallest >= target");
+        assert_eq!(best_pixmap(&set, 20).unwrap().width, 22);
+        assert_eq!(best_pixmap(&set, 96).unwrap().width, 48, "largest when all small");
+        assert!(best_pixmap(&[], 36).is_none());
+        assert_ne!(mk(16).revision(), {
+            let mut q = mk(16);
+            q.argb[0] = 1;
+            q.revision()
+        });
+    }
+
+    #[test]
+    fn properties_parse_with_defaults_and_bad_pixmap_skipped() {
+        let mut props: HashMap<String, OwnedValue> = HashMap::new();
+        props.insert("Id".into(), owned(Value::Str(Str::from("nm-applet"))));
+        props.insert("Title".into(), owned(Value::Str(Str::from("Network"))));
+        props.insert("Status".into(), owned(Value::Str(Str::from("NeedsAttention"))));
+        props.insert("IconName".into(), owned(Value::Str(Str::from("network-wireless"))));
+        props.insert("AttentionIconName".into(),
+                     owned(Value::Str(Str::from("network-error"))));
+        props.insert("ItemIsMenu".into(), owned(Value::Bool(true)));
+        props.insert("Menu".into(),
+                     owned(Value::ObjectPath(ObjectPath::try_from("/MenuBar").unwrap())));
+        // One good 2x1 pixmap, one truncated (must be skipped).
+        let good = pixmap_value(2, 1, vec![255, 1, 2, 3, 255, 4, 5, 6]);
+        let bad = pixmap_value(4, 4, vec![0; 8]);
+        let huge = pixmap_value(4096, 4096, vec![]);
+        props.insert("IconPixmap".into(),
+                     owned(Value::Array(Array::from(vec![good, bad, huge]))));
+        let item = item_from_properties(":1.7", "/StatusNotifierItem", &props);
+        assert_eq!(item.key, ":1.7/StatusNotifierItem");
+        assert_eq!(item.label(), "Network");
+        assert_eq!(item.status, Status::NeedsAttention);
+        assert_eq!(item.current_icon_name(), "network-error");
+        assert_eq!(item.icon_pixmaps.len(), 1);
+        assert_eq!(item.icon_pixmaps[0].to_rgba(), vec![1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(item.menu_path.as_deref(), Some("/MenuBar"));
+        assert!(item.item_is_menu);
+        // Empty props: spec defaults, no panic.
+        let bare = item_from_properties("org.x", "/StatusNotifierItem", &HashMap::new());
+        assert_eq!(bare.status, Status::Active);
+        assert_eq!(bare.label(), "org.x");
+        assert!(bare.menu_path.is_none());
+    }
+
+    #[test]
+    fn mnemonic_stripping() {
+        assert_eq!(strip_mnemonic("_File"), "File");
+        assert_eq!(strip_mnemonic("Save _As..."), "Save As...");
+        assert_eq!(strip_mnemonic("a__b"), "a_b");
+        assert_eq!(strip_mnemonic("&Close"), "Close");
+        assert_eq!(strip_mnemonic("Fish & Chips"), "Fish & Chips");
+        assert_eq!(strip_mnemonic("100%"), "100%");
+    }
+
+    fn menu_node(id: i32, props: Vec<(&'static str, Value<'static>)>,
+                 children: Vec<Value<'static>>) -> Value<'static> {
+        let mut dict = Dict::new(
+            &zbus::zvariant::Signature::Str,
+            &zbus::zvariant::Signature::Variant,
+        );
+        for (k, v) in props {
+            dict.add(Str::from(k), Value::Value(Box::new(v))).unwrap();
+        }
+        Value::Structure(Structure::from((
+            id,
+            Value::Dict(dict),
+            Value::Array(Array::from(children)),
+        )))
+    }
+
+    #[test]
+    fn dbusmenu_layout_parse() {
+        let sep = menu_node(2, vec![("type", Value::Str(Str::from("separator")))], vec![]);
+        let check = menu_node(3, vec![
+            ("label", Value::Str(Str::from("_Mute"))),
+            ("toggle-type", Value::Str(Str::from("checkmark"))),
+            ("toggle-state", Value::I32(1)),
+            ("shortcut", Value::Array(Array::from(vec![
+                Value::Array(Array::from(vec![
+                    Value::Str(Str::from("Control")),
+                    Value::Str(Str::from("m")),
+                ])),
+            ]))),
+        ], vec![]);
+        let hidden = menu_node(4, vec![
+            ("label", Value::Str(Str::from("Secret"))),
+            ("visible", Value::Bool(false)),
+        ], vec![]);
+        let sub = menu_node(5, vec![
+            ("label", Value::Str(Str::from("Output"))),
+            ("children-display", Value::Str(Str::from("submenu"))),
+            ("enabled", Value::Bool(false)),
+        ], vec![check]);
+        let root = menu_node(0, vec![], vec![sep, hidden, sub]);
+        let parsed = menu_from_layout(&root).unwrap();
+        assert_eq!(parsed.children.len(), 3);
+        assert!(parsed.children[0].separator);
+        assert_eq!(parsed.visible_children().len(), 2, "hidden filtered");
+        let sub = &parsed.children[2];
+        assert!(sub.is_submenu() && !sub.enabled);
+        let check = &sub.children[0];
+        assert_eq!(check.label, "Mute");
+        assert_eq!(check.toggle, ToggleKind::Checkmark);
+        assert_eq!(check.toggle_state, 1);
+        assert_eq!(check.shortcut, "Ctrl+M");
+        // Garbage in, None out.
+        assert!(menu_from_layout(&Value::I32(3)).is_none());
+    }
+}
+
+web search: 
+web search: https://specifications.freedesktop.org/status-notifier-item-spec/latest/status-notifier-watcher.html
+web search: 
+web search: https://specifications.freedesktop.org/status-notifier-item-spec/latest/status-notifier-watcher.html
+web search: 
+web search: site:specifications.freedesktop.org StatusNotifierHostRegistered watcher last host ...
+web search: 
+web search: "StatusNotifierHostRegistered" "watcher" freedesktop spec registered host signal
+web search: 
+web search: 'StatusNotifierHostRegistered'
+web search: 
+web search: 
+codex
+# Astra review — Slice A, Phase 1
+
+**Verdict: Phase 2 renderer work can proceed. Fix the host lifecycle and menu API before Phase 3 integration.**
+
+Helium fixed two genuine runtime bugs. The concrete `GetLayout` deserialization is correct, and retaining the signal task and explicitly closing the connection addresses the shutdown leak. The remaining issues are significant enough that I would hold off on wiring this into shell-ui.
+
+All four risks Helium raised are valid, with qualifications below. I found additional lifecycle, registration, and API issues.
+
+## P1 — Fix before shell-ui integration
+
+### 1. Signal identity is incorrect, and watcher signals are unauthenticated
+
+`tray/src/host.rs:501–588, 719–738`
+
+**Helium risk 1 confirmed and expanded.**
+
+- Well-known item names never match their unique signal senders.
+- The item predicate at line 563 effectively ignores the object path. Multiple items sharing a connection will refresh the first matching item.
+- Host mode accepts registration and unregistration signals from **any connection** emitting the watcher interface.
+- `PropertiesChanged` ignores the affected interface in its payload.
+- `NameOwnerChanged` handling ignores direct item ownership transfers where both old and new owners are nonempty.
+
+The last case can leave an old icon and menu associated with a replacement process.
+
+**Fix:** Track the advertised service, resolved unique owner, and object path separately. Match item and menu signals against `(unique_owner, path)`. Verify watcher signals against its current unique owner and `WATCHER_PATH`. Resolve ownership using `GetNameOwner`, invalidate old registrations on ownership changes, and validate the affected interface for property signals.
+
+### 2. Watcher transitions can permanently lose synchronization
+
+`tray/src/host.rs:511–523, 595–652, 704–757, 783–793`
+
+Three independent races exist.
+
+- The watcher name is claimed before signal subscriptions and the receiving stream are established.
+- If another watcher wins the election after the previous watcher dies, `become_watcher()` merely logs `Ok(false)`. It never registers with the winner.
+- A direct external-watcher-to-external-watcher replacement is ignored while already in host mode.
+
+Additionally, `register_with_watcher()` only adds items. It never reconciles items missing from the replacement watcher's snapshot. Registration and snapshot errors are swallowed, followed by a successful `Ready`.
+
+**Fix:** Establish signal reception first, then resolve ownership. Implement a single ownership reconciliation routine that handles every watcher owner change, including losing an election. Register with the actual owner, reconcile the complete snapshot, process queued changes, and retry failed initialization. Emit `Ready` only after successful initialization.
+
+Also handle host-name exhaustion at lines 705–713. The last generated suffix is never attempted, yet execution continues with that unowned name.
+
+### 3. Queue overflow silently corrupts persistent state
+
+`tray/src/host.rs:78–90, 109–115, 195, 273–276, 441–444, 692, 752–765`
+
+This is the most important additional finding.
+
+Every channel uses bounded queues with ignored `try_send` failures. Some lost messages have no recovery mechanism.
+
+| Dropped message | Consequence |
+|---|---|
+| `WatcherMsg::ItemRegistered` | Watcher lists an item that the local host never fetches. Duplicate registration cannot repair it. |
+| `NameOwnerChanged` | Dead items or stale watcher ownership can persist indefinitely. |
+| `Items` / `Unavailable` | Shell can retain stale icons after disconnect. |
+| `MenuOpened` / `MenuFailed` | Shell can wait indefinitely for a response. |
+| `CloseMenu` / `Shutdown` | Cleanup can silently fail. |
+
+The comment at line 764 that the next signal heals state is incorrect for lifecycle events.
+
+**Fix:** Separate delivery semantics.
+
+- Coalesce item snapshots into a latest-value slot.
+- Preserve lifecycle and menu replies reliably.
+- Give shutdown a dedicated cancellation mechanism.
+- On signal overflow, mark state invalid and schedule complete reconciliation.
+- Return a send error from `TrayHandle::send` so shell-ui can handle rejected commands.
+
+### 4. Slow peers can stall the entire tray for much longer than three seconds
+
+`tray/src/host.rs:140–144, 282–288, 341–351, 370–405, 408–490, 646–649`
+
+**Helium risk 4 confirmed. The stated upper bound is too optimistic.**
+
+Three seconds is the timeout **per method call**.
+
+Opening a menu can consume approximately six seconds across `AboutToShow` and `GetLayout`. Refreshing ten unresponsive items sequentially can consume approximately thirty seconds. During that time, ownership changes, clicks, menu closure, and shutdown accumulate behind the blocked operation.
+
+This also makes queue overflow substantially more likely.
+
+**Fix:** Run peer requests as bounded concurrent tasks. Return results to the state-owning loop with an item registration generation and menu request ID. Discard obsolete results, limit concurrent requests per peer, and allow shutdown to cancel outstanding work.
+
+### 5. Registration and removal are inconsistent across the watcher and host
+
+`tray/src/host.rs:173–215, 291–338, 525–541, 783–786`  
+`tray/src/model.rs:152–169`
+
+**Helium risk 3 confirmed, with one qualification.**
+
+- Registration publishes an item before verifying that its service exists.
+- Arbitrary service names and malformed paths are accepted without validation.
+- A transient `GetAll` failure permanently deletes a previously working item.
+- The failure path bypasses `remove_item()`, leaving dirty and open-menu state potentially stale and omitting the unregister signal.
+- Host registration accepts arbitrary services. Its `len() == 1` predicate can emit duplicate signals while suppressing genuine additional registrations.
+- The local host is inserted directly without a host registration signal.
+
+The [StatusNotifier specification](https://specifications.freedesktop.org/status-notifier-item/latest-single/) requires live registered services and automatic cleanup. It does not explicitly require a successful `GetAll` before registration. The actual defect is publishing unverified or dead services and subsequently removing them inconsistently.
+
+`StatusNotifierHostUnregistered` is a compatibility extension beyond the referenced freedesktop signal set. Since this implementation advertises it, its behavior should be defined and implemented consistently.
+
+**Fix:** Validate bus names, object paths, and live ownership before accepting registration. Associate registrations with their actual owners. Centralize removal and signal emission. Distinguish permanent disappearance from temporary property-read failures, retaining the last usable state with bounded retries.
+
+### 6. Menu replies lack request identity and cancellation
+
+`tray/src/host.rs:42–69, 438–490, 578–589`
+
+A realistic interaction exposes the problem.
+
+1. The user opens a tray menu.
+2. The application is slow.
+3. The user presses Escape or opens another menu.
+4. The original `MenuOpened` or `MenuFailed` arrives late.
+
+The API cannot distinguish this obsolete response from a new request for the same item. A delayed failure could even trigger an unwanted native context menu through the documented fallback.
+
+Additionally, failed opens leave the preceding `open_menu` intact, and successful replacement opens overwrite it without closing the previous menu.
+
+**Fix:** Introduce menu session IDs before shell-ui adopts this API.
+
+```rust
+OpenMenu { request_id, key, x, y }
+CloseMenu { request_id }
+MenuEvent { request_id, id, timestamp }
+```
+
+Return the same ID in `MenuOpened`, `MenuUpdated`, and `MenuFailed`. Cancel pending opens on dismissal, close previous sessions explicitly, and invalidate sessions on item removal or owner replacement.
+
+### 7. DBusMenu cannot correctly represent lazy submenus
+
+`tray/src/model.rs:295–316, 400–429`  
+`tray/src/host.rs:370–405, 471–490, 578–589`
+
+`MenuNode::is_submenu()` relies exclusively on populated children. The parser ignores `children-display="submenu"`.
+
+Applications can advertise a submenu before populating it. The current host only calls `AboutToShow(0)`, so a lazy submenu can render as a leaf and never receive the request that would populate it.
+
+The [DBusMenu interface](https://github.com/gnustep/libs-dbuskit/blob/master/Bundles/DBusMenu/com.canonical.dbusmenu.xml) defines both submenu presentation metadata and per-item `AboutToShow` behavior.
+
+There is a second problem. Every menu update calls `fetch_menu()` again, repeating `AboutToShow(0)`. A peer that changes its layout during that call can create an update/refetch loop.
+
+**Fix:**
+
+- Preserve `children-display` in `MenuNode`.
+- Add an `OpenSubmenu { request_id, id }` command.
+- Call `AboutToShow(id)` when entering the relevant submenu.
+- Separate initial preparation from ordinary layout refresh.
+- Track layout revisions, coalesce refreshes, and handle refresh failures explicitly.
+- Pair supported menu `opened` and `closed` notifications consistently.
+
+This affects Phase 2's renderer contract because submenu chevrons cannot depend solely on `children.len()`.
+
+## P2 — Correctness and resilience
+
+### 8. Debounce starvation affects unrelated traffic too
+
+`tray/src/host.rs:802–843`
+
+**Helium risk 2 confirmed and expanded.**
+
+Every loop iteration discards the timer. Any command or subscribed signal can restart the wait, including unrelated desktop-wide `PropertiesChanged` traffic.
+
+A busy session can therefore prevent a dirty icon from refreshing even after its own animation stops.
+
+**Fix:** Store an absolute deadline when the first dirty item arrives. Race against `Timer::at(deadline)` and enforce a maximum refresh interval. Coalesce changes per item and process pending work when the deadline expires.
+
+### 9. Attention icon selection can mix incompatible sources
+
+`tray/src/model.rs:130–145`
+
+`current_icon_name()` and `current_pixmaps()` independently fall back to ordinary icon sources.
+
+For example, an item with a regular themed icon and an attention-only pixmap can return the regular icon name alongside the attention pixmap. A theme-first resolver would display the regular icon and miss the attention artwork.
+
+**Fix:** Expose ordered icon candidates grouped by state. Resolve attention name, attention pixmap, regular name, and regular pixmap in that order when attention is requested. Keep overlays separate.
+
+### 10. Full snapshots repeatedly clone potentially large pixel buffers
+
+`tray/src/model.rs:12–18, 209–236, 406–416`  
+`tray/src/host.rs:273–276, 341–351`
+
+A single accepted 1024×1024 pixmap consumes 4 MiB. There is no aggregate pixmap budget, and every emitted snapshot deep-clones all item pixel buffers.
+
+Even without malicious input, animated icons and a temporarily busy UI can generate substantial allocations. The menu depth cap also leaves breadth and icon-data size unrestricted.
+
+**Fix:** Share immutable pixel buffers through `Arc<[u8]>`, emit shared snapshots or changed-item updates, suppress unchanged snapshots, and impose aggregate limits on pixmaps, menu nodes, and icon data.
+
+### 11. Menu text and timestamps lose useful information
+
+`tray/src/model.rs:323–366`  
+`tray/src/host.rs:451–462`
+
+The mnemonic parser turns legitimate labels such as `R&D` into `RD`. The shortcut parser discards subsequent chords. Menu click timestamps are synthesized from truncated Unix milliseconds instead of carrying the originating input timestamp.
+
+**Fix:** Follow DBusMenu underscore escaping by default, constrain any Qt ampersand compatibility heuristic, preserve multi-chord shortcuts, and pass the shell's input timestamp through `MenuEvent`.
+
+## Test review
+
+`tray/tests/bus.rs:225–297, 314–333, 381–473, 522–528, 634–659, 664–723`
+
+The integration test provides useful proof of transport, initial registration, property decoding, concrete layout decoding, action dispatch, disconnect handling, and watcher-name release.
+
+Its main limitation is that **almost every dynamic behavior that makes this a tray host remains untested**.
+
+| Coverage gap | Concrete regression test |
+|---|---|
+| Unique versus well-known names | Register a named service, emit `NewIcon`, change properties, and assert the new snapshot. |
+| Multiple object paths | Export two items on one connection and update only the second. |
+| Watcher signal identity | Emit watcher-shaped signals from an unrelated peer and assert no change. |
+| Watcher transitions | Kill the stub, race another claimant, then replace the external watcher directly. Assert ownership and exact item reconciliation. |
+| Debounce | Emit updates every 30 ms for one second. Require a refresh before the burst ends. |
+| Menu updates | Emit `LayoutUpdated` and `ItemsPropertiesUpdated`, then verify a refreshed tree and no updates after closure. |
+| Lazy submenu | Return an empty declared submenu populated only after `AboutToShow(child_id)`. |
+| Failure and cancellation | Delay a menu response, close it, and verify that no obsolete open or fallback occurs. |
+| Backpressure | Saturate queues, disconnect a peer, and verify eventual exact state and successful shutdown. |
+| Reconnect | Terminate and restart the private bus. Verify `Unavailable`, cleared items, and recovery. |
+
+Additional test-quality issues:
+
+- **`bus.rs:230–235, 297`** — The fake menu ignores layout arguments, event payload, and timestamp. Assert them so incorrect calls fail the test.
+- **`bus.rs:455–473`** — Polling for absence of the bogus entry proves eventual absence only. Subscribe to watcher signals independently and assert the complete registration/removal sequence.
+- **`bus.rs:642–643, 722–723`** — Sending `Shutdown` and immediately dropping the handle allows channel closure to mask broken shutdown delivery. Keep the handle alive while verifying release.
+- **`bus.rs:40–79, 381–384`** — Graceful local skips are appropriate. CI should require `dbus-daemon` and `busctl` for the integration job so missing dependencies cannot produce a misleading green result.
+
+The independent `busctl` check is worthwhile, but it exercises the watcher surface only. Both DBusMenu endpoints still use zbus and share essentially the same layout representation.
+
+## README corrections
+
+`tray/README.md:15–16, 22–30, 35–41, 50–53`
+
+- Qualify automatic watcher transitions until election losses and replacement synchronization work.
+- Document that the current timeout applies per call and can accumulate across operations.
+- Distinguish initial connection failure from established-connection loss. Only the latter currently emits an empty item snapshot.
+- Document command rejection, event delivery guarantees, menu cancellation, and snapshot ordering once the API is revised.
+- Identify the implemented `org.kde` compatibility dialect explicitly alongside the freedesktop specification.
+- Distinguish static menu parsing coverage from live update and submenu lifecycle coverage.
+
+## Verdict
+
+| Phase | Recommendation |
+|---|---|
+| **Phase 2 — renderer** | **Proceed**, with explicit submenu metadata and attention-icon source ordering agreed first. |
+| **Phase 3 — shell-ui** | **Fix first.** |
+
+My merge gate for Phase 3 would be:
+
+1. Owner-aware signal matching and watcher reconciliation.
+2. Reliable lifecycle delivery and bounded asynchronous peer calls.
+3. Consistent registration, removal, and transient-error recovery.
+4. Deadline-based refresh.
+5. Cancellable menu sessions and lazy submenu support.
+6. Private-bus regression tests covering those behaviors.
+
+The architecture is salvageable. Keep the dedicated thread, plain renderer-facing model, and signal-driven design.
+
+**Review scope:** Read-only static review. No files changed, builds run, or tests rerun. The six passing tests are Helium's reported results.
+tokens used
+37,030
+# Astra review — Slice A, Phase 1
+
+**Verdict: Phase 2 renderer work can proceed. Fix the host lifecycle and menu API before Phase 3 integration.**
+
+Helium fixed two genuine runtime bugs. The concrete `GetLayout` deserialization is correct, and retaining the signal task and explicitly closing the connection addresses the shutdown leak. The remaining issues are significant enough that I would hold off on wiring this into shell-ui.
+
+All four risks Helium raised are valid, with qualifications below. I found additional lifecycle, registration, and API issues.
+
+## P1 — Fix before shell-ui integration
+
+### 1. Signal identity is incorrect, and watcher signals are unauthenticated
+
+`tray/src/host.rs:501–588, 719–738`
+
+**Helium risk 1 confirmed and expanded.**
+
+- Well-known item names never match their unique signal senders.
+- The item predicate at line 563 effectively ignores the object path. Multiple items sharing a connection will refresh the first matching item.
+- Host mode accepts registration and unregistration signals from **any connection** emitting the watcher interface.
+- `PropertiesChanged` ignores the affected interface in its payload.
+- `NameOwnerChanged` handling ignores direct item ownership transfers where both old and new owners are nonempty.
+
+The last case can leave an old icon and menu associated with a replacement process.
+
+**Fix:** Track the advertised service, resolved unique owner, and object path separately. Match item and menu signals against `(unique_owner, path)`. Verify watcher signals against its current unique owner and `WATCHER_PATH`. Resolve ownership using `GetNameOwner`, invalidate old registrations on ownership changes, and validate the affected interface for property signals.
+
+### 2. Watcher transitions can permanently lose synchronization
+
+`tray/src/host.rs:511–523, 595–652, 704–757, 783–793`
+
+Three independent races exist.
+
+- The watcher name is claimed before signal subscriptions and the receiving stream are established.
+- If another watcher wins the election after the previous watcher dies, `become_watcher()` merely logs `Ok(false)`. It never registers with the winner.
+- A direct external-watcher-to-external-watcher replacement is ignored while already in host mode.
+
+Additionally, `register_with_watcher()` only adds items. It never reconciles items missing from the replacement watcher's snapshot. Registration and snapshot errors are swallowed, followed by a successful `Ready`.
+
+**Fix:** Establish signal reception first, then resolve ownership. Implement a single ownership reconciliation routine that handles every watcher owner change, including losing an election. Register with the actual owner, reconcile the complete snapshot, process queued changes, and retry failed initialization. Emit `Ready` only after successful initialization.
+
+Also handle host-name exhaustion at lines 705–713. The last generated suffix is never attempted, yet execution continues with that unowned name.
+
+### 3. Queue overflow silently corrupts persistent state
+
+`tray/src/host.rs:78–90, 109–115, 195, 273–276, 441–444, 692, 752–765`
+
+This is the most important additional finding.
+
+Every channel uses bounded queues with ignored `try_send` failures. Some lost messages have no recovery mechanism.
+
+| Dropped message | Consequence |
+|---|---|
+| `WatcherMsg::ItemRegistered` | Watcher lists an item that the local host never fetches. Duplicate registration cannot repair it. |
+| `NameOwnerChanged` | Dead items or stale watcher ownership can persist indefinitely. |
+| `Items` / `Unavailable` | Shell can retain stale icons after disconnect. |
+| `MenuOpened` / `MenuFailed` | Shell can wait indefinitely for a response. |
+| `CloseMenu` / `Shutdown` | Cleanup can silently fail. |
+
+The comment at line 764 that the next signal heals state is incorrect for lifecycle events.
+
+**Fix:** Separate delivery semantics.
+
+- Coalesce item snapshots into a latest-value slot.
+- Preserve lifecycle and menu replies reliably.
+- Give shutdown a dedicated cancellation mechanism.
+- On signal overflow, mark state invalid and schedule complete reconciliation.
+- Return a send error from `TrayHandle::send` so shell-ui can handle rejected commands.
+
+### 4. Slow peers can stall the entire tray for much longer than three seconds
+
+`tray/src/host.rs:140–144, 282–288, 341–351, 370–405, 408–490, 646–649`
+
+**Helium risk 4 confirmed. The stated upper bound is too optimistic.**
+
+Three seconds is the timeout **per method call**.
+
+Opening a menu can consume approximately six seconds across `AboutToShow` and `GetLayout`. Refreshing ten unresponsive items sequentially can consume approximately thirty seconds. During that time, ownership changes, clicks, menu closure, and shutdown accumulate behind the blocked operation.
+
+This also makes queue overflow substantially more likely.
+
+**Fix:** Run peer requests as bounded concurrent tasks. Return results to the state-owning loop with an item registration generation and menu request ID. Discard obsolete results, limit concurrent requests per peer, and allow shutdown to cancel outstanding work.
+
+### 5. Registration and removal are inconsistent across the watcher and host
+
+`tray/src/host.rs:173–215, 291–338, 525–541, 783–786`  
+`tray/src/model.rs:152–169`
+
+**Helium risk 3 confirmed, with one qualification.**
+
+- Registration publishes an item before verifying that its service exists.
+- Arbitrary service names and malformed paths are accepted without validation.
+- A transient `GetAll` failure permanently deletes a previously working item.
+- The failure path bypasses `remove_item()`, leaving dirty and open-menu state potentially stale and omitting the unregister signal.
+- Host registration accepts arbitrary services. Its `len() == 1` predicate can emit duplicate signals while suppressing genuine additional registrations.
+- The local host is inserted directly without a host registration signal.
+
+The [StatusNotifier specification](https://specifications.freedesktop.org/status-notifier-item/latest-single/) requires live registered services and automatic cleanup. It does not explicitly require a successful `GetAll` before registration. The actual defect is publishing unverified or dead services and subsequently removing them inconsistently.
+
+`StatusNotifierHostUnregistered` is a compatibility extension beyond the referenced freedesktop signal set. Since this implementation advertises it, its behavior should be defined and implemented consistently.
+
+**Fix:** Validate bus names, object paths, and live ownership before accepting registration. Associate registrations with their actual owners. Centralize removal and signal emission. Distinguish permanent disappearance from temporary property-read failures, retaining the last usable state with bounded retries.
+
+### 6. Menu replies lack request identity and cancellation
+
+`tray/src/host.rs:42–69, 438–490, 578–589`
+
+A realistic interaction exposes the problem.
+
+1. The user opens a tray menu.
+2. The application is slow.
+3. The user presses Escape or opens another menu.
+4. The original `MenuOpened` or `MenuFailed` arrives late.
+
+The API cannot distinguish this obsolete response from a new request for the same item. A delayed failure could even trigger an unwanted native context menu through the documented fallback.
+
+Additionally, failed opens leave the preceding `open_menu` intact, and successful replacement opens overwrite it without closing the previous menu.
+
+**Fix:** Introduce menu session IDs before shell-ui adopts this API.
+
+```rust
+OpenMenu { request_id, key, x, y }
+CloseMenu { request_id }
+MenuEvent { request_id, id, timestamp }
+```
+
+Return the same ID in `MenuOpened`, `MenuUpdated`, and `MenuFailed`. Cancel pending opens on dismissal, close previous sessions explicitly, and invalidate sessions on item removal or owner replacement.
+
+### 7. DBusMenu cannot correctly represent lazy submenus
+
+`tray/src/model.rs:295–316, 400–429`  
+`tray/src/host.rs:370–405, 471–490, 578–589`
+
+`MenuNode::is_submenu()` relies exclusively on populated children. The parser ignores `children-display="submenu"`.
+
+Applications can advertise a submenu before populating it. The current host only calls `AboutToShow(0)`, so a lazy submenu can render as a leaf and never receive the request that would populate it.
+
+The [DBusMenu interface](https://github.com/gnustep/libs-dbuskit/blob/master/Bundles/DBusMenu/com.canonical.dbusmenu.xml) defines both submenu presentation metadata and per-item `AboutToShow` behavior.
+
+There is a second problem. Every menu update calls `fetch_menu()` again, repeating `AboutToShow(0)`. A peer that changes its layout during that call can create an update/refetch loop.
+
+**Fix:**
+
+- Preserve `children-display` in `MenuNode`.
+- Add an `OpenSubmenu { request_id, id }` command.
+- Call `AboutToShow(id)` when entering the relevant submenu.
+- Separate initial preparation from ordinary layout refresh.
+- Track layout revisions, coalesce refreshes, and handle refresh failures explicitly.
+- Pair supported menu `opened` and `closed` notifications consistently.
+
+This affects Phase 2's renderer contract because submenu chevrons cannot depend solely on `children.len()`.
+
+## P2 — Correctness and resilience
+
+### 8. Debounce starvation affects unrelated traffic too
+
+`tray/src/host.rs:802–843`
+
+**Helium risk 2 confirmed and expanded.**
+
+Every loop iteration discards the timer. Any command or subscribed signal can restart the wait, including unrelated desktop-wide `PropertiesChanged` traffic.
+
+A busy session can therefore prevent a dirty icon from refreshing even after its own animation stops.
+
+**Fix:** Store an absolute deadline when the first dirty item arrives. Race against `Timer::at(deadline)` and enforce a maximum refresh interval. Coalesce changes per item and process pending work when the deadline expires.
+
+### 9. Attention icon selection can mix incompatible sources
+
+`tray/src/model.rs:130–145`
+
+`current_icon_name()` and `current_pixmaps()` independently fall back to ordinary icon sources.
+
+For example, an item with a regular themed icon and an attention-only pixmap can return the regular icon name alongside the attention pixmap. A theme-first resolver would display the regular icon and miss the attention artwork.
+
+**Fix:** Expose ordered icon candidates grouped by state. Resolve attention name, attention pixmap, regular name, and regular pixmap in that order when attention is requested. Keep overlays separate.
+
+### 10. Full snapshots repeatedly clone potentially large pixel buffers
+
+`tray/src/model.rs:12–18, 209–236, 406–416`  
+`tray/src/host.rs:273–276, 341–351`
+
+A single accepted 1024×1024 pixmap consumes 4 MiB. There is no aggregate pixmap budget, and every emitted snapshot deep-clones all item pixel buffers.
+
+Even without malicious input, animated icons and a temporarily busy UI can generate substantial allocations. The menu depth cap also leaves breadth and icon-data size unrestricted.
+
+**Fix:** Share immutable pixel buffers through `Arc<[u8]>`, emit shared snapshots or changed-item updates, suppress unchanged snapshots, and impose aggregate limits on pixmaps, menu nodes, and icon data.
+
+### 11. Menu text and timestamps lose useful information
+
+`tray/src/model.rs:323–366`  
+`tray/src/host.rs:451–462`
+
+The mnemonic parser turns legitimate labels such as `R&D` into `RD`. The shortcut parser discards subsequent chords. Menu click timestamps are synthesized from truncated Unix milliseconds instead of carrying the originating input timestamp.
+
+**Fix:** Follow DBusMenu underscore escaping by default, constrain any Qt ampersand compatibility heuristic, preserve multi-chord shortcuts, and pass the shell's input timestamp through `MenuEvent`.
+
+## Test review
+
+`tray/tests/bus.rs:225–297, 314–333, 381–473, 522–528, 634–659, 664–723`
+
+The integration test provides useful proof of transport, initial registration, property decoding, concrete layout decoding, action dispatch, disconnect handling, and watcher-name release.
+
+Its main limitation is that **almost every dynamic behavior that makes this a tray host remains untested**.
+
+| Coverage gap | Concrete regression test |
+|---|---|
+| Unique versus well-known names | Register a named service, emit `NewIcon`, change properties, and assert the new snapshot. |
+| Multiple object paths | Export two items on one connection and update only the second. |
+| Watcher signal identity | Emit watcher-shaped signals from an unrelated peer and assert no change. |
+| Watcher transitions | Kill the stub, race another claimant, then replace the external watcher directly. Assert ownership and exact item reconciliation. |
+| Debounce | Emit updates every 30 ms for one second. Require a refresh before the burst ends. |
+| Menu updates | Emit `LayoutUpdated` and `ItemsPropertiesUpdated`, then verify a refreshed tree and no updates after closure. |
+| Lazy submenu | Return an empty declared submenu populated only after `AboutToShow(child_id)`. |
+| Failure and cancellation | Delay a menu response, close it, and verify that no obsolete open or fallback occurs. |
+| Backpressure | Saturate queues, disconnect a peer, and verify eventual exact state and successful shutdown. |
+| Reconnect | Terminate and restart the private bus. Verify `Unavailable`, cleared items, and recovery. |
+
+Additional test-quality issues:
+
+- **`bus.rs:230–235, 297`** — The fake menu ignores layout arguments, event payload, and timestamp. Assert them so incorrect calls fail the test.
+- **`bus.rs:455–473`** — Polling for absence of the bogus entry proves eventual absence only. Subscribe to watcher signals independently and assert the complete registration/removal sequence.
+- **`bus.rs:642–643, 722–723`** — Sending `Shutdown` and immediately dropping the handle allows channel closure to mask broken shutdown delivery. Keep the handle alive while verifying release.
+- **`bus.rs:40–79, 381–384`** — Graceful local skips are appropriate. CI should require `dbus-daemon` and `busctl` for the integration job so missing dependencies cannot produce a misleading green result.
+
+The independent `busctl` check is worthwhile, but it exercises the watcher surface only. Both DBusMenu endpoints still use zbus and share essentially the same layout representation.
+
+## README corrections
+
+`tray/README.md:15–16, 22–30, 35–41, 50–53`
+
+- Qualify automatic watcher transitions until election losses and replacement synchronization work.
+- Document that the current timeout applies per call and can accumulate across operations.
+- Distinguish initial connection failure from established-connection loss. Only the latter currently emits an empty item snapshot.
+- Document command rejection, event delivery guarantees, menu cancellation, and snapshot ordering once the API is revised.
+- Identify the implemented `org.kde` compatibility dialect explicitly alongside the freedesktop specification.
+- Distinguish static menu parsing coverage from live update and submenu lifecycle coverage.
+
+## Verdict
+
+| Phase | Recommendation |
+|---|---|
+| **Phase 2 — renderer** | **Proceed**, with explicit submenu metadata and attention-icon source ordering agreed first. |
+| **Phase 3 — shell-ui** | **Fix first.** |
+
+My merge gate for Phase 3 would be:
+
+1. Owner-aware signal matching and watcher reconciliation.
+2. Reliable lifecycle delivery and bounded asynchronous peer calls.
+3. Consistent registration, removal, and transient-error recovery.
+4. Deadline-based refresh.
+5. Cancellable menu sessions and lazy submenu support.
+6. Private-bus regression tests covering those behaviors.
+
+The architecture is salvageable. Keep the dedicated thread, plain renderer-facing model, and signal-driven design.
+
+**Review scope:** Read-only static review. No files changed, builds run, or tests rerun. The six passing tests are Helium's reported results.
+EXIT:0

@@ -163,6 +163,8 @@ fn render_inner(
 }
 
 fn draw_icon(img: &mut Image, item: &IconItem, icon: &crate::icons::RgbaImage, scale: f32) {
+    let op = item.opacity.clamp(0.0, 1.0);
+    if op <= 0.0 { return; }
     let (dx, dy) = (item.rect.x * scale, item.rect.y * scale);
     let (dw, dh) = (item.rect.w * scale, item.rect.h * scale);
     let (x0, y0) = (dx.floor().max(0.0) as u32, dy.floor().max(0.0) as u32);
@@ -208,7 +210,7 @@ fn draw_icon(img: &mut Image, item: &IconItem, icon: &crate::icons::RgbaImage, s
                     (acc[0] * inv, acc[1] * inv, acc[2] * inv)
                 }
             };
-            blend(img, x, y, r, g, b, acc[3]);
+            blend(img, x, y, r, g, b, acc[3] * op);
         }
     }
 }
@@ -313,5 +315,32 @@ mod tests {
             let img = render(&s, scale, &mut cache, &mut text);
             assert_eq!((img.w, img.h), s.buffer_size(scale));
         }
+    }
+    #[test]
+    fn icon_opacity_scales_alpha_in_cpu_render() {
+        let (mut cache, mut text) = engines();
+        let key_path = std::path::PathBuf::from("tray-pixmap://opacity-test/1.png");
+        let solid_white = crate::icons::RgbaImage {
+            w: 4,
+            h: 4,
+            rgba: [255u8, 255, 255, 255].repeat(16),
+        };
+        cache.insert(IconKey::new(key_path.clone(), 16), solid_white);
+
+        let mut s_full = Surface { logical_size: (20.0, 20.0), ..Default::default() };
+        s_full.icons.push(IconItem::new(Rect::new(2.0, 2.0, 16.0, 16.0), key_path.clone()));
+        let img_full = render_transparent(&s_full, 1.0, &mut cache, &mut text);
+        assert_eq!(img_full.pixel(10, 10), [255, 255, 255, 255]);
+
+        let mut s_half = Surface { logical_size: (20.0, 20.0), ..Default::default() };
+        s_half.icons.push(IconItem::new(Rect::new(2.0, 2.0, 16.0, 16.0), key_path.clone()).opacity(0.55));
+        let img_half = render_transparent(&s_half, 1.0, &mut cache, &mut text);
+        let p = img_half.pixel(10, 10);
+        assert!((p[3] as i32 - 140).abs() <= 2, "expected ~0.55*255=140 alpha, got {p:?}");
+
+        let mut s_zero = Surface { logical_size: (20.0, 20.0), ..Default::default() };
+        s_zero.icons.push(IconItem::new(Rect::new(2.0, 2.0, 16.0, 16.0), key_path).opacity(0.0));
+        let img_zero = render_transparent(&s_zero, 1.0, &mut cache, &mut text);
+        assert_eq!(img_zero.pixel(10, 10)[3], 0);
     }
 }

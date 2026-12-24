@@ -44,6 +44,8 @@ struct IconInstance {
     rect: [f32; 4],
     uv: [f32; 4],
     tint: [f32; 4],
+    opacity: f32,
+    _pad: [f32; 3],
 }
 
 struct FormatPipelines {
@@ -285,7 +287,7 @@ impl GpuRenderer {
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<IconInstance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32],
                     })],
                     compilation_options: Default::default(),
                 },
@@ -445,6 +447,8 @@ impl GpuRenderer {
                             Some(t) => [t.0, t.1, t.2, 1.0],
                             None => [1.0, 1.0, 1.0, 0.0],
                         },
+                        opacity: item.opacity.clamp(0.0, 1.0),
+                        _pad: [0.0; 3],
                     })
                 })
                 .collect()
@@ -499,13 +503,15 @@ impl GpuRenderer {
                     item.x * scale
                 };
                 let c = item.color;
+                let (left_b, top_b, right_b, bottom_b) =
+                    crate::text_clip_bounds(item.clip, scale, w, h);
                 glyphon::TextArea {
                     buffer: buf,
                     left,
                     top: item.y * scale,
                     scale: 1.0,
                     bounds: glyphon::TextBounds {
-                        left: 0, top: 0, right: w as i32, bottom: h as i32,
+                        left: left_b, top: top_b, right: right_b, bottom: bottom_b,
                     },
                     default_color: glyphon::Color::rgba(
                         (c.0 * 255.0) as u8, (c.1 * 255.0) as u8,

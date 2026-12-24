@@ -1,0 +1,57 @@
+root agent idle; waiting for 3 background task(s) to finish
+Running the final verification checks (`shell-renderer` default tests, `--features gpu` tests, and `shell-ui` `cargo check`) in parallel. I'll summarize everything as soon as they finish.
+`shell-renderer` default tests passed (39/39). Waiting for `--features gpu` tests and `shell-ui` check to finish.
+Waiting for incremental `shell-ui` `cargo check` to finish; `git status` is clean and proofs total 728 KB.
+`shell-ui` `cargo check` passed cleanly (including `matcha-render` with `gpu` enabled). Waiting for `shell-renderer` `cargo test --features gpu` to finish.
+Phase 2 renderer deliverables are complete in `shell-renderer/` (no commits, no pushes, `tray/` untouched, `shell-ui/` untouched and still compiles cleanly).
+
+### Files changed
+- [lib.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/lib.rs) — exported `pub mod menu`; added `opacity: f32` (default `1.0`) + `.opacity(...)` builder on `IconItem`; updated `ICON_SHADER_WGSL` with `@location(3) opacity: f32` scaling premultiplied output cleanly for both tinted and untinted icons.
+- [cpu.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/cpu.rs) — honored `IconItem.opacity` in `draw_icon` (straight-alpha parity with GPU); added `icon_opacity_scales_alpha_in_cpu_render` pixel test.
+- [gpu.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/gpu.rs) — extended `IconInstance` with `opacity` + `_pad` and vertex attribute `@location(3)`.
+- [scene.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/scene.rs) — added `BarGlass`, `BarIcon`, `BarTrayItem`, `BarContent`, `BarHit`, `BarState`, `proof_bar_tray_fixtures`, `menu_bar_layout`, and `estimate_text_width`; kept `menu_bar` / `menu_bar_live` as thin wrappers using `menus: ["Window"]` and clearly named fixture tray items; updated `default_bar_tinted_glass_real_text_and_tray` for the brief's intentional Phase 2 typography lock (`13px`, app weight `600`, single baseline `BAR_TEXT_Y`) and added 3 new bar layout test suites.
+- [menu.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/menu.rs) (new) — pure renderer-side `MenuToggle`, `MenuEntry`, `MenuView`, `MenuHit`, `SubmenuLayout`, `menu_panel`, and `menu_with_submenu` + 5 unit tests.
+- [main.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/main.rs) — added `--proof-menubar <dir>` mode rendering all Phase 2 proof PNGs at 2x (including measured widths via `TextEngine::measure` and a pre-seeded synthetic `BarIcon::Pixmap` icon).
+- [README.md](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/README.md) — documented the new menu bar / menu panel API, `BarIcon::Pixmap` `IconCache` contract, overflow/fallback behavior, and honest limits.
+
+### Test & check counts
+- `shell-renderer` (`cargo test`): **39 passed; 0 failed; 0 ignored** (up from 30/30 baseline; +9 new unit tests).
+- `shell-renderer` (`cargo test --features gpu`): **40 passed; 0 failed; 0 ignored** (includes `gpu::tests::second_frame_reuses_atlas_and_shaped_text`).
+- `shell-ui` (`cargo check`): **passed cleanly** (zero changes to `shell-ui`, compiles against the preserved `menu_bar_live` wrapper and `matcha-render` with `gpu` enabled).
+- Only warning emitted across builds was the pre-existing `examples/sheets.rs` `unused_mut` warning.
+
+### Geometry decisions & justifications
+- **Bar text baseline (`BAR_TEXT_Y = 7.5`)**: `cosmic-text` uses `line_height = 13.0 * 1.35 = 17.55`, so `(32.0 - 17.55) / 2.0 = 7.225`. Nudging down to `7.5` puts the rendered cap/x-height center on `16.0` logical px (pixel-measured in proofs: `Files`/`Window`/`‹` = `16.0`, clock = `15.75`).
+- **Right cluster spacing & hitboxes**: Clock right edge is anchored to `width - 16.0` (symmetric with left pad `16.0`, extra 12px box headroom on the left of `align_right` text so glyphs never shift right). Tray icons are `18×18` at `y = 7.0` on a `28px` pitch with `26px`-wide hitboxes (`2px` gap between adjacent hitboxes and before the clock hitbox). Owned Control Center (`18×18`) sits at the left end of the cluster with `BAR_CC_TRAY_GAP = 6.0` extra spacing before the tray group (`16px` visual gap vs `10px` inside tray), or `14px` left of the clock when the tray is empty.
+- **Overflow budget**: `max_slots = min(width_slots, BAR_MAX_TRAY_SLOTS (8))`. When `tray.len() > max_slots`, the leftmost slot inside the same budget becomes `BarHit::TrayOverflow` (preserving `BAR_MIN_CENTER_GAP = 24.0` so menus and cluster never collide even at narrow widths). No chevron or checkmark SVGs exist in `shell-renderer/assets/icons-owned/`, so glyphs (`‹`, `›`, `✓`, `⌃`, `⌄`) are rendered as text.
+- **Glass ladder**: Kept exact locked alphas (`0.40` scrim / `0.58` tinted / `0.96` solid, no blur on `Solid`; menus at locked `0.88` panel glass, no blur when `solid = true`). No alpha deviations from the locks.
+- **Menu outer margins & submenu anchor**: `menu_panel` reserves `MENU_RIM = 1.0` on all sides and `MENU_SHADOW_Y = 6.0` below so rim/shadow never clip; `blur_regions` covers only the glass panel inset 1px. `menu_with_submenu` places the child panel to the **LEFT** of the parent with `MENU_SUBMENU_GAP = 4.0`, row top-aligned to `parent_row.y - MENU_PAD`, shifting both panels down together if the child would rise above `MENU_RIM`.
+
+### Proof renders (`fleet-logs/proofs-phase2/`, 728 KB total)
+- `bar-modes-1920@2x.png` (3840×352, 154 KB) — scrim 0.40, tinted 0.58, solid 0.96 stacked
+- `bar-scrim-1920@2x.png` (3840×64, 34 KB)
+- `bar-tinted-1920@2x.png` (3840×64, 29 KB)
+- `bar-solid-1920@2x.png` (3840×64, 15 KB)
+- `bar-states-1920@2x.png` (3840×64, 39 KB) — hover pill (`Window`), open pill + attention dot (`audio`), passive opacity `0.55`, pre-seeded synthetic pixmap icon (`discord-pix`), overflow chevron (`‹` with 12 tray items)
+- `bar-empty-tray-1280@2x.png` (2560×64, 26 KB) — honest empty tray (Control Center + clock only)
+- `tray-menu-submenu@2x.png` (1520×720, 194 KB) — header + subtitle, check, radio, separator, icon, disabled, shortcut, submenu flyout open left
+- `app-menu@2x.png` (1280×360, 103 KB) — anchored under `Files`
+- `window-menu@2x.png` (1280×416, 118 KB) — anchored under `Window`
+
+### Visual critique & iteration
+After rendering the first pass, I visually inspected every PNG and measured pixel coordinates directly, finding and fixing 4 concrete issues before re-rendering:
+1. **Menu top 6px shadow bleed seam**: Placing the `0.28` black shadow quad at `panel.y + 6.0` under `0.88` translucent glass made the top 6px of every menu noticeably lighter (`rgb(43,49,56)`) than the rest (`rgb(40,45,51)`). Fixed by starting the shadow at `panel.y` with height `panel.h + MENU_SHADOW_Y` — uniform interior glass, clean 6px shadow extension below.
+2. **Menu bar mid-height light-falloff step**: A single `BAR_H * 0.5` white `0.03` quad produced a visible sharp seam at `y = 16` logical px (`rgb(63,81,104)` -> `rgb(59,75,101)`). Replaced with 6 overlapping 4px-stepped bands of `0.005` white fading smoothly from `y = 0` to `y = 24` (~`0.03` peak, zero seam).
+3. **Long disabled menu label crowding the right edge**: `HDMI Audio (Disconnected)` ran within `~0.5px` of the right panel edge under Noto Sans fallback (wider than Geist). Added a `1.12x` headroom multiplier and extra right padding in `measure_panel_width`.
+4. **Submenu chevron alignment**: Pixel measurement showed `›` on `Audio Profiles` centered `1.5px` low (`240.5` vs label `239.0` and icon `238.75`). Nudged `y + ROW_TEXT_Y - 2.0` so it aligns cleanly.
+
+Verified the second-pass PNGs visually: all four issues are resolved.
+
+### Open risks & items for Brayan / coordinator
+- **Fonts**: VM lacks Geist and Maple Mono (fell back to Noto Sans / Noto Sans Mono); final baseline/width polish should be re-checked once rendered on matcha with real Geist.
+- **No owned chevron / checkmark SVGs**: `assets/icons-owned/` has no chevron or checkmark icon, so overflow, submenu chevrons, scroll indicators, and checkmarks currently use Unicode text glyphs. Flagging in case Brayan wants dedicated owned SVGs later.
+- **No ellipsis truncation yet**: `TextItem` uses `Wrap::None`, so menu labels wider than `MENU_MAX_W (360px)` rely on bounds/clipping rather than `…` truncation until truncation lands in `text.rs`.
+- **`BAR_MAX_TRAY_SLOTS = 8` cap**: Enforces airy Tahoe spacing even on 2560px displays; coordinator/Brayan can tune the constant if more visible tray icons are desired on ultrawide monitors.
+- **GPU visual diff on llvmpipe**: `--features gpu` built and passed its cache/adapter test (`40/40`), and `IconInstance` opacity parity matches the CPU formula exactly, though the proof PNGs themselves were rendered via the CPU path (`--proof-menubar`).
+- **Control Center icon contrast**: Existing `control-center.svg` uses a dark squircle plate; still fine on the `0.40`/`0.58`/`0.96` bar scrims, though a lighter symbolic variant could be worth considering if a transparent/light bar mode returns.
+EXIT:0

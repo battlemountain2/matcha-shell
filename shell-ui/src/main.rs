@@ -4,8 +4,9 @@
 //! Panels (mutually exclusive, daemon-owned): matcha-launcher,
 //! matcha-clipboard, matcha-control-center, matcha-notifications,
 //! matcha-settings, matcha-wallpaper, matcha-lock, matcha-app-grid,
-//! matcha-overview. Each is an Overlay layer surface created on show
-//! and destroyed on hide, exclusive keyboard, anchored to all edges
+//! matcha-overview. Plus matcha-menu overlay for tray/app/window/overflow
+//! menus and click-through tray tooltips. Each is an Overlay layer
+//! surface created on show and destroyed on hide, anchored to all edges
 //! as a transparent catcher so outside-click dismisses; only the
 //! visible panel rect is drawn/blurred.
 //! Presentation is wgpu swapchain directly on each layer surface
@@ -23,17 +24,29 @@ mod panels;
 use matcha_launcher::desktop::{scan_apps, DesktopApp};
 use matcha_launcher::{fuzzy_score, IconRef};
 use matcha_render::icons::IconCache;
+use matcha_render::menu::{tooltip_pill, MenuHit};
 use matcha_render::scene::*;
 use matcha_render::text::TextEngine;
 use matcha_render::gpu::{GpuRenderer, PresentOutcome, PresentTarget};
-use matcha_render::{cpu, Surface};
+use matcha_render::{cpu, Rect, Surface};
 use matcha_launcher_extras::grid::{AppEntry, AppGrid, GridEffect, GridKey};
 use matcha_launcher_extras::modk::{ActionContext, ActionsMenu, HintState, MenuEffect, MenuKey, Page as ModkPage};
 use matcha_launcher_extras::rows::Today;
 use matcha_settings_ui::lock::LockScreen;
 use matcha_settings_ui::model::SettingsWindow;
 use matcha_settings_ui::wallpaper::{self as wp_catalog, Picker};
+use matcha_shell_ui::menubar::{
+    adapt_bar_tray, axis_to_sni_delta, bar_glass_base_from_config, build_app_menu,
+    build_bar_content, build_overflow_menu, build_window_menu, default_icon_roots,
+    effective_bar_glass, hit_test, menu_max_rows_for_output, menu_subtitle_for_item,
+    overflow_items, route_bar_click, route_menu_press, scroll_menu_view_with_limit,
+    should_send_input_region, tooltip_for_item, union_damage_rect, BarAction, BarWidthCache,
+    LocalAction, MenuNavEffect, MenuNavKey, MenuPressEffect, MenuSource, MenuState,
+    PendingMenuState, TrayIconTracker, WindowMenuEntry, WindowTargetId, BTN_LEFT, BTN_MIDDLE,
+    BTN_RIGHT, MENU_EDGE_PAD, MENU_TOP_Y, TOOLTIP_DWELL,
+};
 use matcha_shell_ui::{aggregate_windows, app_id_matches, Panel, ShellState, WindowInfo, WindowSource};
+use matcha_tray::{ClickKind, TrayCommand, TrayEvent, TrayHandle, TrayItem};
 use smithay_client_toolkit::foreign_toplevel_list::{
     ForeignToplevelList, ForeignToplevelListHandler,
 };
@@ -78,7 +91,7 @@ use wayland_client::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind { Bar, Dock, Panel(Panel) }
+enum Kind { Bar, Dock, Panel(Panel), Menu }
 impl Kind {
     fn panel(self) -> Option<Panel> {
         match self { Kind::Panel(p) => Some(p), _ => None }
@@ -99,8 +112,11 @@ struct Surf {
     /// wl frame callback pacing: true while a frame is in flight.
     frame_pending: bool,
     last_present: Instant,
-    /// Last input regions sent (quantized), resent only on change.
-    input_sent: Vec<(i32, i32, i32, i32)>,
+    /// Last input regions sent (quantized). `None` means nothing has been
+    /// committed yet, so even an explicitly empty region (tooltip) is sent.
+    input_sent: Option<Vec<(i32, i32, i32, i32)>>,
+    /// Previous SHM content damage bounds `(x0, y0, x1, y1)` in buffer px.
+    prev_damage: Option<(i32, i32, i32, i32)>,
     /// Reused CPU-fallback render buffer, no per-frame allocation.
     img: cpu::Image,
 }
@@ -159,6 +175,30 @@ struct App {
     icon_paths: HashMap<String, PathBuf>,
     /// Launcher rows/favorites cache keyed by query.
     rows_cache: Option<(String, Vec<LauncherRow>, Vec<(String, PathBuf)>)>,
+    // System tray + menu bar + overlay menus.
+    tray: TrayHandle,
+    tray_items: Vec<TrayItem>,
+    tray_ready: Option<bool>,
+    tray_unavailable: Option<String>,
+    next_request_id: u64,
+    bar_glass_base: BarGlass,
+    bar_glass: BarGlass,
+    bar_tray: Vec<BarTrayItem>,
+    bar_state: BarState,
+    bar_hits: Vec<(Rect, BarHit)>,
+    bar_widths: BarWidthCache,
+    bar_scale: f32,
+    menu_scale: f32,
+    tray_roots: Vec<PathBuf>,
+    tray_icons: TrayIconTracker,
+    menu: Option<MenuState>,
+    pending_menu: PendingMenuState,
+    menu_hits: Vec<(Rect, MenuHit)>,
+    menu_surface_is_tooltip: bool,
+    menu_captured_handles: HashMap<WindowTargetId, (ObjectId, zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1)>,
+    next_window_token: u64,
+    tooltip_hover: Option<(String, Rect, Instant)>,
+    tooltip_shown: Option<(String, Rect, String, Option<String>)>,
 }
 
 fn icon_path(icon: &IconRef, name: &str) -> PathBuf {
@@ -461,11 +501,66 @@ fn favorites(apps: &[DesktopApp], icon_paths: &HashMap<String, PathBuf>) -> Vec<
 impl App {
     fn scene_for(&mut self, kind: Kind, width: u32, height: u32) -> Surface {
         match kind {
-            Kind::Bar => menu_bar_live(width as f32, false, self.solid,
-                                       &self.focused_app, &self.clock),
+            Kind::Bar => {
+                let tray = self.bar_tray.clone();
+                let content = build_bar_content(
+                    &self.focused_app,
+                    &self.clock,
+                    tray,
+                    &mut self.text,
+                    &mut self.bar_widths,
+                    self.bar_scale,
+                );
+                let (surf, hits) = menu_bar_layout(width as f32, self.bar_glass, &content, &self.bar_state);
+                self.bar_hits = hits;
+                surf
+            }
             Kind::Dock => dock(&self.dock_apps, self.state.dock_pointer,
                                self.state.dock_visible, false, self.solid),
             Kind::Panel(panel) => self.panel_scene(panel, width as f32, height as f32),
+            Kind::Menu => self.menu_scene(width as f32, height as f32),
+        }
+    }
+
+    fn menu_scene(&mut self, surf_w: f32, surf_h: f32) -> Surface {
+        if let Some(menu) = &self.menu {
+            let (surf, hits, _) = menu.compose(surf_w, surf_h, self.solid);
+            self.menu_hits = hits;
+            return surf;
+        }
+        self.menu_hits.clear();
+        if self.pending_menu.is_pending() {
+            // Transparent interactive catcher while OpenMenu is in flight:
+            // intercepts outside clicks and pairs with exclusive keyboard Esc.
+            return Surface {
+                logical_size: (surf_w, surf_h),
+                input_regions: vec![Rect::new(0.0, 0.0, surf_w, surf_h)],
+                exclusive_zone: -1,
+                ..Default::default()
+            };
+        }
+        if let Some((_, anchor, title, body)) = &self.tooltip_shown {
+            let mut pill = tooltip_pill(title, body.as_deref(), self.solid);
+            let pw = pill.logical_size.0;
+            let desired_x = anchor.x + (anchor.w - pw) * 0.5;
+            let max_x = (surf_w - pw - MENU_EDGE_PAD).max(MENU_EDGE_PAD);
+            let dx = desired_x.clamp(MENU_EDGE_PAD, max_x);
+            let dy = MENU_TOP_Y.min((surf_h - pill.logical_size.1 - MENU_EDGE_PAD).max(BAR_H));
+            pill.offset(dx, dy);
+            return Surface {
+                logical_size: (surf_w, surf_h),
+                quads: pill.quads,
+                texts: pill.texts,
+                icons: pill.icons,
+                blur_regions: pill.blur_regions,
+                input_regions: Vec::new(), // click-through tooltip
+                exclusive_zone: -1,
+            };
+        }
+        Surface {
+            logical_size: (surf_w, surf_h),
+            exclusive_zone: -1,
+            ..Default::default()
         }
     }
 
@@ -562,6 +657,7 @@ impl App {
             Kind::Bar => ("matcha-bar", Layer::Top),
             Kind::Dock => ("matcha-dock", Layer::Top),
             Kind::Panel(panel) => (panel.namespace(), Layer::Overlay),
+            Kind::Menu => ("matcha-menu", Layer::Overlay),
         };
         let ls = self.layer_shell.create_layer_surface(qh, surface, layer, Some(ns), None);
         let (w, h) = match kind {
@@ -584,6 +680,19 @@ impl App {
                 ls.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
                 ls.set_exclusive_zone(-1);
                 ls.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+                (0, 0)
+            }
+            Kind::Menu => {
+                // Overlay catcher for menus (exclusive keyboard, click-outside
+                // dismiss) or click-through tray tooltip (no keyboard grab).
+                ls.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+                ls.set_exclusive_zone(-1);
+                let kb = if self.menu.is_some() || self.pending_menu.is_pending() {
+                    KeyboardInteractivity::Exclusive
+                } else {
+                    KeyboardInteractivity::None
+                };
+                ls.set_keyboard_interactivity(kb);
                 (0, 0)
             }
         };
@@ -629,7 +738,8 @@ impl App {
                                   configured: false, dirty: true, scale: 1,
                                   frame_pending: false,
                                   last_present: Instant::now() - Duration::from_secs(1),
-                                  input_sent: Vec::new(),
+                                  input_sent: None,
+                                  prev_damage: None,
                                   img: cpu::Image { w: 0, h: 0, rgba: Vec::new() } });
         self.prewarm(kind);
     }
@@ -638,12 +748,467 @@ impl App {
         let want = self.state.panel;
         self.surfaces.retain(|s| s.kind.panel().is_none() || s.kind.panel() == Some(want));
         if want != Panel::None {
+            self.close_menu(qh);
             self.on_panel_show(want);
             self.make_surface(qh, Kind::Panel(want));
         } else {
             self.modk = None;
         }
         self.mark_panel_dirty();
+    }
+
+    fn sync_menu_surface(&mut self, qh: &QueueHandle<Self>) {
+        let want_menu = self.menu.is_some() || self.pending_menu.is_pending();
+        let want_tooltip = !want_menu && self.tooltip_shown.is_some();
+        if !want_menu && !want_tooltip {
+            self.surfaces.retain(|s| s.kind != Kind::Menu);
+            self.menu_hits.clear();
+            self.menu_surface_is_tooltip = false;
+            return;
+        }
+        let is_tooltip = want_tooltip;
+        let has_surface = self.surfaces.iter().any(|s| s.kind == Kind::Menu);
+        if has_surface && self.menu_surface_is_tooltip != is_tooltip {
+            // Recreate surface when switching between click-through tooltip
+            // (KeyboardInteractivity::None) and interactive menu (Exclusive).
+            self.surfaces.retain(|s| s.kind != Kind::Menu);
+        }
+        self.menu_surface_is_tooltip = is_tooltip;
+        if !self.surfaces.iter().any(|s| s.kind == Kind::Menu) {
+            self.make_surface(qh, Kind::Menu);
+        }
+        self.mark_dirty(Kind::Menu);
+    }
+
+    fn alloc_request_id(&mut self) -> u64 {
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        self.next_request_id
+    }
+
+    fn alloc_window_token(&mut self) -> WindowTargetId {
+        self.next_window_token = self.next_window_token.wrapping_add(1).max(1);
+        WindowTargetId(self.next_window_token)
+    }
+
+    fn dismiss_tooltip(&mut self, qh: &QueueHandle<Self>) {
+        self.tooltip_hover = None;
+        if self.tooltip_shown.take().is_some()
+            && self.menu.is_none()
+            && !self.pending_menu.is_pending()
+        {
+            self.sync_menu_surface(qh);
+        }
+    }
+
+    fn close_menu(&mut self, qh: &QueueHandle<Self>) {
+        if let Some(mut prev) = self.menu.take() {
+            prev.cancel_pending_submenu();
+            if let MenuSource::Tray { request_id, .. } = prev.source {
+                let _ = self.tray.send(TrayCommand::CloseMenu { request_id });
+            }
+        }
+        if let Some((req_id, _, _)) = self.pending_menu.cancel() {
+            let _ = self.tray.send(TrayCommand::CloseMenu { request_id: req_id });
+        }
+        self.menu_captured_handles.clear();
+        if self.bar_state.open.take().is_some() {
+            self.mark_dirty(Kind::Bar);
+        }
+        self.sync_menu_surface(qh);
+    }
+
+    fn open_menu_state(&mut self, state: MenuState, qh: &QueueHandle<Self>) {
+        // Close any previous menu first (sending CloseMenu for tray source).
+        if let Some(mut prev) = self.menu.take() {
+            prev.cancel_pending_submenu();
+            if let MenuSource::Tray { request_id, .. } = prev.source {
+                let _ = self.tray.send(TrayCommand::CloseMenu { request_id });
+            }
+        }
+        if !matches!(state.source, MenuSource::Tray { .. }) {
+            if let Some((req_id, _, _)) = self.pending_menu.cancel() {
+                let _ = self.tray.send(TrayCommand::CloseMenu { request_id: req_id });
+            }
+        }
+        self.tooltip_hover = None;
+        self.tooltip_shown = None;
+        self.bar_state.open = Some(state.open_hit.clone());
+        self.menu = Some(state);
+        self.mark_dirty(Kind::Bar);
+        self.sync_menu_surface(qh);
+        self.prewarm(Kind::Menu);
+    }
+
+    fn request_tray_menu(&mut self, key: String, anchor: Rect, qh: &QueueHandle<Self>) {
+        self.dismiss_tooltip(qh);
+        self.menu_captured_handles.clear();
+        if let Some(mut prev) = self.menu.take() {
+            prev.cancel_pending_submenu();
+            if let MenuSource::Tray { request_id, .. } = prev.source {
+                let _ = self.tray.send(TrayCommand::CloseMenu { request_id });
+            }
+        }
+        if let Some((old_id, _, _)) = self.pending_menu.cancel() {
+            let _ = self.tray.send(TrayCommand::CloseMenu { request_id: old_id });
+        }
+        let req_id = self.alloc_request_id();
+        self.pending_menu.start(req_id, key.clone(), anchor);
+        self.bar_state.open = Some(BarHit::Tray(key.clone()));
+        if !self.tray.send(TrayCommand::OpenMenu { request_id: req_id, key }) {
+            // Worker rejected/exited: clear highlight and pending state immediately.
+            self.pending_menu.cancel();
+            self.bar_state.open = None;
+        }
+        self.mark_dirty(Kind::Bar);
+        self.sync_menu_surface(qh);
+    }
+
+    fn focused_wlr_handle_entry(
+        &self,
+    ) -> Option<(ObjectId, zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1)> {
+        if self.window_source != WindowSource::WlrForeignToplevel {
+            return None;
+        }
+        self.wlr_handles
+            .iter()
+            .find(|(_, (_, info))| info.activated)
+            .map(|(id, (h, _))| (id.clone(), h.clone()))
+    }
+
+    fn open_local_bar_menu(&mut self, hit: BarHit, anchor: Rect, qh: &QueueHandle<Self>) {
+        if self.bar_state.open.as_ref() == Some(&hit) && self.menu.is_some() {
+            self.close_menu(qh);
+            return;
+        }
+        self.menu_captured_handles.clear();
+        let focused_target = if let Some((obj_id, handle)) = self.focused_wlr_handle_entry() {
+            let tok = self.alloc_window_token();
+            self.menu_captured_handles.insert(tok, (obj_id, handle));
+            Some(tok)
+        } else {
+            None
+        };
+        let state = match &hit {
+            BarHit::AppMenu => {
+                let (view, actions) = build_app_menu(&self.focused_app, focused_target);
+                MenuState::local(MenuSource::App, view, actions, anchor, hit)
+            }
+            BarHit::Menu(0) => {
+                let entries: Vec<WindowMenuEntry> = if self.window_source == WindowSource::WlrForeignToplevel {
+                    let snapshot: Vec<_> = self
+                        .wlr_handles
+                        .iter()
+                        .map(|(obj_id, (handle, info))| {
+                            (obj_id.clone(), handle.clone(), info.clone())
+                        })
+                        .collect();
+                    snapshot
+                        .into_iter()
+                        .map(|(obj_id, handle, info)| {
+                            let tok = self.alloc_window_token();
+                            self.menu_captured_handles.insert(tok, (obj_id, handle));
+                            WindowMenuEntry {
+                                target: Some(tok),
+                                title: info.title,
+                                app_id: info.app_id,
+                                activated: info.activated,
+                                can_activate: true,
+                            }
+                        })
+                        .collect()
+                } else {
+                    // ext-foreign-toplevel-list and /proc cannot activate windows.
+                    self.windows
+                        .iter()
+                        .map(|info| WindowMenuEntry {
+                            target: None,
+                            title: info.title.clone(),
+                            app_id: info.app_id.clone(),
+                            activated: info.activated,
+                            can_activate: false,
+                        })
+                        .collect()
+                };
+                let (view, actions) = build_window_menu(&entries, focused_target);
+                MenuState::local(MenuSource::Window, view, actions, anchor, hit)
+            }
+            BarHit::TrayOverflow => {
+                let hidden = overflow_items(&self.tray_items, &self.bar_hits);
+                let (view, actions) = build_overflow_menu(
+                    &hidden,
+                    &self.tray_roots,
+                    &mut self.icons,
+                    &mut self.tray_icons,
+                    self.menu_scale,
+                );
+                MenuState::local(MenuSource::Overflow, view, actions, anchor, hit)
+            }
+            _ => return,
+        };
+        self.open_menu_state(state, qh);
+    }
+
+    fn handle_bar_action(&mut self, action: BarAction, anchor: Rect, qh: &QueueHandle<Self>) {
+        match action {
+            BarAction::None => {}
+            BarAction::OpenAppMenu => self.open_local_bar_menu(BarHit::AppMenu, anchor, qh),
+            BarAction::OpenWindowMenu => self.open_local_bar_menu(BarHit::Menu(0), anchor, qh),
+            BarAction::OpenOverflowMenu => self.open_local_bar_menu(BarHit::TrayOverflow, anchor, qh),
+            BarAction::OpenTrayMenu { key } => {
+                if self.bar_state.open.as_ref() == Some(&BarHit::Tray(key.clone())) && self.menu.is_some() {
+                    self.close_menu(qh);
+                } else {
+                    self.request_tray_menu(key, anchor, qh);
+                }
+            }
+            BarAction::ToggleControlCenter => {
+                self.close_menu(qh);
+                let _ = self.daemon(&["control-center", "toggle"]);
+            }
+            BarAction::ToggleNotifications => {
+                self.close_menu(qh);
+                let _ = self.daemon(&["notifications", "toggle"]);
+            }
+            BarAction::TrayClick { key, kind } => {
+                self.close_menu(qh);
+                let x = (anchor.x + anchor.w * 0.5).round() as i32;
+                let _ = self.tray.send(TrayCommand::Click { key, kind, x, y: 32 });
+            }
+        }
+    }
+
+    fn activate_menu_entry(&mut self, id: i32, timestamp: u32, qh: &QueueHandle<Self>) {
+        let Some(menu) = self.menu.as_ref() else { return };
+        match &menu.source {
+            MenuSource::Tray { key, request_id } => {
+                let (key, request_id) = (key.clone(), *request_id);
+                let _ = self.tray.send(TrayCommand::MenuEvent {
+                    request_id,
+                    key,
+                    id,
+                    timestamp,
+                });
+                self.close_menu(qh);
+            }
+            MenuSource::App | MenuSource::Window | MenuSource::Overflow => {
+                let local = menu.local_actions.get(&id).cloned();
+                let anchor = menu.anchor;
+                let captured = self.menu_captured_handles.clone();
+                self.close_menu(qh);
+                if let Some(action) = local {
+                    match action {
+                        LocalAction::OpenSettings => {
+                            let _ = self.daemon(&["settings", "show"]);
+                        }
+                        LocalAction::LockScreen => {
+                            let _ = self.daemon(&["lock"]);
+                        }
+                        LocalAction::CloseWindow(Some(tok)) => {
+                            if let Some((obj_id, handle)) = captured.get(&tok) {
+                                if self.wlr_handles.contains_key(obj_id) {
+                                    handle.close();
+                                }
+                            }
+                        }
+                        LocalAction::MinimizeWindow(Some(tok)) => {
+                            if let Some((obj_id, handle)) = captured.get(&tok) {
+                                if self.wlr_handles.contains_key(obj_id) {
+                                    handle.set_minimized();
+                                }
+                            }
+                        }
+                        LocalAction::ActivateWindow(tok) => {
+                            if let Some((obj_id, handle)) = captured.get(&tok) {
+                                if self.wlr_handles.contains_key(obj_id) {
+                                    if let Some(seat) = self.seat_state.seats().next() {
+                                        handle.activate(&seat);
+                                    }
+                                }
+                            }
+                        }
+                        LocalAction::CloseWindow(None) | LocalAction::MinimizeWindow(None) => {}
+                        LocalAction::OverflowItemClick(key) => {
+                            let item_is_menu = self
+                                .tray_items
+                                .iter()
+                                .find(|it| it.key == key)
+                                .map(|it| it.item_is_menu)
+                                .unwrap_or(false);
+                            let act = route_bar_click(&BarHit::Tray(key), BTN_LEFT, item_is_menu);
+                            self.handle_bar_action(act, anchor, qh);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_tray(&mut self, qh: &QueueHandle<Self>) {
+        while let Some(ev) = self.tray.try_recv() {
+            match ev {
+                TrayEvent::Items(items) => {
+                    self.tray_items = items;
+                    self.bar_tray = adapt_bar_tray(
+                        &self.tray_items,
+                        &self.tray_roots,
+                        &mut self.icons,
+                        &mut self.tray_icons,
+                        self.bar_scale,
+                    );
+                    let open_gone = self.menu.as_ref().is_some_and(|m| match &m.source {
+                        MenuSource::Tray { key, .. } => {
+                            !self.tray_items.iter().any(|it| &it.key == key)
+                        }
+                        _ => false,
+                    });
+                    if open_gone {
+                        self.close_menu(qh);
+                    }
+                    if self.pending_menu.active.as_ref().is_some_and(|(_, k, _)| {
+                        !self.tray_items.iter().any(|it| &it.key == k)
+                    }) {
+                        self.pending_menu.cancel();
+                        if self.menu.is_none() && self.bar_state.open.take().is_some() {
+                            self.mark_dirty(Kind::Bar);
+                        }
+                        self.sync_menu_surface(qh);
+                    }
+                    if self.tooltip_hover.as_ref().is_some_and(|(k, _, _)| {
+                        !self.tray_items.iter().any(|it| &it.key == k)
+                    }) {
+                        self.tooltip_hover = None;
+                    }
+                    if self.tooltip_shown.as_ref().is_some_and(|(k, _, _, _)| {
+                        !self.tray_items.iter().any(|it| &it.key == k)
+                    }) {
+                        self.dismiss_tooltip(qh);
+                    }
+                    self.prewarm(Kind::Bar);
+                    self.mark_dirty(Kind::Bar);
+                }
+                TrayEvent::Ready { watcher } => {
+                    eprintln!("matcha-shell-ui: tray ready (watcher={watcher})");
+                    self.tray_ready = Some(watcher);
+                    self.tray_unavailable = None;
+                    self.mark_dirty(Kind::Bar);
+                }
+                TrayEvent::Unavailable(reason) => {
+                    eprintln!("matcha-shell-ui: tray unavailable: {reason}");
+                    self.tray_ready = None;
+                    self.tray_unavailable = Some(reason);
+                    self.mark_dirty(Kind::Bar);
+                }
+                TrayEvent::MenuOpened { request_id, key, root } => {
+                    let Some((_, _, anchor)) = self.pending_menu.take_matching(request_id, &key) else {
+                        continue; // stale or cancelled request_id
+                    };
+                    let (title, subtitle, icon_theme_path) = self
+                        .tray_items
+                        .iter()
+                        .find(|it| it.key == key)
+                        .map(|it| {
+                            (
+                                Some(it.label().to_string()),
+                                menu_subtitle_for_item(it),
+                                it.icon_theme_path.clone(),
+                            )
+                        })
+                        .unwrap_or((None, None, String::new()));
+                    let state = MenuState::tray(
+                        key,
+                        request_id,
+                        title,
+                        subtitle,
+                        icon_theme_path,
+                        root,
+                        anchor,
+                        &self.tray_roots,
+                        &mut self.icons,
+                        &mut self.tray_icons,
+                        self.menu_scale,
+                    );
+                    self.open_menu_state(state, qh);
+                }
+                TrayEvent::MenuUpdated { request_id, key, root } => {
+                    let matches = self.menu.as_ref().is_some_and(|m| match &m.source {
+                        MenuSource::Tray {
+                            key: mk,
+                            request_id: mr,
+                        } => *mr == request_id && mk == &key,
+                        _ => false,
+                    });
+                    if !matches {
+                        continue; // stale request_id
+                    }
+                    if let Some(menu) = &mut self.menu {
+                        menu.refresh_tray(
+                            root,
+                            &self.tray_roots,
+                            &mut self.icons,
+                            &mut self.tray_icons,
+                            self.menu_scale,
+                        );
+                    }
+                    self.prewarm(Kind::Menu);
+                    self.mark_dirty(Kind::Menu);
+                }
+                TrayEvent::MenuInvalidated { request_id } => {
+                    let pending_match = self.pending_menu.take_matching_id(request_id).is_some();
+                    let open_match = self.menu.as_ref().is_some_and(|m| match &m.source {
+                        MenuSource::Tray { request_id: mr, .. } => *mr == request_id,
+                        _ => false,
+                    });
+                    if open_match {
+                        if let Some(mut prev) = self.menu.take() {
+                            prev.cancel_pending_submenu();
+                        }
+                    }
+                    if pending_match || open_match {
+                        self.menu_captured_handles.clear();
+                        if self.bar_state.open.take().is_some() {
+                            self.mark_dirty(Kind::Bar);
+                        }
+                        // Deliberately NO ContextMenu fallback on invalidation.
+                        self.sync_menu_surface(qh);
+                    }
+                }
+                TrayEvent::MenuFailed { request_id, key, reason } => {
+                    eprintln!("matcha-shell-ui: tray menu failed for {key} (req {request_id}): {reason}");
+                    let pending_anchor = self
+                        .pending_menu
+                        .take_matching(request_id, &key)
+                        .map(|(_, _, a)| a);
+                    let open_anchor = self.menu.as_ref().and_then(|m| match &m.source {
+                        MenuSource::Tray {
+                            key: mk,
+                            request_id: mr,
+                        } if *mr == request_id && mk == &key => Some(m.anchor),
+                        _ => None,
+                    });
+                    let Some(anchor) = pending_anchor.or(open_anchor) else {
+                        continue; // stale or cancelled request_id: no ContextMenu fallback
+                    };
+                    if open_anchor.is_some() {
+                        self.close_menu(qh);
+                    } else {
+                        if self.bar_state.open.take().is_some() {
+                            self.mark_dirty(Kind::Bar);
+                        }
+                        self.sync_menu_surface(qh);
+                    }
+                    let x = (anchor.x + anchor.w * 0.5).round() as i32;
+                    let _ = self.tray.send(TrayCommand::Click {
+                        key,
+                        kind: ClickKind::Context,
+                        x,
+                        y: 32,
+                    });
+                }
+                TrayEvent::Log(msg) => {
+                    eprintln!("matcha-shell-ui: {msg}");
+                }
+            }
+        }
     }
 
     /// Refresh panel data once on show, never per frame.
@@ -788,10 +1353,27 @@ impl App {
         }
     }
 
-    /// Timers only: clock, trash/dock refresh, subscribe reconnect.
+    /// Timers + tray event drain: clock, trash/dock refresh, subscribe
+    /// reconnect, nonblocking tray channel drain (<=100ms idle poll
+    /// latency), and tray tooltip 600ms hover dwell.
     /// Panel state arrives by subscribe event, never by polling.
     fn tick(&mut self, qh: &QueueHandle<Self>) {
+        self.drain_tray(qh);
         self.ensure_subscribe(qh);
+        if self.menu.is_none() && !self.pending_menu.is_pending() && self.tooltip_shown.is_none() {
+            if let Some((key, anchor, since)) = &self.tooltip_hover {
+                if since.elapsed() >= TOOLTIP_DWELL {
+                    let key = key.clone();
+                    let anchor = *anchor;
+                    if let Some(item) = self.tray_items.iter().find(|it| it.key == key) {
+                        if let Some((title, body)) = tooltip_for_item(item) {
+                            self.tooltip_shown = Some((key, anchor, title, body));
+                            self.sync_menu_surface(qh);
+                        }
+                    }
+                }
+            }
+        }
         if self.last_clock_check.elapsed() >= Duration::from_secs(1) {
             self.last_clock_check = Instant::now();
             let c = clock_string();
@@ -906,16 +1488,17 @@ impl App {
             }
             let surf = &mut self.surfaces[idx];
             let wl = surf.layer.wl_surface().clone();
-            // Input region resent only when it actually changes (quantized).
+            // Input region always sent on first commit (including explicitly
+            // empty tooltip region), then only when quantized rects change.
             let regions: Vec<(i32, i32, i32, i32)> = scene.input_regions.iter()
                 .map(|r| (r.x.round() as i32, r.y.round() as i32,
                           r.w.round() as i32, r.h.round() as i32)).collect();
-            if regions != surf.input_sent {
+            if should_send_input_region(&surf.input_sent, &regions) {
                 if let Ok(region) = Region::new(&self.compositor) {
                     for r in &regions { region.add(r.0, r.1, r.2, r.3); }
                     wl.set_input_region(Some(region.wl_region()));
+                    surf.input_sent = Some(regions);
                 }
-                surf.input_sent = regions;
             }
             let _ = surf.layer.set_buffer_scale(scale as u32);
             let (bw, bh) = scene.buffer_size(scale);
@@ -994,19 +1577,21 @@ impl App {
         }
         surf.img = img;
         let wl = surf.layer.wl_surface().clone();
-        // Input region resent only when it actually changes (quantized).
+        // Input region always sent on first commit (including explicitly
+        // empty tooltip region), then only when quantized rects change.
         let regions: Vec<(i32, i32, i32, i32)> = scene.input_regions.iter()
             .map(|r| (r.x.round() as i32, r.y.round() as i32,
                       r.w.round() as i32, r.h.round() as i32)).collect();
-        if regions != surf.input_sent {
+        if should_send_input_region(&surf.input_sent, &regions) {
             if let Ok(region) = Region::new(&self.compositor) {
                 for r in &regions { region.add(r.0, r.1, r.2, r.3); }
                 wl.set_input_region(Some(region.wl_region()));
+                surf.input_sent = Some(regions);
             }
-            surf.input_sent = regions;
         }
         let _ = surf.layer.set_buffer_scale(scale as u32);
-        // Damage = bounding box of drawn content, not always full buffer.
+        // Damage = union of previous and current drawn content bounds so
+        // closing a flyout or shrinking a menu never leaves stale pixels.
         let (mut dx0, mut dy0, mut dx1, mut dy1) = (bw, bh, 0i32, 0i32);
         let mut grow = |x: f32, y: f32, w: f32, h: f32| {
             dx0 = dx0.min((x * scale).floor() as i32);
@@ -1017,12 +1602,10 @@ impl App {
         for q in &scene.quads { grow(q.rect.x, q.rect.y, q.rect.w, q.rect.h); }
         for i in &scene.icons { grow(i.rect.x, i.rect.y, i.rect.w, i.rect.h); }
         for tx in &scene.texts { grow(tx.x, tx.y, tx.w, tx.size * 1.6); }
-        if dx1 > dx0 && dy1 > dy0 {
-            wl.damage_buffer(dx0.max(0), dy0.max(0),
-                             (dx1 - dx0).min(bw), (dy1 - dy0).min(bh));
-        } else {
-            wl.damage_buffer(0, 0, bw, bh);
-        }
+        let curr = (dx1 > dx0 && dy1 > dy0).then_some((dx0, dy0, dx1, dy1));
+        let (ux, uy, uw, uh) = union_damage_rect(surf.prev_damage, curr, bw, bh);
+        surf.prev_damage = curr;
+        wl.damage_buffer(ux, uy, uw, uh);
         wl.frame(qh, wl.clone());
         if buffer.attach_to(&wl).is_ok() {
             surf.layer.commit();
@@ -1115,6 +1698,7 @@ impl App {
                     if c.id == "appearance.solid_background" {
                         self.settings_win.solid_background = !self.settings_win.solid_background;
                         self.solid = self.settings_win.solid_background;
+                        self.bar_glass = effective_bar_glass(self.bar_glass_base, self.solid);
                         for s in &mut self.surfaces { s.dirty = true; }
                     }
                 }
@@ -1272,8 +1856,39 @@ impl App {
 impl CompositorHandler for App {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>,
                             surface: &wl_surface::WlSurface, factor: i32) {
+        let mut bar_changed = false;
+        let mut menu_changed = false;
         for s in &mut self.surfaces {
-            if s.layer.wl_surface() == surface { s.scale = factor; s.dirty = true; }
+            if s.layer.wl_surface() == surface {
+                s.scale = factor;
+                s.dirty = true;
+                if s.kind == Kind::Bar {
+                    bar_changed = true;
+                } else if s.kind == Kind::Menu {
+                    menu_changed = true;
+                }
+            }
+        }
+        if bar_changed {
+            self.bar_scale = factor.max(1) as f32;
+            self.bar_tray = adapt_bar_tray(
+                &self.tray_items,
+                &self.tray_roots,
+                &mut self.icons,
+                &mut self.tray_icons,
+                self.bar_scale,
+            );
+        }
+        if menu_changed || bar_changed {
+            self.menu_scale = self.bar_scale.max(if menu_changed { factor.max(1) as f32 } else { 1.0 });
+            if let Some(menu) = &mut self.menu {
+                menu.reseed_icons(
+                    &self.tray_roots,
+                    &mut self.icons,
+                    &mut self.tray_icons,
+                    self.menu_scale,
+                );
+            }
         }
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>,
@@ -1300,7 +1915,32 @@ impl OutputHandler for App {
 
 impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        let closed_menu = self
+            .surfaces
+            .iter()
+            .any(|s| &s.layer == layer && s.kind == Kind::Menu);
         self.surfaces.retain(|s| &s.layer != layer);
+        if closed_menu && !self.menu_surface_is_tooltip {
+            // Compositor-initiated closure clears the logical menu session too.
+            if let Some(mut prev) = self.menu.take() {
+                prev.cancel_pending_submenu();
+                if let MenuSource::Tray { request_id, .. } = prev.source {
+                    let _ = self.tray.send(TrayCommand::CloseMenu { request_id });
+                }
+            }
+            if let Some((req_id, _, _)) = self.pending_menu.cancel() {
+                let _ = self.tray.send(TrayCommand::CloseMenu { request_id: req_id });
+            }
+            self.menu_hits.clear();
+            self.menu_captured_handles.clear();
+            self.menu_surface_is_tooltip = false;
+            if self.bar_state.open.take().is_some() {
+                self.mark_dirty(Kind::Bar);
+            }
+        } else if closed_menu {
+            self.tooltip_shown = None;
+            self.menu_surface_is_tooltip = false;
+        }
     }
     fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, layer: &LayerSurface,
                  configure: LayerSurfaceConfigure, _serial: u32) {
@@ -1347,6 +1987,84 @@ impl KeyboardHandler for App {
              _: &wl_surface::WlSurface, _: u32) {}
     fn press_key(&mut self, _: &Connection, qh: &QueueHandle<Self>,
                  _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        // Active bar/tray menu (or pending OpenMenu request) owns keyboard first.
+        if self.menu.is_none() && self.pending_menu.is_pending() {
+            if event.keysym == Keysym::Escape {
+                self.close_menu(qh);
+                self.draw_dirty(qh);
+            }
+            return;
+        }
+        if self.menu.is_some() {
+            let nav_key = match event.keysym {
+                Keysym::Up => Some(MenuNavKey::Up),
+                Keysym::Down => Some(MenuNavKey::Down),
+                Keysym::Left => Some(MenuNavKey::Left),
+                Keysym::Right => Some(MenuNavKey::Right),
+                Keysym::Return | Keysym::KP_Enter => Some(MenuNavKey::Enter),
+                Keysym::Escape => Some(MenuNavKey::Escape),
+                Keysym::Home => Some(MenuNavKey::Home),
+                Keysym::End => Some(MenuNavKey::End),
+                _ => None,
+            };
+            if let Some(key) = nav_key {
+                let menu_out_h = self
+                    .surfaces
+                    .iter()
+                    .find(|s| s.kind == Kind::Menu)
+                    .map(|s| s.height as f32)
+                    .unwrap_or(1080.0);
+                let effect = {
+                    let menu = self.menu.as_mut().unwrap();
+                    let active_view = if menu.child_focused {
+                        menu.child.as_ref().map(|(_, c)| c).unwrap_or(&menu.root)
+                    } else {
+                        &menu.root
+                    };
+                    let max_rows = menu_max_rows_for_output(active_view, menu_out_h);
+                    menu.handle_key_with_limit(key, max_rows)
+                };
+                match effect {
+                    MenuNavEffect::None => {}
+                    MenuNavEffect::Changed => self.mark_dirty(Kind::Menu),
+                    MenuNavEffect::OpenSubmenu { id, .. } => {
+                        let req = if let Some(menu) = &mut self.menu {
+                            let need = menu.open_submenu(
+                                id,
+                                key == MenuNavKey::Right,
+                                &self.tray_roots,
+                                &mut self.icons,
+                                &mut self.tray_icons,
+                                self.menu_scale,
+                            );
+                            if need {
+                                if let MenuSource::Tray { request_id, .. } = menu.source {
+                                    Some(request_id)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(request_id) = req {
+                            let _ = self.tray.send(TrayCommand::OpenSubmenu { request_id, id });
+                        }
+                        self.mark_dirty(Kind::Menu);
+                    }
+                    MenuNavEffect::Activate { id, .. } => {
+                        self.activate_menu_entry(id, event.time, qh);
+                    }
+                    MenuNavEffect::CloseMenu => {
+                        self.close_menu(qh);
+                    }
+                }
+                self.draw_dirty(qh);
+            }
+            return;
+        }
         // Mod+K toggles the actions menu (layered: Esc closes menu first).
         if self.mods.logo && event.keysym == Keysym::k {
             if self.modk.is_some() {
@@ -1580,6 +2298,93 @@ impl PointerHandler for App {
                             self.resize_dock();
                         }
                         self.mark_dirty(Kind::Dock);
+                    } else if kind == Kind::Bar {
+                        let hit = hit_test(&self.bar_hits, px, py).map(|(r, h)| (r, h.clone()));
+                        let new_hover = hit.as_ref().map(|(_, h)| h.clone());
+                        if new_hover != self.bar_state.hover {
+                            self.bar_state.hover = new_hover.clone();
+                            self.mark_dirty(Kind::Bar);
+                            match hit {
+                                Some((anchor, BarHit::Tray(key)))
+                                    if self.menu.is_none() && !self.pending_menu.is_pending() =>
+                                {
+                                    let same_shown = self
+                                        .tooltip_shown
+                                        .as_ref()
+                                        .is_some_and(|(k, _, _, _)| k == &key);
+                                    if !same_shown {
+                                        self.dismiss_tooltip(qh);
+                                        self.tooltip_hover = Some((key, anchor, Instant::now()));
+                                    }
+                                }
+                                _ => self.dismiss_tooltip(qh),
+                            }
+                        }
+                    } else if kind == Kind::Menu && self.menu.is_some() {
+                        let hit = hit_test(&self.menu_hits, px, py).map(|(_, h)| *h);
+                        let mut changed = false;
+                        let mut open_sub: Option<(i32, Option<u64>)> = None;
+                        if let Some(menu) = &mut self.menu {
+                            match hit {
+                                Some(MenuHit::Parent(id)) => {
+                                    let enabled = menu.is_entry_enabled(id, false);
+                                    let target = enabled.then_some(id);
+                                    if menu.root.hover != target || menu.child_focused {
+                                        menu.root.hover = target;
+                                        menu.child_focused = false;
+                                        changed = true;
+                                    }
+                                    if enabled && menu.is_submenu_entry(id) {
+                                        // Immediate submenu open on hover (documented policy):
+                                        // shows already-populated children right away and sends
+                                        // OpenSubmenu at most once per row per session.
+                                        let need = menu.open_submenu(
+                                            id,
+                                            false,
+                                            &self.tray_roots,
+                                            &mut self.icons,
+                                            &mut self.tray_icons,
+                                            self.menu_scale,
+                                        );
+                                        let req_id = if need {
+                                            if let MenuSource::Tray { request_id, .. } = menu.source {
+                                                Some(request_id)
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        open_sub = Some((id, req_id));
+                                        changed = true;
+                                    } else if menu.child.is_some() || menu.pending_submenu.is_some() {
+                                        menu.close_child();
+                                        changed = true;
+                                    }
+                                }
+                                Some(MenuHit::Child(id)) => {
+                                    if let Some((_, child)) = &mut menu.child {
+                                        let enabled = child
+                                            .entries
+                                            .iter()
+                                            .any(|e| e.id == id && e.enabled && !e.separator);
+                                        let target = enabled.then_some(id);
+                                        if child.hover != target || !menu.child_focused {
+                                            child.hover = target;
+                                            menu.child_focused = true;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        if let Some((id, Some(request_id))) = open_sub {
+                            let _ = self.tray.send(TrayCommand::OpenSubmenu { request_id, id });
+                        }
+                        if changed {
+                            self.mark_dirty(Kind::Menu);
+                        }
                     }
                 }
                 PointerEventKind::Leave { .. } => {
@@ -1587,32 +2392,100 @@ impl PointerHandler for App {
                         self.state.dock_pointer = None;
                         self.dock_hide_at = Some(Instant::now() + Duration::from_millis(700));
                         self.mark_dirty(Kind::Dock);
+                    } else if kind == Kind::Bar {
+                        if self.bar_state.hover.take().is_some() {
+                            self.mark_dirty(Kind::Bar);
+                        }
+                        self.dismiss_tooltip(qh);
                     }
                 }
-                PointerEventKind::Press { button, .. } if button == 0x110 || button == 0x111 => {
+                PointerEventKind::Press { button, time, .. }
+                    if button == BTN_LEFT || button == BTN_RIGHT || button == BTN_MIDDLE =>
+                {
                     if kind == Kind::Dock {
-                        if button == 0x111 {
+                        if button == BTN_RIGHT {
                             // Right-click dock: app grid entry point.
                             let _ = self.daemon(&["app-grid", "toggle"]);
                             continue;
                         }
-                        if let Some(i) = dock_hit(&self.dock_apps, px, py) {
-                            let action = self.dock_apps[i].action.clone();
-                            if action == "trash" {
-                                let _ = Command::new("xdg-open").arg("trash:///").spawn();
-                            } else {
-                                self.launch_app(&action);
+                        if button == BTN_LEFT {
+                            if let Some(i) = dock_hit(&self.dock_apps, px, py) {
+                                let action = self.dock_apps[i].action.clone();
+                                if action == "trash" {
+                                    let _ = Command::new("xdg-open").arg("trash:///").spawn();
+                                } else {
+                                    self.launch_app(&action);
+                                }
                             }
                         }
                     } else if kind == Kind::Bar {
-                        // Right cluster: clock -> notifications,
-                        // tray/control icons -> control center.
-                        if px > surf_w - 190.0 {
-                            let _ = self.daemon(&["notifications", "toggle"]);
-                        } else if px > surf_w - 330.0 {
-                            let _ = self.daemon(&["control-center", "toggle"]);
+                        self.dismiss_tooltip(qh);
+                        if let Some((anchor, hit)) =
+                            hit_test(&self.bar_hits, px, py).map(|(r, h)| (r, h.clone()))
+                        {
+                            let item_is_menu = match &hit {
+                                BarHit::Tray(k) => self
+                                    .tray_items
+                                    .iter()
+                                    .find(|it| &it.key == k)
+                                    .map(|it| it.item_is_menu)
+                                    .unwrap_or(false),
+                                _ => false,
+                            };
+                            let action = route_bar_click(&hit, button, item_is_menu);
+                            self.handle_bar_action(action, anchor, qh);
+                            return;
                         }
-                    } else if let Some(panel) = kind.panel() {
+                    } else if kind == Kind::Menu {
+                        if self.menu.is_none() {
+                            if self.pending_menu.is_pending() {
+                                self.close_menu(qh);
+                            }
+                            return;
+                        }
+                        let hit = hit_test(&self.menu_hits, px, py).map(|(_, h)| *h);
+                        let press_effect = route_menu_press(self.menu.as_ref().unwrap(), hit, button);
+                        match press_effect {
+                            MenuPressEffect::CloseMenu => {
+                                self.close_menu(qh);
+                                return;
+                            }
+                            MenuPressEffect::Ignore => {
+                                return;
+                            }
+                            MenuPressEffect::OpenSubmenu(id) => {
+                                let req = self.menu.as_mut().and_then(|m| {
+                                    let need = m.open_submenu(
+                                        id,
+                                        false,
+                                        &self.tray_roots,
+                                        &mut self.icons,
+                                        &mut self.tray_icons,
+                                        self.menu_scale,
+                                    );
+                                    if need {
+                                        if let MenuSource::Tray { request_id, .. } = m.source {
+                                            Some(request_id)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                });
+                                if let Some(request_id) = req {
+                                    let _ = self.tray.send(TrayCommand::OpenSubmenu { request_id, id });
+                                }
+                                self.mark_dirty(Kind::Menu);
+                                return;
+                            }
+                            MenuPressEffect::Activate { id, .. } => {
+                                self.activate_menu_entry(id, time, qh);
+                                return;
+                            }
+                        }
+                    } else if (button == BTN_LEFT || button == BTN_RIGHT) && kind.panel().is_some() {
+                        let panel = kind.panel().unwrap();
                         let (rx, ry, rw, rh) = panel.rect_in(surf_w, surf_h);
                         let inside = px >= rx && px < rx + rw && py >= ry && py < ry + rh;
                         if !inside {
@@ -1623,6 +2496,56 @@ impl PointerHandler for App {
                         let (lx, ly) = (px - rx, py - ry);
                         self.panel_click(panel, lx, ly, qh);
                         return;
+                    }
+                }
+                PointerEventKind::Axis { horizontal, vertical, .. } => {
+                    if kind == Kind::Bar {
+                        if let Some((_, BarHit::Tray(key))) =
+                            hit_test(&self.bar_hits, px, py).map(|(r, h)| (r, h.clone()))
+                        {
+                            let v = axis_to_sni_delta(vertical.discrete, vertical.value120, vertical.absolute);
+                            let h = axis_to_sni_delta(horizontal.discrete, horizontal.value120, horizontal.absolute);
+                            if v != 0 {
+                                let _ = self.tray.send(TrayCommand::Scroll {
+                                    key,
+                                    delta: v,
+                                    horizontal: false,
+                                });
+                            } else if h != 0 {
+                                let _ = self.tray.send(TrayCommand::Scroll {
+                                    key,
+                                    delta: h,
+                                    horizontal: true,
+                                });
+                            }
+                        }
+                    } else if kind == Kind::Menu && self.menu.is_some() {
+                        let v = axis_to_sni_delta(vertical.discrete, vertical.value120, vertical.absolute);
+                        if v != 0 {
+                            let rows = v.signum();
+                            let in_child = matches!(
+                                hit_test(&self.menu_hits, px, py).map(|(_, h)| *h),
+                                Some(MenuHit::Child(_))
+                            );
+                            let changed = if let Some(menu) = &mut self.menu {
+                                if in_child {
+                                    if let Some((_, child)) = &mut menu.child {
+                                        let max_rows = menu_max_rows_for_output(child, surf_h);
+                                        scroll_menu_view_with_limit(child, rows, max_rows)
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    let max_rows = menu_max_rows_for_output(&menu.root, surf_h);
+                                    scroll_menu_view_with_limit(&mut menu.root, rows, max_rows)
+                                }
+                            } else {
+                                false
+                            };
+                            if changed {
+                                self.mark_dirty(Kind::Menu);
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -1888,9 +2811,13 @@ fn main() {
     let apps = scan_apps(&app_dirs());
     let icon_paths: HashMap<String, PathBuf> = apps.iter()
         .map(|a| (a.id.clone(), icon_path(&a.icon, &a.name))).collect();
-    let solid = matcha_settings::config::Config::load(
+    let cfg = matcha_settings::config::Config::load_or_default(
         &matcha_settings::config::default_path())
-        .map(|c| c.solid_background).unwrap_or(false);
+        .unwrap_or_default();
+    let solid = cfg.solid_background;
+    let bar_glass_base = bar_glass_base_from_config(&cfg);
+    let bar_glass = effective_bar_glass(bar_glass_base, solid);
+    let tray = matcha_tray::spawn();
     // Compositor window truth: wlr stateful > ext list > /proc.
     let global_names: Vec<String> = globals.contents().clone_list().iter()
         .map(|g| g.interface.clone()).collect();
@@ -1954,6 +2881,29 @@ fn main() {
         dock_hide_at: None,
         icon_paths,
         rows_cache: None,
+        tray,
+        tray_items: Vec::new(),
+        tray_ready: None,
+        tray_unavailable: None,
+        next_request_id: 0,
+        bar_glass_base,
+        bar_glass,
+        bar_tray: Vec::new(),
+        bar_state: BarState::default(),
+        bar_hits: Vec::new(),
+        bar_widths: BarWidthCache::default(),
+        bar_scale: 1.0,
+        menu_scale: 1.0,
+        tray_roots: default_icon_roots(),
+        tray_icons: TrayIconTracker::default(),
+        menu: None,
+        pending_menu: PendingMenuState::default(),
+        menu_hits: Vec::new(),
+        menu_surface_is_tooltip: false,
+        menu_captured_handles: HashMap::new(),
+        next_window_token: 0,
+        tooltip_hover: None,
+        tooltip_shown: None,
     };
     println!("matcha-shell-ui: {} apps, dock {} items, fonts {}",
              app.apps.len(), app.dock_apps.len(), app.text.font_report().summary());
@@ -1972,7 +2922,15 @@ fn main() {
                     fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0,
                 });
             }
-            let timeout = if app.surfaces.iter().any(|s| s.dirty) { 4 } else { 100 };
+            // Poll at <=100ms when idle so nonblocking tray channel drains
+            // keep <=100ms tray latency without busy-spinning.
+            let mut timeout = if app.surfaces.iter().any(|s| s.dirty) { 4 } else { 100 };
+            if app.menu.is_none() && !app.pending_menu.is_pending() && app.tooltip_shown.is_none() {
+                if let Some((_, _, since)) = &app.tooltip_hover {
+                    let rem = TOOLTIP_DWELL.saturating_sub(since.elapsed()).as_millis() as i32;
+                    timeout = timeout.min(rem.max(1));
+                }
+            }
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as u64, timeout) };
             if rc > 0 && pfds[0].revents & libc::POLLIN != 0 {
                 let _ = guard.read();
@@ -1986,7 +2944,10 @@ fn main() {
         event_queue.dispatch_pending(&mut app).expect("dispatch");
         app.tick(&qh);
         app.draw_dirty(&qh);
-        if app.exit { break; }
+        if app.exit {
+            let _ = app.tray.send(TrayCommand::Shutdown);
+            break;
+        }
     }
 }
 
@@ -2157,6 +3118,231 @@ fn proof(dir: &std::path::Path) {
     d.offset(40.0, 40.0);
     bg.quads.extend(d.quads); bg.texts.extend(d.texts); bg.icons.extend(d.icons);
     write("proof-dock.png", &bg, 2.0, &mut icons, &mut text);
+
+    // Phase 3 live menubar + tray menu/submenu + app menu + tooltip proofs.
+    proof_menubar_live(dir, &mut icons, &mut text);
+}
+
+fn proof_menubar_live(dir: &std::path::Path, icons: &mut IconCache, text: &mut TextEngine) {
+    use matcha_tray::{MenuNode, Pixmap, Status, ToggleKind, TrayItem};
+    use std::sync::Arc;
+
+    let write_2x = |name: &str, scene: &Surface, icons: &mut IconCache, text: &mut TextEngine| {
+        for e in cpu::prewarm_surface(scene, 2.0, icons) {
+            eprintln!("icon: {e}");
+        }
+        let img = cpu::render(scene, 2.0, icons, text);
+        let path = dir.join(name);
+        img.write_png(&path).expect("write menubar proof");
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        println!("proof {} {}x{} ({:.1} KB)", path.display(), img.w, img.h, bytes as f64 / 1024.0);
+    };
+
+    let breeze_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../shell-renderer/assets/breeze-fixtures");
+    let breeze_str = breeze_dir.to_string_lossy().into_owned();
+
+    // Synthesize a crisp 36x36 ARGB32 tray pixmap (exercises SNI Pixmap -> IconCache seeding).
+    let side = 36u32;
+    let mut argb = vec![0u8; (side * side * 4) as usize];
+    for y in 0..side {
+        for x in 0..side {
+            let dx = x as f32 - (side as f32 - 1.0) * 0.5;
+            let dy = y as f32 - (side as f32 - 1.0) * 0.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= 13.5 {
+                let i = ((y * side + x) * 4) as usize;
+                let a = ((14.5 - dist).clamp(0.0, 1.0) * 255.0) as u8;
+                if dist <= 4.8 {
+                    argb[i..i + 4].copy_from_slice(&[a, 242, 239, 233]);
+                } else {
+                    argb[i..i + 4].copy_from_slice(&[a, 112, 136, 174]);
+                }
+            }
+        }
+    }
+    let mk_item = |key: &str, title: &str, status: Status, icon_name: &str| TrayItem {
+        key: key.into(),
+        bus_name: ":1.42".into(),
+        path: format!("/StatusNotifierItem/{key}"),
+        id: key.into(),
+        title: title.into(),
+        category: "ApplicationStatus".into(),
+        status,
+        icon_name: icon_name.into(),
+        icon_theme_path: breeze_str.clone(),
+        icon_pixmaps: Vec::new(),
+        attention_icon_name: String::new(),
+        attention_pixmaps: Vec::new(),
+        overlay_icon_name: String::new(),
+        overlay_pixmaps: Vec::new(),
+        tooltip: Default::default(),
+        menu_path: Some("/MenuBar".into()),
+        item_is_menu: false,
+        window_id: 0,
+    };
+
+    let mut pix_item = mk_item("discord-pix", "Discord", Status::Active, "");
+    pix_item.icon_pixmaps.push(Pixmap {
+        width: side,
+        height: side,
+        argb: Arc::from(argb),
+    });
+    pix_item.tooltip.title = "Discord".into();
+    pix_item.tooltip.text = "2 unread mentions in #matcha".into();
+
+    let mut audio_item = mk_item("audio", "Sound", Status::NeedsAttention, "audio-volume-high-symbolic");
+    audio_item.tooltip.title = "Sound".into();
+    audio_item.tooltip.text = "Output: Studio Monitors (68%)".into();
+
+    let mut tray_items = vec![
+        mk_item("battery", "Battery", Status::Active, "battery-100-symbolic"),
+        audio_item.clone(),
+        mk_item("network", "Network", Status::Passive, "network-wireless-connected-100-symbolic"),
+        pix_item,
+    ];
+    for i in 0..8 {
+        let icon = if i % 2 == 0 { "audio-volume-high-symbolic" } else { "battery-100-symbolic" };
+        let status = if i % 3 == 0 { Status::Passive } else { Status::Active };
+        tray_items.push(mk_item(&format!("extra-{i}"), &format!("Extra {i}"), status, icon));
+    }
+
+    let roots = default_icon_roots();
+    let mut tracker = TrayIconTracker::default();
+    let bar_tray = adapt_bar_tray(&tray_items, &roots, icons, &mut tracker, 2.0);
+    let mut width_cache = BarWidthCache::default();
+    let content = build_bar_content(
+        "Files",
+        "Thu Dec 24  10:12 PM",
+        bar_tray,
+        text,
+        &mut width_cache,
+        2.0,
+    );
+
+    // 1. proof-menubar-live.png: 1920x440 @ 2x desktop-width composite.
+    let (w, h) = (1920.0f32, 440.0f32);
+    let mut bg = Surface { logical_size: (w, h), ..Default::default() };
+    let bar_state = BarState {
+        hover: Some(BarHit::Menu(0)),
+        open: Some(BarHit::Tray("audio".into())),
+    };
+    let (bar, hits) = menu_bar_layout(w, BarGlass::Scrim, &content, &bar_state);
+    let audio_anchor = hits
+        .iter()
+        .find(|(_, hit)| *hit == BarHit::Tray("audio".into()))
+        .map(|(r, _)| *r)
+        .unwrap_or_else(|| Rect::new(w - 280.0, 4.0, 26.0, 24.0));
+
+    let mk_node = |id: i32, label: &str, enabled: bool, sep: bool, toggle: ToggleKind, state: i32, shortcut: &[&str], children: Vec<MenuNode>| MenuNode {
+        id,
+        label: label.into(),
+        enabled,
+        visible: true,
+        separator: sep,
+        icon_name: String::new(),
+        icon_data: Vec::new(),
+        toggle,
+        toggle_state: state,
+        shortcuts: shortcut.iter().map(|s| s.to_string()).collect(),
+        children_display: !children.is_empty(),
+        children,
+    };
+    let mut profiles = mk_node(
+        7,
+        "Audio Profiles",
+        true,
+        false,
+        ToggleKind::None,
+        -1,
+        &[],
+        vec![
+            mk_node(101, "High Fidelity (96 kHz)", true, false, ToggleKind::Checkmark, 1, &[], vec![]),
+            mk_node(102, "Balanced (48 kHz)", true, false, ToggleKind::Checkmark, 0, &[], vec![]),
+            mk_node(103, "Low Latency", true, false, ToggleKind::Checkmark, 0, &[], vec![]),
+        ],
+    );
+    profiles.icon_name = "audio-volume-high-symbolic".into();
+    let tree = mk_node(
+        0,
+        "",
+        true,
+        false,
+        ToggleKind::None,
+        -1,
+        &[],
+        vec![
+            mk_node(1, "Mute Output", true, false, ToggleKind::Checkmark, 0, &[], vec![]),
+            mk_node(2, "", false, true, ToggleKind::None, -1, &[], vec![]),
+            mk_node(3, "Studio Monitors", true, false, ToggleKind::Radio, 1, &[], vec![]),
+            mk_node(4, "Headphones", true, false, ToggleKind::Radio, 0, &[], vec![]),
+            mk_node(5, "HDMI Audio (Disconnected)", false, false, ToggleKind::None, -1, &[], vec![]),
+            mk_node(6, "", false, true, ToggleKind::None, -1, &[], vec![]),
+            profiles,
+            mk_node(8, "Sound Settings\u{2026}", true, false, ToggleKind::None, -1, &["Mod+,"], vec![]),
+            mk_node(9, "", false, true, ToggleKind::None, -1, &[], vec![]),
+            mk_node(10, "Quit", true, false, ToggleKind::None, -1, &["Ctrl+Q"], vec![]),
+        ],
+    );
+    let mut ms = MenuState::tray(
+        "audio".into(),
+        1,
+        Some(audio_item.label().into()),
+        menu_subtitle_for_item(&audio_item),
+        breeze_str,
+        tree,
+        audio_anchor,
+        &roots,
+        icons,
+        &mut tracker,
+        2.0,
+    );
+    ms.root.hover = Some(7);
+    let _ = ms.open_submenu(7, false, &roots, icons, &mut tracker, 2.0);
+    if let Some((_, child)) = &mut ms.child {
+        child.hover = Some(101);
+    }
+    let (menu_surf, _, _) = ms.compose(w, h, false);
+
+    bg.quads.extend(bar.quads); bg.texts.extend(bar.texts); bg.icons.extend(bar.icons);
+    bg.quads.extend(menu_surf.quads); bg.texts.extend(menu_surf.texts); bg.icons.extend(menu_surf.icons);
+    write_2x("proof-menubar-live.png", &bg, icons, text);
+
+    // 2. proof-app-menu-live.png: 1920x280 @ 2x desktop-width composite with App menu open.
+    let ah = 280.0f32;
+    let mut abg = Surface { logical_size: (w, ah), ..Default::default() };
+    let app_bar_state = BarState { hover: None, open: Some(BarHit::AppMenu) };
+    let (app_bar, app_hits) = menu_bar_layout(w, BarGlass::Scrim, &content, &app_bar_state);
+    let app_anchor = app_hits
+        .iter()
+        .find(|(_, hit)| *hit == BarHit::AppMenu)
+        .map(|(r, _)| *r)
+        .unwrap_or_else(|| Rect::new(8.0, 4.0, 46.0, 24.0));
+    let (mut app_view, app_actions) = build_app_menu("Files", Some(WindowTargetId(1)));
+    app_view.hover = Some(-1);
+    let app_ms = MenuState::local(MenuSource::App, app_view, app_actions, app_anchor, BarHit::AppMenu);
+    let (app_menu_surf, _, _) = app_ms.compose(w, ah, false);
+    abg.quads.extend(app_bar.quads); abg.texts.extend(app_bar.texts); abg.icons.extend(app_bar.icons);
+    abg.quads.extend(app_menu_surf.quads); abg.texts.extend(app_menu_surf.texts); abg.icons.extend(app_menu_surf.icons);
+    write_2x("proof-app-menu-live.png", &abg, icons, text);
+
+    // 3. proof-tooltip-live.png: 760x140 @ 2x closeup showing click-through tooltip pill.
+    let (tw, th) = (760.0f32, 140.0f32);
+    let mut tbg = Surface { logical_size: (tw, th), ..Default::default() };
+    let t_state = BarState { hover: Some(BarHit::Tray("discord-pix".into())), open: None };
+    let (t_bar, t_hits) = menu_bar_layout(tw, BarGlass::Scrim, &content, &t_state);
+    let t_anchor = t_hits
+        .iter()
+        .find(|(_, hit)| *hit == BarHit::Tray("discord-pix".into()))
+        .map(|(r, _)| *r)
+        .unwrap_or_else(|| Rect::new(tw - 200.0, 4.0, 26.0, 24.0));
+    let mut pill = tooltip_pill("Discord", Some("2 unread mentions in #matcha"), false);
+    let pw = pill.logical_size.0;
+    let dx = (t_anchor.x + (t_anchor.w - pw) * 0.5).clamp(MENU_EDGE_PAD, (tw - pw - MENU_EDGE_PAD).max(MENU_EDGE_PAD));
+    pill.offset(dx, MENU_TOP_Y);
+    tbg.quads.extend(t_bar.quads); tbg.texts.extend(t_bar.texts); tbg.icons.extend(t_bar.icons);
+    tbg.quads.extend(pill.quads); tbg.texts.extend(pill.texts); tbg.icons.extend(pill.icons);
+    write_2x("proof-tooltip-live.png", &tbg, icons, text);
 }
 
 /// CPU frame-cost bench: scene build + transparent render, icons/text

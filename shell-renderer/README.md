@@ -68,11 +68,34 @@ icons -> text, one GPU pass.
   labels, cache retain/invalidate, GPU placeholder tiles — are fixed
   and regression-tested).
 
+## Menu bar + menu panel API (Phase 2)
+
+- **`src/scene.rs`** (`menu_bar_layout`):
+  - `BarGlass::{Scrim, Tinted, Solid}` — locked glass ladder (`0.40` scrim default / `0.58` tinted / `0.96` solid, no blur on `Solid`), smooth 6-band top-edge light falloff (`~0.03` peak fading to `0` by `y=24`), top specular hairline (`white 0.05`), bottom hairline (`white 0.09`).
+  - `BarContent { app, menus, clock, tray, label_widths }` — caller-supplied menus (`["Window"]` in wrappers/proofs; no dead File/Edit/View/Go), optional `TextEngine::measure` widths with Geist 13px advance-estimate fallback.
+  - `BarTrayItem { key, icon: BarIcon, attention, passive }` + `BarIcon::{Themed { path, symbolic }, Pixmap { cache_key, revision }}`. No `matcha-tray` dependency in `shell-renderer`; `shell-ui` adapts SNI/DBusMenu models in Phase 3.
+  - **Pixmap cache contract**: `BarIcon::Pixmap` sets `IconItem.path = cache_key`. Callers (`shell-ui`) must pre-seed `IconCache` with the decoded RGBA raster under `cache_key` (embedding `revision` in `cache_key`, e.g. `tray-pixmap://<id>/<rev>.png`, prevents stale animated icons and triggers a GPU atlas rebuild). Both `IconCache::prewarm`, `cpu.rs`, and `gpu.rs` skip prewarming cached keys and draw directly from the cache. Symbolic themed icons are tinted primary; full-color themed icons and pixmaps are never tinted.
+  - **`IconItem.opacity`** (default `1.0`, passive tray items `0.55`): honored in both `cpu.rs::draw_icon` and `gpu.rs` (`ICON_SHADER_WGSL` `@location(3) opacity: f32`, premultiplied output).
+  - **Geometry**: height `32`, exclusive zone `32`, input regions = hitboxes only, symmetric `16px` left/right padding, `13px` Geist (app `600`, menus/clock `500`, one baseline `BAR_TEXT_Y = 7.5`), app->menu gap `22`, menu gap `18`, clock->tray gap `14`, tray `18px` icons on `28px` pitch with `26px` hitboxes (`2px` gap), owned Control Center `18px` with `6px` extra gap before tray group (`16px` total). Hover pill `white 0.10`, open pill `white 0.16`, radius `6`. Attention dot `4px` accent at `y = 26`.
+  - **Overflow & empty fallback**: tray slot budget is `min(width_slots, BAR_MAX_TRAY_SLOTS (8))`; when exceeded, the leftmost slot becomes `BarHit::TrayOverflow` (chevron glyph `\u{2039}` since `assets/icons-owned` has no chevron SVG yet — no new SVG artwork added in Phase 2). Empty tray renders Control Center + clock only (zero fake status icons).
+  - Legacy `menu_bar` / `menu_bar_live` remain as thin wrappers around `menu_bar_layout` using `proof_bar_tray_fixtures()` (explicitly named fixture items) so existing callers (`shell-ui`) keep compiling until Phase 3.
+- **`src/menu.rs`** (`menu_panel`, `menu_with_submenu`):
+  - `MenuView { title, subtitle, entries, hover, scroll }`, `MenuEntry { id, label, enabled, separator, icon, toggle: MenuToggle, shortcut, submenu }`, `MenuHit::{Parent(i32), Child(i32)}`, `SubmenuLayout`.
+  - Panel width clamped `220..=360` (with `1.12x` estimate headroom for wider fallback fonts), radius `12`, locked panel glass `0.88` (`1.0` solid, no blur), 1px outer rim ring (`white 0.10`), full-height shadow (`black 0.28`, extending `6px` below bottom edge to avoid translucent top-band seam), padding `6`, rows `28`, separators `9` (inset `12`), hover pill `white 0.12` radius `6` concentric with panel, disabled `0.45` alpha, `20px` check/radio column (`✓` glyph / filled `6px` dot), optional `16px` icon column (reserved only when any visible entry has an icon), right-aligned `12px` shortcuts and submenu chevron (`›`). Keyboard selection reuses `hover` (no separate focus ring).
+  - Scroll cap: `24` visible entries max, `scroll` offset honored, `\u{2303}` / `\u{2304}` indicator rows when more entries exist above/below.
+  - Submenu anchor math: child panel opens to the **LEFT** of parent (`MENU_SUBMENU_GAP = 4`), aligned to `parent_row.y - MENU_PAD`; if that would rise above `MENU_RIM`, both panels shift down together preserving row alignment. Combined `Surface` includes rim and shadow margins with separate `MenuHit::Parent` / `MenuHit::Child` hit rects.
+  - **`tooltip_pill(title, body, solid)`**: click-through macOS-style tray tooltip pill (radius `8`, glass `0.88`, `12px` text: title `600` + optional body `400`, max 2 lines, width clamped `<= 320px`, empty `input_regions`).
+- **`src/icons.rs`**: exposed `pub fn decode_png_bytes(&[u8]) -> Result<RgbaImage, String>` (reused by `rasterize` for files and by `shell-ui` for DBusMenu `icon-data` cache seeding).
+
 ## Honest limits / critique
 
 - Fonts in proofs are Noto, not Geist/Maple. Metrics will shift slightly
-  on matcha; hitbox widths in `menu_bar` are fixed, not shaped-measured
-  (Codex flagged this too) — measure before wiring real menus.
+  on matcha; `menu_bar_layout` accepts shaped `label_widths` from
+  `TextEngine::measure` when callers have them, and falls back to the
+  tuned Geist estimate otherwise.
+- No chevron or checkmark SVG exists in `assets/icons-owned/`, so overflow,
+  submenu chevrons, and menu checkmarks use Unicode text glyphs (`‹`, `›`,
+  `✓`, `⌃`, `⌄`) rendered by the text engine.
 - Proof wallpaper is a gradient stand-in and GPU clear is opaque;
   production clear must be transparent for compositor glass. No blur in
   proof by design, so glass looks flatter/darker than frosted will.
@@ -87,11 +110,23 @@ icons -> text, one GPU pass.
   owned icons may need a light variant for the clear bar.
 - llvmpipe GL is not NVIDIA Vulkan: presentation, VRR, scanout,
   fractional-scale viewporter, layer-shell anchoring still unproven.
-  Breeze icons here are the vendored 6.33 tree via relative path
+- Breeze icons here are the vendored 6.33 tree via relative path
   (`MATCHA_BREEZE_ICONS` / `MATCHA_OWNED_ICONS` env overrides); real
   lookup is icon-theme/desktop-entry work for the daemon.
-- No text editing/caret, no ellipsis truncation yet (labels are
-  no-wrap single-line; overlong titles clip at surface bounds only).
+- **Blur regions**: `Surface.blur_regions` are scene-published panel
+  rectangles only; `shell-ui` does not yet submit them via a compositor
+  blur protocol, so Umbriel namespace rule behavior on fullscreen catcher
+  surfaces needs live verification on matcha.
+- **Inline PNG bounds**: `decode_png_bytes` rejects dimensions `> 256x256`,
+  non-8-bit depths, unsupported color types, and decoded sizes `> 256 KiB`
+  from header info before allocating any output buffer.
+- **Responsive menu height & ellipsis**: `menu_panel_fit` /
+  `menu_with_submenu_fit` derive visible rows from available output height
+  (floor `4`, cap `24`), reposition submenu flyouts independently within
+  the output, and truncate overlong labels/headers with `…` reserving
+  shortcut and chevron space.
+- **Attention dot**: hidden when that item's own menu is open so the 4px
+  dot (`y = 26..30`) never straddles the open pill bottom edge (`y = 28`).
 
 ## Files for the integrator
 

@@ -1,0 +1,28 @@
+Phase 1 complete. No commits or pushes were made, and nothing outside `tray/` was touched.
+
+Note: on entry, `cargo check --tests` already compiled cleanly with 1 warning (`WatcherMsg::HostRegistered(String)` dead field) — the 8 compile errors listed in the brief had already been fixed in the working tree. Running our new integration test caught two real runtime bugs in `tray/src/host.rs`, both fixed below.
+
+### Files changed
+- [model.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/tray/src/model.rs) — extracted `apply_menu_prop` and added `menu_from_parts(id, props, children)` to parse concrete `(ia{sv}av)` DBusMenu roots without duplicating property parsing.
+- [host.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/tray/src/host.rs) — fixed `GetLayout` deserialization signature, fixed signal-task/connection cleanup on `serve()` exit, and removed unused `String` payload from `WatcherMsg::HostRegistered` (0 warnings).
+- [bus.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/tray/tests/bus.rs) — added end-to-end integration test against a private `dbus-daemon --session --print-address --nofork` (skips cleanly if missing): Phase 1 watcher mode (fake SNI + DBusMenu, 22×22 ARGB pixmap, Click/Scroll, `AboutToShow`/`GetLayout`/`MenuEvent`/`CloseMenu`, independent `busctl` introspect/`get-property`/bogus `RegisterStatusNotifierItem` drop check, disconnect cleanup, watcher-name release after `Shutdown`) and Phase 2 host-only mode (stub watcher + pre-registered item).
+- [README.md](file:///home/hatch/workspace/matcha-eng-menubar-tray/tray/README.md) — documented architecture, watcher/host modes, fallback contract, known limits, and test coverage.
+
+### Test results
+Command: `export PATH=$HOME/.cargo/bin:$PATH && cd tray && timeout 115 cargo test -- --nocapture` (0 warnings)
+- Unit tests (`src/lib.rs`): **5 passed, 0 failed, 0 ignored** (0.00s)
+- Integration tests (`tests/bus.rs`): **1 passed, 0 failed, 0 ignored** (0.17s)
+- Doc-tests (`matcha_tray`): **0 passed, 0 failed, 0 ignored** (0.00s)
+- Total: **6 passed, 0 failed, 0 ignored**
+
+### Design changes from draft and why
+1. **DBusMenu `GetLayout` reply deserialization (`host.rs`, `model.rs`)**: `host.rs` deserialized `GetLayout` as `(u32, OwnedValue)` (`(uv)`), which failed against real `com.canonical.dbusmenu` peers returning `(u(ia{sv}av))`. Switched to `(u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>))` and added `menu_from_parts` sharing `apply_menu_prop` with `menu_from_layout_depth`.
+2. **Shutdown / reconnect connection leak (`host.rs`)**: `serve()` spawned the signal pump with `.detach()`, holding a `sig_conn = conn.clone()` indefinitely after `Shutdown` or disconnect so `org.kde.StatusNotifierWatcher` was never released. Switched to retaining the `Task`, dropping it on loop exit, and calling `host.conn.close().await`.
+3. **Dead-code warning cleanup (`host.rs`)**: changed `WatcherMsg::HostRegistered(String)` to `WatcherMsg::HostRegistered` since the name wasn't read.
+
+### Open risks
+- **Well-known bus name signal mismatch (`host.rs`)**: `NewIcon`/`PropertiesChanged`/`LayoutUpdated` signals carry the peer's unique bus name (`:1.x`) as header sender, not a well-known name (`org.example.App`). Items registered by well-known name won't match update signals until their unique owner is tracked; `ITEM_IFACE` matching also ignores `path` (`i.bus_name == sender || i.path == path && i.bus_name == sender` simplifies to `i.bus_name == sender`).
+- **Debounce starvation (`host.rs`)**: the 120ms debounce `Timer` is recreated on every loop iteration, so continuous signal bursts faster than 120ms can defer `refresh_dirty` indefinitely.
+- **Watcher signal completeness (`host.rs`)**: `fetch_item` drops unreadable items from `WatcherState` without emitting `StatusNotifierItemUnregistered`; `RegisterStatusNotifierItem` emits `StatusNotifierItemRegistered` before `GetAll` validates the item; `NameOwnerChanged` drops vanished hosts without emitting `StatusNotifierHostUnregistered`.
+- **Sequential calls on host loop (`host.rs`)**: a hung item/menu peer can stall the tray loop for up to the 3s method timeout.
+EXIT:0

@@ -8,6 +8,8 @@
 //! catcher so outside-click dismisses; the visible panel rect inside
 //! is the only blur region.
 
+pub mod menubar;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
     None,
@@ -47,7 +49,7 @@ impl Panel {
         Panel::ALL.iter().copied().find(|p| p.name() == name)
     }
     /// Layer-shell namespace. Umbriel blur rule:
-    /// `^matcha-(bar|dock|launcher|clipboard|control-center|notifications|settings|wallpaper|lock|app-grid|overview)$`
+    /// `^matcha-(bar|dock|launcher|clipboard|control-center|notifications|settings|wallpaper|lock|app-grid|overview|menu)$`
     pub fn namespace(self) -> &'static str {
         match self {
             Panel::None => "matcha-none",

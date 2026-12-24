@@ -1,0 +1,1862 @@
+Reading additional input from stdin. Close stdin to start the turn.
+WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.
+- To review requests yourself, run this turn from the TUI.
+- To change the thread's saved reviewer, pass `--config 'approvals_reviewer="auto_review"'` to `codex exec resume`.
+- To disable approval prompts for this and future turns, pass `--config 'approval_policy="never"'` to `codex exec resume`.
+OpenAI Codex v0.179.0
+--------
+workdir: /home/hatch/workspace/matcha-eng-menubar-tray
+model: gpt-6.3-astra
+provider: openai
+approval: on-request
+sandbox: read-only
+reasoning effort: none
+reasoning summaries: none
+session id: 01a2aa6a-3e38-7cc1-b25e-f2ef403482df
+--------
+user
+You are Astra (Codex), critic in Brayan's fleet. Helium (AGY) implemented your final-review must-fix list; coordinator verified 76/76 tests (tray 8, shell-renderer 43, shell-ui 25) and git diff --check. Read fleet-logs/helium-final-fixes.log and the must-fix section of fleet-logs/astra-final-review.log. Spot-check each of findings 1-9 plus wiring items in the actual code (git diff + untracked tray/, shell-renderer/src/menu.rs, shell-ui/src/menubar.rs). Read-only. For each: fixed / partial / not fixed, with file:line evidence. Flag any regression or new issue the fixes introduced. End with merge verdict for feature/eng-menubar-tray: merge, or remaining blockers only (live-matcha verification items are expected follow-ups, not blockers, unless they hide a code defect). Be efficient.
+codex
+I’ll check the review logs against the diff and untracked files, then report each finding with line references and a merge verdict.
+exec
+/bin/bash -lc 'cat fleet-logs/helium-final-fixes.log; head -65 fleet-logs/astra-final-review.log; git status --short; git diff --stat' in /home/hatch/workspace/matcha-eng-menubar-tray
+ succeeded in 1ms:
+Running the full test sweep for `tray`, `shell-renderer`, and `shell-ui` sequentially — waiting for completion.
+root agent idle; waiting for 1 background task(s) to finish
+`shell-renderer` passed 43/43; waiting for `shell-ui` tests to finish.
+Re-rendering `proofs-phase2` and `proofs-phase3` and running `git diff --check` — waiting for completion.
+Implemented all findings from [helium-final-fixes-brief.md](file:///home/hatch/workspace/matcha-eng-menubar-tray/fleet-logs/helium-final-fixes-brief.md) and [astra-final-review.log](file:///home/hatch/workspace/matcha-eng-menubar-tray/fleet-logs/astra-final-review.log) in the working tree only (no commit/push, no live matcha, no `~/Personal` or `~/Brain`, no new features). `git diff --check` passed.
+
+### Test counts (exact)
+- `tray`: **8/8 passed** — 7 unit (`host::tests` 2, `model::tests` 5) + 1 private-bus integration (`tests/bus.rs::session_bus_end_to_end`, including new Phase 3 live owner transfer + `MenuInvalidated`) + 0 doc-tests.
+- `shell-renderer`: **43/43 passed** — 43 lib + 0 bin + 0 doc-tests.
+- `shell-ui`: **25/25 passed** — 22 lib + 3 bin (`dock_filter_tests`) + 0 doc-tests.
+- **Total: 76/76 passed, 0 failed.**
+
+### Status per finding
+
+| # | Finding | Status | Summary & regression test |
+|---|---|---|---|
+| **#1** | P0 tooltip input region | **partial** (logic done; live Wayland submission unverified on VM) | Changed `Surf.input_sent` to `Option<Vec<_>>` initialized to `None` in [main.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/main.rs). Extracted `should_send_input_region` in [menubar.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/menubar.rs); both GPU and SHM paths always send the initial region (including empty tooltip regions) and update `input_sent` only after `Region::new` succeeds. Test: `should_send_input_region_sends_initial_empty_then_dedupes`. Live compositor pass-through, focus, surface closure, and damage still require a nested Wayland smoke test on matcha. |
+| **#2** | P1 lazy submenu | **done** | Added `pending_submenu: Option<(i32, bool)>` to `MenuState` in [menubar.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/menubar.rs). `open_submenu` clears any stale sibling and records `(parent_id, focus_child)` when children are empty; `refresh_tray` materializes the requested child and applies focus intent without pointer motion; navigating away, `Left`, `Escape`, and `close_child` / `close_menu` cancel pending intent. Test: `lazy_submenu_materializes_on_refresh_and_clears_stale_sibling`. |
+| **#3** | P1 disabled submenu & secondary buttons | **done** | Added pure `route_menu_press` in [menubar.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/menubar.rs) wired into [main.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/main.rs): checks `enabled` before submenu/activate, restricts menu item presses to `BTN_LEFT`, and guards `open_submenu` and `handle_key` against disabled submenus. Keyboard activation now passes `event.time` instead of `0`. Test: `disabled_submenu_and_secondary_buttons_dispatch_nothing`. |
+| **#4** | P1 ownership recovery & session invalidation | **done** | Added `TrayEvent::MenuInvalidated { request_id: u64 }` plus `invalidate_menu_session`, `transfer_item_owner`, and `reconcile_retained_owners` in [host.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/tray/src/host.rs). `full_resync` reconciles watcher ownership in both watcher and host modes and re-resolves every retained registration's unique owner; `enter_host_mode` and `enter_watcher_mode` also reconcile retained owners. [main.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/main.rs) closes the matching open/pending session on `MenuInvalidated` with **no** `ContextMenu` fallback. Test: Phase 3 in [bus.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/tray/tests/bus.rs) atomically transfers a named item between two live owners (`AllowReplacement` + `ReplaceExisting`, old owner stays connected, key unchanged) and asserts both `MenuInvalidated(99)` and snapshot update to `"New Owner"`. Note: `enter_host_mode` registration/`GetAll` remains inline (not moved off-loop; outside brief scope). |
+| **#5** | P1 window targeting & Quit label | **done** | App menu entry renamed from `Quit {app}` to honest `Close {app}` (single-window close), disabled without a captured wlr handle. Added `WindowTargetId` and `WindowMenuEntry` in [menubar.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/menubar.rs). [main.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/main.rs) captures `(ObjectId, handle.clone())` in `menu_captured_handles` at menu build time and validates `wlr_handles.contains_key(obj_id)` at activation; fallback sources (`ext`/`proc`) disable window rows, `Minimize`, `Close Window`, and `Close {app}`. Test: `local_app_and_window_menus_reflect_capabilities` (covers fallback disabled, duplicate titles, and list reorder). |
+| **#6** | P1 long menus & labels geometry | **done** | Added `max_visible_rows_for_height`, `menu_panel_fit`, `menu_with_submenu_fit`, and `truncate_text` in [menu.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/menu.rs) (floor `4`, cap `24`, independent flyout vertical clamping). `MenuState::compose` passes `output_h - MENU_TOP_Y - MENU_EDGE_PAD`, and keyboard/wheel scroll use output-derived limits (`menu_max_rows_for_output`). Labels, shortcuts, and headers truncate with `…` reserving shortcut/chevron space + `8px` gap. Tests: `long_menu_and_bottom_flyout_fit_720p_output` and `long_label_and_shortcut_truncate_without_overlap_and_stay_in_panel` (includes CPU render check verifying zero pixel leak outside panel rim/shadow bounds). |
+| **#7** | P1 pending menu dismissal | **done** | Added `PendingMenuState` in [menubar.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/menubar.rs) and treated pending requests as interactive state in [main.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/main.rs): fullscreen overlay catcher + `KeyboardInteractivity::Exclusive` while pending, `Escape` and outside-click call `close_menu`, `tray.send(OpenMenu)` returning `false` clears pending + bar highlight immediately, `LayerShellHandler::closed` clears logical menu state on non-tooltip closure, tooltip dwell suppresses while pending, and cancelled requests suppress late `MenuOpened`/`MenuFailed` (no `ContextMenu` fallback). Test: `pending_menu_cancel_suppresses_late_open_and_failure`. |
+| **#8** | P1 solid sticky | **done** | Split `bar_glass_base_from_config` and `effective_bar_glass` in [menubar.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/menubar.rs) and stored `bar_glass_base` separately from `bar_glass` in [main.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/main.rs). Test: `solid_override_does_not_clobber_configured_base_glass` (`Clear -> Solid -> Clear` and `Frosted -> Solid -> Frosted`). |
+| **#9** | P1 inline menu PNG bounds | **done** | `decode_png_bytes` in [icons.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/icons.rs) validates header dimensions (`<= 256x256`), 8-bit depth, supported color types, and checked decoded byte size (`<= 256 KiB`) **before** allocating any output buffer. `TrayIconTracker` in [menubar.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/menubar.rs) caches decoded inline PNGs by content hash (capped at 128, pruned with `menu_paths`) so submenu hover never re-decodes. Tests: `decode_png_bytes_rejects_oversized_dimensions_before_alloc` (valid `IHDR` + 0-byte `IDAT` claiming 1000x1000) and `inline_menu_icon_cached_by_hash_and_rejects_oversized_png` (512x512 rejected gracefully + scale 3.0 re-seed). |
+| **Wiring** | Overflow pixmap menu-size seeding | **done** | Added `seed_tray_pixmap_for_menu` / `resolve_tray_item_icon_sized` used by `build_overflow_menu` in [menubar.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/menubar.rs). Test: `overflow_pixmap_seeds_menu_size_zero_misses_at_1x_and_2x`. |
+| **Wiring** | Re-seed inline icons on scale change | **done** | Added `menu_scale` and `MenuState::reseed_icons` called from `scale_factor_changed` in [main.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/main.rs) (covered by `inline_menu_icon_cached_by_hash_and_rejects_oversized_png` at 3×). |
+| **Wiring** | SHM damage union | **done** | Added `Surf.prev_damage` in [main.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/main.rs) and `union_damage_rect` in [menubar.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/menubar.rs) damaging the clamped union of previous + current bounds. Test: `union_damage_rect_covers_shrinking_menu_and_closed_flyout`. |
+| **Wiring** | Daemon verbs | **done** | Updated `LocalAction::OpenSettings` to `["settings", "show"]` and `LocalAction::LockScreen` to `["lock"]` in [main.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/main.rs) (verified both match [state.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/daemon/src/state.rs)). |
+| **Wiring** | Blur documentation | **done** | Documented in [README.md](file:///home/hatch/workspace/matcha-eng-menubar-tray/README.md) and [shell-renderer/README.md](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/README.md) that `Surface.blur_regions` are scene-published only (not submitted via a compositor blur protocol) and Umbriel namespace behavior on fullscreen catchers requires live verification. |
+| **Polish** | Attention dot vs open pill | **done** | Hidden in [scene.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/scene.rs) when `state.open.as_ref() == Some(&hit)`. Justification: keeps resting dot at `y = 26..30` without crowding the 18px icon (`y = 7..25`) and avoids straddling the open pill bottom edge (`y = 28`); opening the menu acknowledges attention visually. Test: updated `bar_layout_hitboxes_ordered_non_overlapping_and_symmetric`. |
+
+### Re-rendered proofs (visually inspected)
+- `fleet-logs/proofs-phase2/`: all 9 PNGs re-rendered via `matcha-render --proof-menubar fleet-logs/proofs-phase2`. Verified [bar-states-1920@2x.png](file:///home/hatch/workspace/matcha-eng-menubar-tray/fleet-logs/proofs-phase2/bar-states-1920@2x.png) has no protruding attention dot under the open volume pill.
+- `fleet-logs/proofs-phase3/`: all 22 PNGs re-rendered via `matcha-shell-ui --proof fleet-logs/proofs-phase3`. Verified [proof-app-menu-live.png](file:///home/hatch/workspace/matcha-eng-menubar-tray/fleet-logs/proofs-phase3/proof-app-menu-live.png) displays `Close Files` (with resting attention dot visible on the closed volume icon) and [proof-menubar-live.png](file:///home/hatch/workspace/matcha-eng-menubar-tray/fleet-logs/proofs-phase3/proof-menubar-live.png) hides the attention dot inside the open volume pill.
+EXIT:0
+Reading additional input from stdin. Close stdin to start the turn.
+WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.
+- To review requests yourself, run this turn from the TUI.
+- To change the thread's saved reviewer, pass `--config 'approvals_reviewer="auto_review"'` to `codex exec resume`.
+- To disable approval prompts for this and future turns, pass `--config 'approval_policy="never"'` to `codex exec resume`.
+OpenAI Codex v0.179.0
+--------
+workdir: /home/hatch/workspace/matcha-eng-menubar-tray
+model: gpt-6.3-astra
+provider: openai
+approval: on-request
+sandbox: read-only
+reasoning effort: none
+reasoning summaries: none
+session id: 01a2aa5f-1937-74b2-b465-3192c4c1ebcd
+--------
+user
+You are Astra (Codex), design/code critic in Brayan's fleet. Helium (AGY) built Slice A menu bar + tray in three phases; coordinator verified tests (tray 8/8, shell-renderer 40/40, shell-ui 17/17). Read fleet-logs/helium-phase1-fixes.log, helium-phase2.log, helium-phase3.log and your prior review fleet-logs/astra-phase1-review.log (final findings). Then review the diff: git diff plus untracked tray/, shell-renderer/src/menu.rs, shell-ui/src/menubar.rs. Read-only, edit nothing. Check: (1) your Phase 1 merge-gate items actually fixed, not just claimed; (2) Phase 2 scene geometry/typography/glass vs macOS Tahoe + TOKENS locks, API shape; (3) Phase 3 wiring correctness: pointer/keyboard routing, menu session lifecycle, surface recreation tooltip vs menu, cache seeding/pruning, config mapping, daemon verbs, failure fallbacks; (4) test quality gaps that matter. Be efficient, go straight to findings ordered by severity with file:line and concrete fixes. Separate must-fix-before-merge from polish-later. End with merge verdict for branch feature/eng-menubar-tray.
+codex
+I’ll check the prior merge gates against the code, then trace rendering and input through the shell. I’ll keep the review read-only.
+exec
+/bin/bash -lc 'git status --short; git diff --stat; for f in fleet-logs/{helium-phase1-fixes,helium-phase2,helium-phase3,astra-phase1-review}.log; do wc -l "$f"; tail -18 "$f" | cut -c1-300; done; rg --files | grep -E '"'TOKENS|tray/|menubar|menu.rs' | head -60" in /home/hatch/workspace/matcha-eng-menubar-tray
+ succeeded in 50ms:
+ M README.md
+ M shell-renderer/README.md
+ M shell-renderer/src/cpu.rs
+ M shell-renderer/src/gpu.rs
+ M shell-renderer/src/icons.rs
+ M shell-renderer/src/lib.rs
+ M shell-renderer/src/main.rs
+ M shell-renderer/src/scene.rs
+ M shell-ui/Cargo.lock
+ M shell-ui/Cargo.toml
+ M shell-ui/src/lib.rs
+ M shell-ui/src/main.rs
+?? fleet-logs/
+?? shell-renderer/src/menu.rs
+?? shell-ui/src/menubar.rs
+?? tray/
+ README.md                   |   31 +-
+ shell-renderer/README.md    |   29 +-
+ shell-renderer/src/cpu.rs   |   31 +-
+ shell-renderer/src/gpu.rs   |    6 +-
+ shell-renderer/src/icons.rs |   16 +-
+ shell-renderer/src/lib.rs   |   28 +-
+ shell-renderer/src/main.rs  |  299 ++++++++++++
+ shell-renderer/src/scene.rs |  633 ++++++++++++++++++++++---
+ shell-ui/Cargo.lock         |  519 +++++++++++++++++++++
+ shell-ui/Cargo.toml         |    1 +
+ shell-ui/src/lib.rs         |    4 +-
+ shell-ui/src/main.rs        | 1064 +++++++++++++++++++++++++++++++++++++++++--
+ 12 files changed, 2535 insertions(+), 126 deletions(-)
+35 fleet-logs/helium-phase1-fixes.log
+1. **#1 Owner-aware signal identity**: **done** — tracks `(bus_name, owner, path)` per item, resolves owner via `GetNameOwner` (or authenticated direct sender), matches item/menu/`PropertiesChanged` on `(owner, path)` with `ITEM_IFACE` payload check, filters host-mode watcher signals to current wa
+2. **#2 Watcher reconciliation**: **done** — match rules + signal pump start before claim/register; single `reconcile_watcher` handles startup, election loss, watcher death, and external-to-external replacement; host-name loop acquires an owned name with `DoNotQueue` and `pid`+counter suffixes; `R
+3. **#3 Reliable lifecycle delivery**: **done** — unbounded command/event/watcher/work channels, `TrayHandle::send` returns `bool`, bounded (`128`) signal pump sets `resync_flag` for `full_resync()`, unchanged `Items` snapshots suppressed.
+4. **#4 Peer-call stalls**: **done** — 2s per-call timeout; item fetches run concurrently per item (batch ~1 timeout), menu opens/submenus/refreshes run as executor tasks tagged with `request_id`, and `Click`/`Scroll`/`MenuEvent`/`CloseMenu` are fire-and-forget tasks with error logging. Bounds doc
+5. **#5 Registration/removal consistency**: **done** — validates bus name + non-root object path (`validate_service`) and live owner at registration; single `Host::remove_item` path updates watcher state, dirty set, menu session, unregister signal, and `Items`; transient `GetAll` failure on previo
+6. **#6 Menu sessions + cancellation**: **done** — `request_id` on `OpenMenu`/`CloseMenu`/`MenuEvent`/`OpenSubmenu` and `MenuOpened`/`MenuUpdated`/`MenuFailed`; new open sends `"closed"` to old peer; `CloseMenu` cancels pending opens and discards late replies. Covered in `bus.rs`.
+7. **#7 Lazy submenus & refresh loops**: **done** — `MenuNode::children_display` feeds `is_submenu()`; `OpenSubmenu` calls `AboutToShow(id)` + refetch; `LayoutUpdated`/`ItemsPropertiesUpdated` refetch without `AboutToShow` and ignore stale non-zero revisions. Covered in `bus.rs`.
+8. **#8 Debounce deadline**: **done** — absolute deadline set on empty→nonempty (120ms, max wait 500ms) with `Timer::at(deadline)`. Covered by deterministic unit tests in `host.rs` and the 30ms burst test in `bus.rs`.
+9. **#9 Attention icon ordering**: **done** — `TrayItem::icon_candidates()` returns ordered `IconCandidate` (`AttentionName`, `AttentionPixmaps`, `Name`, `Pixmaps`); inconsistent `current_icon_name`/`current_pixmaps` removed and README updated.
+10. **#10 Pixmap sharing & caps**: **done** — `Pixmap.argb` is `Arc<[u8]>`; caps enforced at 8 pixmaps/slot, max side 256, max 512 menu nodes, max 256 KiB `icon-data`.
+11. **#11 Mnemonics & shortcuts**: **done** — `"R&D"` preserved (`&` after alphanumeric is literal); `"_File"`, `"Save &Close"`, `"a__b"` unchanged + tested; `shortcuts: Vec<String>` with `shortcut_display()` joining by `" then "`; `MenuEvent` forwards caller `timestamp`.
+
+ M README.md
+ M shell-renderer/README.md
+ M shell-renderer/src/cpu.rs
+ M shell-renderer/src/gpu.rs
+ M shell-renderer/src/icons.rs
+ M shell-renderer/src/lib.rs
+ M shell-renderer/src/main.rs
+ M shell-renderer/src/scene.rs
+ M shell-ui/Cargo.lock
+ M shell-ui/Cargo.toml
+ M shell-ui/src/lib.rs
+ M shell-ui/src/main.rs
+?? fleet-logs/
+?? shell-renderer/src/menu.rs
+?? shell-ui/src/menubar.rs
+?? tray/
+ README.md                   |   40 +-
+ shell-renderer/README.md    |   45 +-
+ shell-renderer/src/cpu.rs   |   31 +-
+ shell-renderer/src/gpu.rs   |    6 +-
+ shell-renderer/src/icons.rs |   90 ++-
+ shell-renderer/src/lib.rs   |   28 +-
+ shell-renderer/src/main.rs  |  299 ++++++++++
+ shell-renderer/src/scene.rs |  646 +++++++++++++++++++---
+ shell-ui/Cargo.lock         |  519 ++++++++++++++++++
+ shell-ui/Cargo.toml         |    1 +
+ shell-ui/src/lib.rs         |    4 +-
+ shell-ui/src/main.rs        | 1272 +++++++++++++++++++++++++++++++++++++++++--
+ 12 files changed, 2834 insertions(+), 147 deletions(-)
+
+exec
+/bin/bash -lc "tail -33 fleet-logs/astra-final-review.log; rg -n 'pending_menu|menu_pending|input_sent|reseed_icons|prev_damage|menu_captured|bar_glass_base|MenuInvalidated|route_menu_press|handle_key|settings\", \"show|\\[\"lock\"|fn closed|Exclusive' shell-ui/src/main.rs; rg -n 'pending_submenu|open_submenu|refresh_tray|menu_scale|inline_|route_menu_press|menu_max_rows|window_target|seed_tray_pixmap_for_menu' shell-ui/src/menubar.rs" in /home/hatch/workspace/matcha-eng-menubar-tray
+ succeeded in 0ms:
+
+The reported 8/8, 40/40 and 17/17 results are credible. They leave the following integration boundaries exposed.
+
+| Priority | Regression test |
+|---|---|
+| P0 | First tooltip commit explicitly sends an empty Wayland input region. Verify tooltip → menu → tooltip transitions. |
+| P1 | Lazy `OpenSubmenu` → `MenuUpdated` displays the intended child without additional pointer motion. |
+| P1 | Disabled submenu and right/middle menu presses dispatch no actions. |
+| P1 | Cancel a delayed open using Escape and outside-click. Assert no late menu or ContextMenu. |
+| P1 | Transfer a named item between live owners during an open session and forced signal overflow. |
+| P1 | Reorder windows and duplicate titles while a menu is open. Assert stable targeting. |
+| P1 | Render a long menu and bottom-row flyout on a 720px logical output. Verify every actionable row remains reachable. |
+| P1 | Render a pixmap-only overflow entry at 1× and 2× with zero synthetic-path cache misses. |
+| P1 | Reject oversized decoded PNGs before allocation and restore glass after toggling Solid off. |
+
+A short nested Wayland smoke test is particularly important here. Offscreen proofs cannot validate compositor input, focus, surface lifecycle or damage behavior.
+
+## Polish later
+
+- Move the attention dot inside the open pill's visual boundary.
+- Replace Unicode chevrons and checkmarks with owned, optically aligned SVGs.
+- Support SNI overlay icons.
+- Accumulate high-resolution wheel deltas instead of converting every nonzero event to a full 120-unit step.
+- Stabilize menu width and icon columns across scrolling.
+- Replace the 100ms idle tray drain with an event-loop wakeup.
+- Recheck Geist rendering and Control Center contrast on matcha hardware.
+
+## Merge verdict — `feature/eng-menubar-tray`
+
+**REQUEST CHANGES — do not merge yet.**
+
+Keep the existing architecture and renderer design. The remaining work is concentrated in lifecycle correctness, input routing, responsive layout and fallback behavior. The fullscreen tooltip defect alone blocks approval.
+EXIT:0
+39:    adapt_bar_tray, axis_to_sni_delta, bar_glass_base_from_config, build_app_menu,
+42:    overflow_items, route_bar_click, route_menu_press, scroll_menu_view_with_limit,
+117:    input_sent: Option<Vec<(i32, i32, i32, i32)>>,
+119:    prev_damage: Option<(i32, i32, i32, i32)>,
+184:    bar_glass_base: BarGlass,
+195:    pending_menu: PendingMenuState,
+198:    menu_captured_handles: HashMap<WindowTargetId, (ObjectId, zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1)>,
+532:        if self.pending_menu.is_pending() {
+682:                ls.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+690:                let kb = if self.menu.is_some() || self.pending_menu.is_pending() {
+691:                    KeyboardInteractivity::Exclusive
+741:                                  input_sent: None,
+742:                                  prev_damage: None,
+761:        let want_menu = self.menu.is_some() || self.pending_menu.is_pending();
+773:            // (KeyboardInteractivity::None) and interactive menu (Exclusive).
+797:            && !self.pending_menu.is_pending()
+810:        if let Some((req_id, _, _)) = self.pending_menu.cancel() {
+813:        self.menu_captured_handles.clear();
+829:            if let Some((req_id, _, _)) = self.pending_menu.cancel() {
+844:        self.menu_captured_handles.clear();
+851:        if let Some((old_id, _, _)) = self.pending_menu.cancel() {
+855:        self.pending_menu.start(req_id, key.clone(), anchor);
+859:            self.pending_menu.cancel();
+883:        self.menu_captured_handles.clear();
+886:            self.menu_captured_handles.insert(tok, (obj_id, handle));
+909:                            self.menu_captured_handles.insert(tok, (obj_id, handle));
+996:                let captured = self.menu_captured_handles.clone();
+1001:                            let _ = self.daemon(&["settings", "show"]);
+1004:                            let _ = self.daemon(&["lock"]);
+1067:                    if self.pending_menu.active.as_ref().is_some_and(|(_, k, _)| {
+1070:                        self.pending_menu.cancel();
+1102:                    let Some((_, _, anchor)) = self.pending_menu.take_matching(request_id, &key) else {
+1155:                TrayEvent::MenuInvalidated { request_id } => {
+1156:                    let pending_match = self.pending_menu.take_matching_id(request_id).is_some();
+1167:                        self.menu_captured_handles.clear();
+1178:                        .pending_menu
+1363:        if self.menu.is_none() && !self.pending_menu.is_pending() && self.tooltip_shown.is_none() {
+1496:            if should_send_input_region(&surf.input_sent, &regions) {
+1500:                    surf.input_sent = Some(regions);
+1585:        if should_send_input_region(&surf.input_sent, &regions) {
+1589:                surf.input_sent = Some(regions);
+1606:        let (ux, uy, uw, uh) = union_damage_rect(surf.prev_damage, curr, bw, bh);
+1607:        surf.prev_damage = curr;
+1701:                        self.bar_glass = effective_bar_glass(self.bar_glass_base, self.solid);
+1817:                let _ = self.daemon(&["settings", "show"]);
+1885:                menu.reseed_icons(
+1917:    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+1931:            if let Some((req_id, _, _)) = self.pending_menu.cancel() {
+1935:            self.menu_captured_handles.clear();
+1991:        if self.menu.is_none() && self.pending_menu.is_pending() {
+2025:                    menu.handle_key_with_limit(key, max_rows)
+2090:                let effect = self.modk.as_mut().unwrap().handle_key(key);
+2229:                    match self.grid.handle_key(key) {
+2309:                                    if self.menu.is_none() && !self.pending_menu.is_pending() =>
+2441:                            if self.pending_menu.is_pending() {
+2447:                        let press_effect = route_menu_press(self.menu.as_ref().unwrap(), hit, button);
+2818:    let bar_glass_base = bar_glass_base_from_config(&cfg);
+2819:    let bar_glass = effective_bar_glass(bar_glass_base, solid);
+2889:        bar_glass_base,
+2900:        pending_menu: PendingMenuState::default(),
+2903:        menu_captured_handles: HashMap::new(),
+2928:            if app.menu.is_none() && !app.pending_menu.is_pending() && app.tooltip_shown.is_none() {
+310:    pub fn inline_cache_len(&self) -> usize {
+336:pub fn seed_tray_pixmap_for_menu(
+390:                        seed_tray_pixmap_for_menu(cache, &item.key, best, extra_scale)
+967:pub fn route_menu_press(
+1003:pub fn menu_max_rows_for_output(view: &MenuView, output_h: f32) -> usize {
+1088:    pub pending_submenu: Option<(i32, bool)>,
+1110:            pending_submenu: None,
+1152:            pending_submenu: None,
+1171:            self.refresh_tray(tree, roots, cache, tracker, extra_scale);
+1178:    pub fn refresh_tray(
+1210:        if let Some((pending_id, focus_child)) = self.pending_submenu {
+1229:                    self.pending_submenu = None;
+1235:                self.pending_submenu = None;
+1276:    /// clears any stale sibling, records `pending_submenu` + focus intent,
+1279:    pub fn open_submenu(
+1320:                    self.pending_submenu = None;
+1326:            self.pending_submenu = Some((parent_id, focus_child));
+1331:    pub fn cancel_pending_submenu(&mut self) {
+1332:        self.pending_submenu = None;
+1336:        self.pending_submenu = None;
+1370:                    self.pending_submenu = None;
+1395:                    self.pending_submenu = None;
+1437:                if self.child_focused || self.child.is_some() || self.pending_submenu.is_some() {
+1472:                if self.child.is_some() || self.pending_submenu.is_some() {
+2073:        let _ = ms.open_submenu(10, false, &[], &mut cache, &mut tracker, 1.0);
+2077:        let need_fetch = ms.open_submenu(20, true, &[], &mut cache, &mut tracker, 1.0);
+2080:        assert_eq!(ms.pending_submenu, Some((20, true)));
+2093:        ms.refresh_tray(updated.clone(), &[], &mut cache, &mut tracker, 1.0);
+2094:        assert_eq!(ms.pending_submenu, None);
+2103:        ms.pending_submenu = Some((20, false));
+2104:        ms.cancel_pending_submenu();
+2105:        ms.refresh_tray(updated, &[], &mut cache, &mut tracker, 1.0);
+2138:        assert_eq!(route_menu_press(&ms, Some(MenuHit::Parent(2)), BTN_LEFT), MenuPressEffect::Ignore);
+2139:        assert!(!ms.open_submenu(2, false, &[], &mut cache, &mut tracker, 1.0));
+2142:        assert_eq!(route_menu_press(&ms, Some(MenuHit::Parent(1)), BTN_RIGHT), MenuPressEffect::Ignore);
+2143:        assert_eq!(route_menu_press(&ms, Some(MenuHit::Parent(1)), BTN_MIDDLE), MenuPressEffect::Ignore);
+2144:        assert_eq!(route_menu_press(&ms, Some(MenuHit::Parent(3)), BTN_RIGHT), MenuPressEffect::Ignore);
+2145:        assert_eq!(route_menu_press(&ms, Some(MenuHit::Parent(3)), BTN_LEFT), MenuPressEffect::OpenSubmenu(3));
+2147:            route_menu_press(&ms, Some(MenuHit::Parent(1)), BTN_LEFT),
+2150:        assert_eq!(route_menu_press(&ms, None, BTN_LEFT), MenuPressEffect::CloseMenu);
+2190:    fn inline_menu_icon_cached_by_hash_and_rejects_oversized_png() {
+2257:        assert!(tracker.inline_cache_len() >= 1);
+
+exec
+/bin/bash -lc "tail -105 fleet-logs/astra-final-review.log | head -72; rg -n 'reconcile|resync|invalidate_menu|transfer_item|owner_changed|Work::|menu_session' tray/src/host.rs; rg -n 'max_visible|truncate_text|clamp|scroll' shell-renderer/src/menu.rs | head -45; git diff shell-renderer/src/icons.rs | head -76" in /home/hatch/workspace/matcha-eng-menubar-tray
+ succeeded in 0ms:
+
+**Fix:** Treat pending requests as cancellable interactive state. Handle outside-click, Escape, send rejection and compositor closure through the same cleanup path. Preserve the existing request-ID checks so cancelled requests cannot trigger ContextMenu fallback.
+
+### 8. P1 — Solid appearance becomes sticky
+
+`shell-ui/src/main.rs:1590–1594, 2643–2647`  
+`shell-ui/src/menubar.rs:69–77`
+
+Startup mapping is correct. Runtime toggling is broken:
+
+```rust
+self.bar_glass = if self.solid {
+    BarGlass::Solid
+} else {
+    self.bar_glass
+};
+```
+
+Turning Solid off retains `Solid`.
+
+**Fix:** Store the configured base bar mode independently and derive the effective glass mode whenever the override changes. Test Clear → Solid → Clear and Frosted → Solid → Frosted.
+
+### 9. P1 — Inline menu PNG allocation is insufficiently bounded
+
+`tray/src/model.rs:533–535`  
+`shell-ui/src/menubar.rs:567–574`  
+`shell-renderer/src/icons.rs:90–109`
+
+The 256 KiB limit applies to compressed input. The decoder allocates the reported output buffer before checking dimensions or decoded size. This runs synchronously on the shell UI thread.
+
+**Fix:** Enforce explicit dimension, pixel-count and decoded-byte limits before allocation. Reject unsupported formats early and fall back gracefully. Avoid repeatedly decoding identical inline images during submenu hover.
+
+## Phase 1 merge-gate audit
+
+| Previous gate | Result | Assessment |
+|---|---|---|
+| Owner-aware signal matching | Pass | Unique owner, object path and property-interface checks implemented. |
+| Watcher reconciliation | Partial | Election and replacement paths exist. Retained-owner recovery remains incomplete. |
+| Reliable lifecycle delivery | Partial | Lifecycle channels improved. Overflow reconciliation and UI rejection handling remain incomplete. |
+| Bounded asynchronous peer calls | Partial | Item fetches and menu requests moved off the host loop. External watcher registration and `GetAll` still execute inline at `host.rs:1363–1385`. |
+| Registration/removal consistency | Pass for normal operation | Validation, centralized removal and retry retention implemented. |
+| Deadline refresh | Pass | Absolute deadlines and in-flight refetch handling implemented. |
+| Cancellable menu sessions | Partial | Host request IDs and late-reply rejection work. Shell pending-state handling remains incomplete. |
+| Lazy submenus | Partial | Protocol support works. UI materialization fails. |
+| Attention ordering and pixmap sharing | Pass | Ordered candidates, shared buffers and caps implemented. |
+| Private-bus coverage | Partial | Meaningful improvement, particularly named-owner updates, debounce, cancellation and watcher death. |
+
+The Phase 1 fixes are substantial. I would reopen the reconciliation and end-to-end session gates.
+
+## Phase 2 — Tahoe and token review
+
+The renderer is the strongest part of this branch.
+
+| Area | Assessment |
+|---|---|
+| Bar geometry | 32px height, 16px margins, 18px icons and 28px pitch give the intended compact desktop rhythm. |
+| Typography | 13px shared baseline, 600 app label and 500 menu labels follow the documented lock. |
+| Glass | Scrim 0.40, tinted 0.58, solid 0.96 and panel 0.88 are implemented. |
+| Menu geometry | 12px outer radius, 6px inset and 6px selection radius form a coherent concentric system. |
+| API | Pure layout functions, typed hits, renderer-independent tray models and compatibility wrappers are good boundaries. |
+| Responsive behavior | Needs the output-aware viewport and text fixes above. |
+
+I verified the documented locks against the implementation and repository roadmap. A standalone `TOKENS` specification was unavailable in this checkout. The proofs also use fallback fonts, so final Geist typography remains unverified.
+
+### Additional wiring findings
+
+- **Cache seeding:** `menubar.rs:178–201, 255–268, 748` seeds tray pixmaps for 18px icons. Overflow reuses those paths in 16px menu rows, requesting different raster keys. Seed overflow icons at `MENU_ICON_SIZE` too. Re-seed active inline menu icons on scale changes.
+- **SHM damage:** `main.rs:1484–1500` damages only current content bounds. Closing a flyout or shrinking a menu can leave stale pixels. Damage the union of previous and current bounds.
+- **Daemon verbs:** Control Center, notifications, settings and lock toggle verbs exist. Prefer `settings show` and the dedicated `lock` command for explicit menu actions. `daemon/src/state.rs:375–380` implements the latter.
+- **Blur:** The scene describes appropriate blur rectangles, but `main.rs` does not submit those rectangles through a compositor blur protocol. Verify Umbriel's namespace behavior on the actual fullscreen catcher before claiming panel-only blur.
+
+## Tests required before merge
+472:    reconcile_attempts: u8,
+473:    reconcile_retry_at: Option<Instant>,
+478:    menu_session: Option<MenuSession>,
+613:    fn invalidate_menu_session(&mut self, key: Option<&str>, send_closed: bool, reason: &str) {
+615:            .menu_session
+621:        if let Some(old) = self.menu_session.take() {
+638:    fn transfer_item_owner(&mut self, key: &str, new_owner: String, reason: &str) {
+639:        self.invalidate_menu_session(Some(key), true, reason);
+664:        self.invalidate_menu_session(Some(key), false, "item removed");
+778:                let matches = self.menu_session.as_ref().is_some_and(|s| {
+786:                        if let Some(s) = self.menu_session.as_mut() {
+797:                        self.menu_session = None;
+813:                    let Some(s) = self.menu_session.as_mut() else {
+903:        let Some((request_id, key, owner, menu_path)) = self.menu_session.as_mut().and_then(|s| {
+1019:                if let Some(old) = self.menu_session.take() {
+1039:                self.menu_session = Some(MenuSession {
+1052:                let target = self.menu_session.as_mut().and_then(|s| {
+1069:                let Some((owner, menu_path)) = self.menu_session.as_ref().and_then(|s| {
+1105:                    .menu_session
+1109:                    if let Some(old) = self.menu_session.take() {
+1141:                    self.reconcile_watcher(false).await;
+1154:                        self.transfer_item_owner(&key, new_owner.clone(), "owner transferred");
+1248:                let should_refresh = self.menu_session.as_ref().is_some_and(|s| {
+1260:                    .menu_session
+1271:    async fn reconcile_retained_owners(&mut self, refetch_unchanged: bool) {
+1284:                    self.transfer_item_owner(&key, new_owner.clone(), "owner changed on resync");
+1288:                        self.log(format!("tray: GetNameOwner({bus}) failed during resync: {e}"));
+1308:    async fn full_resync(&mut self) {
+1309:        self.log("tray: signal queue overflowed, running full resync".into());
+1310:        self.reconcile_watcher(true).await;
+1311:        self.reconcile_retained_owners(true).await;
+1317:    /// Returns `true` when reconciled cleanly, `false` when retry is needed.
+1318:    async fn reconcile_watcher(&mut self, force: bool) -> bool {
+1325:                    self.schedule_reconcile_retry();
+1332:                    self.reconcile_attempts = 0;
+1333:                    self.reconcile_retry_at = None;
+1342:                        self.reconcile_attempts = 0;
+1343:                        self.reconcile_retry_at = None;
+1347:                        self.reconcile_attempts = 0;
+1348:                        self.reconcile_retry_at = None;
+1351:                    self.schedule_reconcile_retry();
+1359:                        self.schedule_reconcile_retry();
+1366:        self.schedule_reconcile_retry();
+1370:    fn schedule_reconcile_retry(&mut self) {
+1371:        self.reconcile_attempts = self.reconcile_attempts.saturating_add(1);
+1372:        let ms = (150u64 << self.reconcile_attempts.saturating_sub(1).min(4)).min(2000);
+1373:        self.reconcile_retry_at = Some(Instant::now() + Duration::from_millis(ms));
+1381:        // Verify retained items are still live and reconcile owner changes.
+1383:            self.reconcile_retained_owners(false).await;
+1484:        self.reconcile_retained_owners(false).await;
+1491:            self.log("tray: reconciled with replacement StatusNotifierWatcher".into());
+1686:    // Bounded signal pump: on overflow set resync_flag so the loop performs
+1689:    let resync_flag = Arc::new(AtomicBool::new(false));
+1692:        let sig_resync = resync_flag.clone();
+1704:                                sig_resync.store(true, Ordering::Release);
+1723:        reconcile_attempts: 0,
+1724:        reconcile_retry_at: None,
+1729:        menu_session: None,
+1734:    let _ = host.reconcile_watcher(true).await;
+1749:        if resync_flag.swap(false, Ordering::AcqRel) {
+1750:            host.full_resync().await;
+1756:            .reconcile_retry_at
+1759:            host.reconcile_retry_at = None;
+1760:            if host.reconcile_attempts > MAX_INIT_RETRIES && host.ready_watcher.is_none() {
+1763:            let _ = host.reconcile_watcher(true).await;
+1780:        let retry_dl = host.reconcile_retry_at;
+1832:                host.reconcile_retry_at = None;
+1833:                if host.reconcile_attempts > MAX_INIT_RETRIES && host.ready_watcher.is_none() {
+1836:                let _ = host.reconcile_watcher(true).await;
+45:pub fn max_visible_rows_for_height(avail_h: f32, has_title: bool, has_subtitle: bool, total: usize) -> usize {
+55:    // First try without scroll indicators (when everything fits).
+56:    let no_scroll_rows = ((avail_h - overhead).max(0.0) / MENU_ROW_H).floor() as usize;
+57:    if total <= no_scroll_rows {
+60:    // Reserve space for both scroll indicators when scrollable.
+61:    let with_scroll_overhead = overhead + 2.0 * MENU_SCROLL_H;
+62:    let rows = ((avail_h - with_scroll_overhead).max(0.0) / MENU_ROW_H).floor() as usize;
+63:    rows.clamp(MENU_MIN_VISIBLE_ROWS, MENU_MAX_VISIBLE_ROWS)
+68:pub fn truncate_text(text: &str, max_w: f32, size: f32, weight: u16) -> String {
+178:    pub scroll: usize,
+229:    need.clamp(MENU_MIN_W, MENU_MAX_W)
+284:/// Visible rows derive from `avail_h` (clamped `[4, 24]`). Long labels and
+293:    let max_rows = max_visible_rows_for_height(avail_h, title.is_some(), subtitle.is_some(), total);
+294:    let max_scroll = total.saturating_sub(max_rows);
+295:    let start = view.scroll.min(max_scroll);
+336:            let clamped = truncate_text(t, hw, MENU_TITLE_SIZE, 600);
+338:                TextItem::new(hx, y + 2.0, hw, &clamped, MENU_TITLE_SIZE, primary()).weight(600),
+343:            let clamped = truncate_text(sub, hw, MENU_SUBTITLE_SIZE, 400);
+345:                TextItem::new(hx, y + 1.0, hw, &clamped, MENU_SUBTITLE_SIZE, secondary()),
+443:            let sc_text = truncate_text(&e.shortcut, max_sw, MENU_SHORTCUT_SIZE, 400);
+458:        let label_text = truncate_text(&e.label, label_w, MENU_LABEL_SIZE, 400);
+518:    // Align child top row with parent row, then clamp independently within
+523:        child_y_raw.clamp(MENU_RIM, max_child_y)
+586:/// renderer's width estimate (delegates to `truncate_text`).
+587:fn clamp_line(text: &str, max_w: f32, weight: u16) -> String {
+588:    truncate_text(text, max_w, TOOLTIP_TEXT_SIZE, weight)
+593:/// clamped to 320px). Emits an EMPTY `input_regions` so pointer events
+599:    let title_line = (!t.is_empty()).then(|| clamp_line(t, max_text_w, 600));
+600:    let body_line = b.map(|s| clamp_line(s, max_text_w, 400));
+618:    let pill_w = (content_w + 2.0 * TOOLTIP_PAD_X).clamp(48.0, TOOLTIP_MAX_W);
+673:    fn menu_panel_width_clamps_to_220_and_360() {
+713:            scroll: 0,
+766:    fn menu_panel_scroll_caps_at_24_and_shows_indicators() {
+768:        let top = MenuView { entries: entries.clone(), scroll: 0, ..Default::default() };
+775:        let mid = MenuView { entries: entries.clone(), scroll: 4, ..Default::default() };
+782:        let end = MenuView { entries, scroll: 99, ..Default::default() };
+823:    fn tooltip_pill_is_click_through_two_lines_clamped() {
+862:            scroll: 35, // scrolled to very bottom
+diff --git a/shell-renderer/src/icons.rs b/shell-renderer/src/icons.rs
+index 214af46..ba476ef 100644
+--- a/shell-renderer/src/icons.rs
++++ b/shell-renderer/src/icons.rs
+@@ -81,10 +81,54 @@ fn rasterize_svg(path: &Path, px: u32) -> Result<RgbaImage, String> {
+ }
+ 
+ fn decode_png(path: &Path) -> Result<RgbaImage, String> {
+-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+-    let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+-        .read_info().map_err(|e| format!("{}: {e}", path.display()))?;
+-    let mut buf = vec![0u8; reader.output_buffer_size().ok_or("png too large")?];
++    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
++    decode_png_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))
++}
++
++/// Maximum width or height accepted by `decode_png_bytes` before allocation.
++pub const MAX_PNG_DIM: u32 = 256;
++/// Maximum decoded buffer size (bytes) accepted by `decode_png_bytes` before allocation.
++pub const MAX_PNG_DECODED_BYTES: usize = 256 * 1024;
++
++/// Decode an in-memory PNG byte slice into straight-alpha RGBA8.
++/// Shared by file-based `rasterize` and DBusMenu `icon-data` cache seeding.
++/// Enforces explicit dimension, bit-depth, color-type, and decoded byte limits
++/// from the PNG header BEFORE allocating any output buffer.
++pub fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
++    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
++        .read_info()
++        .map_err(|e| e.to_string())?;
++    let hdr = reader.info();
++    let (hw, hh) = (hdr.width, hdr.height);
++    if hw == 0 || hh == 0 || hw > MAX_PNG_DIM || hh > MAX_PNG_DIM {
++        return Err(format!("png dimensions {hw}x{hh} exceed {MAX_PNG_DIM}x{MAX_PNG_DIM} limit"));
++    }
++    if hdr.bit_depth != png::BitDepth::Eight {
++        return Err(format!("unsupported png bit depth {:?}", hdr.bit_depth));
++    }
++    match hdr.color_type {
++        png::ColorType::Rgba
++        | png::ColorType::Rgb
++        | png::ColorType::GrayscaleAlpha
++        | png::ColorType::Grayscale => {}
++        other => return Err(format!("unsupported png color type {other:?}")),
++    }
++    let rgba_bytes = (hw as usize)
++        .checked_mul(hh as usize)
++        .and_then(|px| px.checked_mul(4))
++        .ok_or("png decoded size overflow")?;
++    if rgba_bytes > MAX_PNG_DECODED_BYTES {
++        return Err(format!(
++            "png decoded RGBA size {rgba_bytes} exceeds {MAX_PNG_DECODED_BYTES} byte limit"
++        ));
++    }
++    let out_size = reader.output_buffer_size().ok_or("png too large")?;
++    if out_size > MAX_PNG_DECODED_BYTES {
++        return Err(format!(
++            "png output buffer size {out_size} exceeds {MAX_PNG_DECODED_BYTES} byte limit"
++        ));
++    }
++    let mut buf = vec![0u8; out_size];
+     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+     buf.truncate(info.buffer_size());
+     let (w, h) = (info.width, info.height);
+@@ -96,11 +140,8 @@ fn decode_png(path: &Path) -> Result<RgbaImage, String> {
+             .flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+         png::ColorType::Grayscale => buf.iter()
+             .flat_map(|&v| [v, v, v, 255]).collect(),
+-        other => return Err(format!("{}: unsupported png color type {other:?}", path.display())),
++        other => return Err(format!("unsupported png color type {other:?}")),
+     };
+-    if info.bit_depth != png::BitDepth::Eight {
+-        return Err(format!("{}: unsupported png bit depth {:?}", path.display(), info.bit_depth));
+-    }
+     Ok(RgbaImage { w, h, rgba })
+ }
+ 
+
+exec
+/bin/bash -lc "tail -180 fleet-logs/astra-final-review.log | head -76; nl -ba shell-ui/src/main.rs | sed -n '757,792p;868,922p;1005,1036p;1874,1898p;1990,2044p;2322,2368p'; rg -n '512|decode_png\\(|rasterize\\(' shell-renderer/src/icons.rs; rg -n '512x512' shell-ui/src" in /home/hatch/workspace/matcha-eng-menubar-tray
+ succeeded in 0ms:
+
+When `MenuUpdated` arrives, `refresh_tray()` rebuilds only an existing child. Consequently, the newly populated submenu remains invisible until another interaction. A previously opened sibling can also remain displayed.
+
+**Fix:** Record the pending parent ID and keyboard-focus intent immediately. Materialize the requested child on refresh, clear stale siblings, and cancel pending intent on navigation away or dismissal.
+
+The private-bus test at `tray/tests/bus.rs:724` proves transport and population. It misses this UI failure.
+
+### 3. P1 — Disabled submenus and secondary buttons can execute actions
+
+`shell-renderer/src/menu.rs:389`  
+`shell-ui/src/main.rs:2231–2233, 2278–2315`  
+`shell-ui/src/menubar.rs:1032–1034`
+
+All non-separator rows receive hitboxes, including disabled entries. The press handler checks `is_sub` before `enabled`, allowing disabled submenu parents to open.
+
+The same handler activates regular rows on left, middle **and right** presses. Right-clicking Quit or Close Window can execute it immediately.
+
+**Fix:** Require an enabled entry before opening or activating it. Restrict ordinary menu activation to the primary button. Preserve secondary and middle-button behavior on the bar itself.
+
+Also pass `event.time` instead of `0` for keyboard activation at `main.rs:1889`.
+
+### 4. P1 — Phase 1 ownership recovery remains incomplete
+
+`tray/src/host.rs:568–601, 1094–1129, 1236–1252, 1320–1336, 1412–1435`
+
+Normal owner/path matching is fixed. Overflow recovery is still insufficient:
+
+- Watcher-mode `full_resync()` skips ownership reconciliation.
+- Host-mode reconciliation skips existing keys before resolving their current owners.
+- Fetches continue targeting the cached unique owner.
+- Ownership transfer clears the host menu session without notifying the shell that its displayed session is invalid.
+
+If a named service changes owners while signals overflow, the shell can retain the previous owner's state. An already-open menu can become inert even after an ordinary ownership transfer.
+
+**Fix:** Re-resolve every retained registration during full reconciliation, compare unique owners, invalidate generations, and explicitly notify the UI when a session becomes invalid. Reconcile watcher ownership in both modes.
+
+Add a private-bus replacement test where the old owner remains connected and the registered key stays unchanged.
+
+### 5. P1 — Window actions can target the wrong window
+
+`shell-ui/src/menubar.rs:644–669, 695–721`  
+`shell-ui/src/main.rs:828–838, 925–937, 1631–1644`
+
+The Window menu stores mutable vector indices. Activation later resolves the current vector entry and searches by app ID plus title. Duplicate titles and list changes can select the wrong window.
+
+Close and Minimize resolve whichever handle is focused at activation time. Exclusive menu keyboard focus can change that state. Additionally, “Quit {app}” calls the same single-window `close()` operation as Close Window.
+
+Fallback window sources still receive enabled activation rows despite having no activation capability.
+
+**Fix:** Capture stable compositor handle identities when constructing the menu. Validate them at activation, disable unsupported operations, and label single-window close accurately. Only advertise Quit when an actual application-quit operation exists.
+
+### 6. P1 — Long menus and labels can escape their geometry
+
+`shell-renderer/src/menu.rs:222–249, 372–386, 420–441`  
+`shell-ui/src/menubar.rs:1187–1198`  
+`shell-renderer/src/text.rs:87, 240–277`  
+`shell-renderer/src/gpu.rs:511–513`
+
+The fixed 24-row viewport can exceed the available logical display height. A full header plus 24 ordinary rows already consumes 734 logical pixels before scroll indicators, shadow and bar offset. A flyout near the bottom is even more vulnerable.
+
+The placement clamp cannot shrink an oversized scene. Its minimum Y effectively preserves the bar offset while allowing content below the output.
+
+Helium's clipping assumption also needs correction. `Wrap::None` does not establish a per-label clipping region. CPU drawing blends against the image bounds, and GPU text bounds cover the entire surface. Long labels can overlap shortcuts or escape the glass panel.
+
+**Fix:** Derive visible rows from available output height, reposition flyouts independently, and implement measured ellipsis or actual per-item clipping on both backends.
+
+### 7. P1 — Pending menu requests lack a complete dismissal path
+
+`shell-ui/src/main.rs:740–760, 810–826, 1067–1098, 1795–1797, 1843–1845`
+
+While a tray menu is pending, there is no interactive catcher because `sync_menu_surface()` considers only an established menu. Escape handling also requires `self.menu.is_some()`.
+
+A slow peer can therefore open its menu after the user has clicked elsewhere. The request send result is ignored, leaving a highlighted bar item indefinitely if the worker rejects the command.
+
+Compositor-initiated surface closure removes the surface without clearing the logical menu session.
+
+   757	        self.mark_panel_dirty();
+   758	    }
+   759	
+   760	    fn sync_menu_surface(&mut self, qh: &QueueHandle<Self>) {
+   761	        let want_menu = self.menu.is_some() || self.pending_menu.is_pending();
+   762	        let want_tooltip = !want_menu && self.tooltip_shown.is_some();
+   763	        if !want_menu && !want_tooltip {
+   764	            self.surfaces.retain(|s| s.kind != Kind::Menu);
+   765	            self.menu_hits.clear();
+   766	            self.menu_surface_is_tooltip = false;
+   767	            return;
+   768	        }
+   769	        let is_tooltip = want_tooltip;
+   770	        let has_surface = self.surfaces.iter().any(|s| s.kind == Kind::Menu);
+   771	        if has_surface && self.menu_surface_is_tooltip != is_tooltip {
+   772	            // Recreate surface when switching between click-through tooltip
+   773	            // (KeyboardInteractivity::None) and interactive menu (Exclusive).
+   774	            self.surfaces.retain(|s| s.kind != Kind::Menu);
+   775	        }
+   776	        self.menu_surface_is_tooltip = is_tooltip;
+   777	        if !self.surfaces.iter().any(|s| s.kind == Kind::Menu) {
+   778	            self.make_surface(qh, Kind::Menu);
+   779	        }
+   780	        self.mark_dirty(Kind::Menu);
+   781	    }
+   782	
+   783	    fn alloc_request_id(&mut self) -> u64 {
+   784	        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+   785	        self.next_request_id
+   786	    }
+   787	
+   788	    fn alloc_window_token(&mut self) -> WindowTargetId {
+   789	        self.next_window_token = self.next_window_token.wrapping_add(1).max(1);
+   790	        WindowTargetId(self.next_window_token)
+   791	    }
+   792	
+   868	    ) -> Option<(ObjectId, zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1)> {
+   869	        if self.window_source != WindowSource::WlrForeignToplevel {
+   870	            return None;
+   871	        }
+   872	        self.wlr_handles
+   873	            .iter()
+   874	            .find(|(_, (_, info))| info.activated)
+   875	            .map(|(id, (h, _))| (id.clone(), h.clone()))
+   876	    }
+   877	
+   878	    fn open_local_bar_menu(&mut self, hit: BarHit, anchor: Rect, qh: &QueueHandle<Self>) {
+   879	        if self.bar_state.open.as_ref() == Some(&hit) && self.menu.is_some() {
+   880	            self.close_menu(qh);
+   881	            return;
+   882	        }
+   883	        self.menu_captured_handles.clear();
+   884	        let focused_target = if let Some((obj_id, handle)) = self.focused_wlr_handle_entry() {
+   885	            let tok = self.alloc_window_token();
+   886	            self.menu_captured_handles.insert(tok, (obj_id, handle));
+   887	            Some(tok)
+   888	        } else {
+   889	            None
+   890	        };
+   891	        let state = match &hit {
+   892	            BarHit::AppMenu => {
+   893	                let (view, actions) = build_app_menu(&self.focused_app, focused_target);
+   894	                MenuState::local(MenuSource::App, view, actions, anchor, hit)
+   895	            }
+   896	            BarHit::Menu(0) => {
+   897	                let entries: Vec<WindowMenuEntry> = if self.window_source == WindowSource::WlrForeignToplevel {
+   898	                    let snapshot: Vec<_> = self
+   899	                        .wlr_handles
+   900	                        .iter()
+   901	                        .map(|(obj_id, (handle, info))| {
+   902	                            (obj_id.clone(), handle.clone(), info.clone())
+   903	                        })
+   904	                        .collect();
+   905	                    snapshot
+   906	                        .into_iter()
+   907	                        .map(|(obj_id, handle, info)| {
+   908	                            let tok = self.alloc_window_token();
+   909	                            self.menu_captured_handles.insert(tok, (obj_id, handle));
+   910	                            WindowMenuEntry {
+   911	                                target: Some(tok),
+   912	                                title: info.title,
+   913	                                app_id: info.app_id,
+   914	                                activated: info.activated,
+   915	                                can_activate: true,
+   916	                            }
+   917	                        })
+   918	                        .collect()
+   919	                } else {
+   920	                    // ext-foreign-toplevel-list and /proc cannot activate windows.
+   921	                    self.windows
+   922	                        .iter()
+  1005	                        }
+  1006	                        LocalAction::CloseWindow(Some(tok)) => {
+  1007	                            if let Some((obj_id, handle)) = captured.get(&tok) {
+  1008	                                if self.wlr_handles.contains_key(obj_id) {
+  1009	                                    handle.close();
+  1010	                                }
+  1011	                            }
+  1012	                        }
+  1013	                        LocalAction::MinimizeWindow(Some(tok)) => {
+  1014	                            if let Some((obj_id, handle)) = captured.get(&tok) {
+  1015	                                if self.wlr_handles.contains_key(obj_id) {
+  1016	                                    handle.set_minimized();
+  1017	                                }
+  1018	                            }
+  1019	                        }
+  1020	                        LocalAction::ActivateWindow(tok) => {
+  1021	                            if let Some((obj_id, handle)) = captured.get(&tok) {
+  1022	                                if self.wlr_handles.contains_key(obj_id) {
+  1023	                                    if let Some(seat) = self.seat_state.seats().next() {
+  1024	                                        handle.activate(&seat);
+  1025	                                    }
+  1026	                                }
+  1027	                            }
+  1028	                        }
+  1029	                        LocalAction::CloseWindow(None) | LocalAction::MinimizeWindow(None) => {}
+  1030	                        LocalAction::OverflowItemClick(key) => {
+  1031	                            let item_is_menu = self
+  1032	                                .tray_items
+  1033	                                .iter()
+  1034	                                .find(|it| it.key == key)
+  1035	                                .map(|it| it.item_is_menu)
+  1036	                                .unwrap_or(false);
+  1874	            self.bar_tray = adapt_bar_tray(
+  1875	                &self.tray_items,
+  1876	                &self.tray_roots,
+  1877	                &mut self.icons,
+  1878	                &mut self.tray_icons,
+  1879	                self.bar_scale,
+  1880	            );
+  1881	        }
+  1882	        if menu_changed || bar_changed {
+  1883	            self.menu_scale = self.bar_scale.max(if menu_changed { factor.max(1) as f32 } else { 1.0 });
+  1884	            if let Some(menu) = &mut self.menu {
+  1885	                menu.reseed_icons(
+  1886	                    &self.tray_roots,
+  1887	                    &mut self.icons,
+  1888	                    &mut self.tray_icons,
+  1889	                    self.menu_scale,
+  1890	                );
+  1891	            }
+  1892	        }
+  1893	    }
+  1894	    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>,
+  1895	                         _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+  1896	    fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>,
+  1897	             surface: &wl_surface::WlSurface, _: u32) {
+  1898	        for s in &mut self.surfaces {
+  1990	        // Active bar/tray menu (or pending OpenMenu request) owns keyboard first.
+  1991	        if self.menu.is_none() && self.pending_menu.is_pending() {
+  1992	            if event.keysym == Keysym::Escape {
+  1993	                self.close_menu(qh);
+  1994	                self.draw_dirty(qh);
+  1995	            }
+  1996	            return;
+  1997	        }
+  1998	        if self.menu.is_some() {
+  1999	            let nav_key = match event.keysym {
+  2000	                Keysym::Up => Some(MenuNavKey::Up),
+  2001	                Keysym::Down => Some(MenuNavKey::Down),
+  2002	                Keysym::Left => Some(MenuNavKey::Left),
+  2003	                Keysym::Right => Some(MenuNavKey::Right),
+  2004	                Keysym::Return | Keysym::KP_Enter => Some(MenuNavKey::Enter),
+  2005	                Keysym::Escape => Some(MenuNavKey::Escape),
+  2006	                Keysym::Home => Some(MenuNavKey::Home),
+  2007	                Keysym::End => Some(MenuNavKey::End),
+  2008	                _ => None,
+  2009	            };
+  2010	            if let Some(key) = nav_key {
+  2011	                let menu_out_h = self
+  2012	                    .surfaces
+  2013	                    .iter()
+  2014	                    .find(|s| s.kind == Kind::Menu)
+  2015	                    .map(|s| s.height as f32)
+  2016	                    .unwrap_or(1080.0);
+  2017	                let effect = {
+  2018	                    let menu = self.menu.as_mut().unwrap();
+  2019	                    let active_view = if menu.child_focused {
+  2020	                        menu.child.as_ref().map(|(_, c)| c).unwrap_or(&menu.root)
+  2021	                    } else {
+  2022	                        &menu.root
+  2023	                    };
+  2024	                    let max_rows = menu_max_rows_for_output(active_view, menu_out_h);
+  2025	                    menu.handle_key_with_limit(key, max_rows)
+  2026	                };
+  2027	                match effect {
+  2028	                    MenuNavEffect::None => {}
+  2029	                    MenuNavEffect::Changed => self.mark_dirty(Kind::Menu),
+  2030	                    MenuNavEffect::OpenSubmenu { id, .. } => {
+  2031	                        let req = if let Some(menu) = &mut self.menu {
+  2032	                            let need = menu.open_submenu(
+  2033	                                id,
+  2034	                                key == MenuNavKey::Right,
+  2035	                                &self.tray_roots,
+  2036	                                &mut self.icons,
+  2037	                                &mut self.tray_icons,
+  2038	                                self.menu_scale,
+  2039	                            );
+  2040	                            if need {
+  2041	                                if let MenuSource::Tray { request_id, .. } = menu.source {
+  2042	                                    Some(request_id)
+  2043	                                } else {
+  2044	                                    None
+  2322	                        }
+  2323	                    } else if kind == Kind::Menu && self.menu.is_some() {
+  2324	                        let hit = hit_test(&self.menu_hits, px, py).map(|(_, h)| *h);
+  2325	                        let mut changed = false;
+  2326	                        let mut open_sub: Option<(i32, Option<u64>)> = None;
+  2327	                        if let Some(menu) = &mut self.menu {
+  2328	                            match hit {
+  2329	                                Some(MenuHit::Parent(id)) => {
+  2330	                                    let enabled = menu.is_entry_enabled(id, false);
+  2331	                                    let target = enabled.then_some(id);
+  2332	                                    if menu.root.hover != target || menu.child_focused {
+  2333	                                        menu.root.hover = target;
+  2334	                                        menu.child_focused = false;
+  2335	                                        changed = true;
+  2336	                                    }
+  2337	                                    if enabled && menu.is_submenu_entry(id) {
+  2338	                                        // Immediate submenu open on hover (documented policy):
+  2339	                                        // shows already-populated children right away and sends
+  2340	                                        // OpenSubmenu at most once per row per session.
+  2341	                                        let need = menu.open_submenu(
+  2342	                                            id,
+  2343	                                            false,
+  2344	                                            &self.tray_roots,
+  2345	                                            &mut self.icons,
+  2346	                                            &mut self.tray_icons,
+  2347	                                            self.menu_scale,
+  2348	                                        );
+  2349	                                        let req_id = if need {
+  2350	                                            if let MenuSource::Tray { request_id, .. } = menu.source {
+  2351	                                                Some(request_id)
+  2352	                                            } else {
+  2353	                                                None
+  2354	                                            }
+  2355	                                        } else {
+  2356	                                            None
+  2357	                                        };
+  2358	                                        open_sub = Some((id, req_id));
+  2359	                                        changed = true;
+  2360	                                    } else if menu.child.is_some() || menu.pending_submenu.is_some() {
+  2361	                                        menu.close_child();
+  2362	                                        changed = true;
+  2363	                                    }
+  2364	                                }
+  2365	                                Some(MenuHit::Child(id)) => {
+  2366	                                    if let Some((_, child)) = &mut menu.child {
+  2367	                                        let enabled = child
+  2368	                                            .entries
+44:pub fn rasterize(path: &Path, px: u32) -> Result<RgbaImage, String> {
+50:            let img = decode_png(path)?;
+83:fn decode_png(path: &Path) -> Result<RgbaImage, String> {
+216:            match rasterize(&key.path, key.px) {
+240:                    let res = rasterize(&key.path, key.px);
+336:            let img = rasterize(&breeze("apps/48/system-file-manager.svg"), px).unwrap();
+345:            let img = rasterize(&owned(name), 96).unwrap();
+352:        let img = rasterize(&breeze("status/22/audio-volume-high-symbolic.svg"), 32).unwrap();
+372:        let img = rasterize(&path, 135).unwrap();
+434:        assert!(atlas.w >= 512, "atlas grew to {}", atlas.w);
+shell-ui/src/main.rs:214:                            format!("512x512/apps/{n}.png"), format!("128x128/apps/{n}.png"),
+shell-ui/src/main.rs:224:                        format!("{home}/.local/share/icons/hicolor/512x512/apps/{n}.png"),
+shell-ui/src/menubar.rs:2205:        // Crafted oversized PNG IHDR (512x512) with 0-byte IDAT and valid CRC.
+
+exec
+/bin/bash -lc "nl -ba shell-ui/src/main.rs | sed -n '209,239p;525,547p;817,868p;1062,1086p;2052,2065p;2376,2398p'; nl -ba shell-ui/src/menubar.rs | sed -n '1157,1176p;1188,1259p;1444,1475p'; rg -n 'decoded|decode_png|Close \\{|resolve_tray_item_icon_sized|menu_with_submenu_fit|effective_bar_glass' shell-ui/src/menubar.rs; rg -n 'blur_regions|Umbriel' README.md shell-renderer/README.md; rg -n 'MenuInvalidated|New Owner' tray/tests/bus.rs; rg -n 'state.open.as_ref' shell-renderer/src/scene.rs" in /home/hatch/workspace/matcha-eng-menubar-tray
+ succeeded in 0ms:
+   209	            let n = match icon { IconRef::Theme(t) => t.as_str(), _ => name };
+   210	            for root in ["/usr/share/icons/breeze-dark", "/usr/share/icons/breeze",
+   211	                         "/usr/share/icons/hicolor", "/usr/local/share/icons/hicolor"] {
+   212	                for rel in [format!("apps/48/{n}.svg"), format!("apps/scalable/{n}.svg"),
+   213	                            format!("scalable/apps/{n}.svg"), format!("256x256/apps/{n}.png"),
+   214	                            format!("512x512/apps/{n}.png"), format!("128x128/apps/{n}.png"),
+   215	                            format!("48x48/apps/{n}.png")] {
+   216	                    let p = PathBuf::from(root).join(&rel);
+   217	                    if p.exists() { return p; }
+   218	                }
+   219	            }
+   220	            let home = std::env::var("HOME").unwrap_or_default();
+   221	            for rel in [format!("/usr/share/pixmaps/{n}.png"),
+   222	                        format!("/usr/share/pixmaps/{n}.svg"),
+   223	                        format!("{home}/.local/share/icons/hicolor/scalable/apps/{n}.svg"),
+   224	                        format!("{home}/.local/share/icons/hicolor/512x512/apps/{n}.png"),
+   225	                        format!("{home}/.local/share/icons/hicolor/256x256/apps/{n}.png")] {
+   226	                let p = PathBuf::from(&rel);
+   227	                if p.exists() { return p; }
+   228	            }
+   229	            if let Ok(rd) = std::fs::read_dir(format!("{home}/.local/share/icons")) {
+   230	                for e in rd.flatten() {
+   231	                    for rel in [format!("apps/scalable/{n}.svg"), format!("scalable/apps/{n}.svg")] {
+   232	                        let p = e.path().join(&rel);
+   233	                        if p.exists() { return p; }
+   234	                    }
+   235	                }
+   236	            }
+   237	            breeze_icon("apps/48/system-file-manager.svg")
+   238	        }
+   239	    }
+   525	    fn menu_scene(&mut self, surf_w: f32, surf_h: f32) -> Surface {
+   526	        if let Some(menu) = &self.menu {
+   527	            let (surf, hits, _) = menu.compose(surf_w, surf_h, self.solid);
+   528	            self.menu_hits = hits;
+   529	            return surf;
+   530	        }
+   531	        self.menu_hits.clear();
+   532	        if self.pending_menu.is_pending() {
+   533	            // Transparent interactive catcher while OpenMenu is in flight:
+   534	            // intercepts outside clicks and pairs with exclusive keyboard Esc.
+   535	            return Surface {
+   536	                logical_size: (surf_w, surf_h),
+   537	                input_regions: vec![Rect::new(0.0, 0.0, surf_w, surf_h)],
+   538	                exclusive_zone: -1,
+   539	                ..Default::default()
+   540	            };
+   541	        }
+   542	        if let Some((_, anchor, title, body)) = &self.tooltip_shown {
+   543	            let mut pill = tooltip_pill(title, body.as_deref(), self.solid);
+   544	            let pw = pill.logical_size.0;
+   545	            let desired_x = anchor.x + (anchor.w - pw) * 0.5;
+   546	            let max_x = (surf_w - pw - MENU_EDGE_PAD).max(MENU_EDGE_PAD);
+   547	            let dx = desired_x.clamp(MENU_EDGE_PAD, max_x);
+   817	        self.sync_menu_surface(qh);
+   818	    }
+   819	
+   820	    fn open_menu_state(&mut self, state: MenuState, qh: &QueueHandle<Self>) {
+   821	        // Close any previous menu first (sending CloseMenu for tray source).
+   822	        if let Some(mut prev) = self.menu.take() {
+   823	            prev.cancel_pending_submenu();
+   824	            if let MenuSource::Tray { request_id, .. } = prev.source {
+   825	                let _ = self.tray.send(TrayCommand::CloseMenu { request_id });
+   826	            }
+   827	        }
+   828	        if !matches!(state.source, MenuSource::Tray { .. }) {
+   829	            if let Some((req_id, _, _)) = self.pending_menu.cancel() {
+   830	                let _ = self.tray.send(TrayCommand::CloseMenu { request_id: req_id });
+   831	            }
+   832	        }
+   833	        self.tooltip_hover = None;
+   834	        self.tooltip_shown = None;
+   835	        self.bar_state.open = Some(state.open_hit.clone());
+   836	        self.menu = Some(state);
+   837	        self.mark_dirty(Kind::Bar);
+   838	        self.sync_menu_surface(qh);
+   839	        self.prewarm(Kind::Menu);
+   840	    }
+   841	
+   842	    fn request_tray_menu(&mut self, key: String, anchor: Rect, qh: &QueueHandle<Self>) {
+   843	        self.dismiss_tooltip(qh);
+   844	        self.menu_captured_handles.clear();
+   845	        if let Some(mut prev) = self.menu.take() {
+   846	            prev.cancel_pending_submenu();
+   847	            if let MenuSource::Tray { request_id, .. } = prev.source {
+   848	                let _ = self.tray.send(TrayCommand::CloseMenu { request_id });
+   849	            }
+   850	        }
+   851	        if let Some((old_id, _, _)) = self.pending_menu.cancel() {
+   852	            let _ = self.tray.send(TrayCommand::CloseMenu { request_id: old_id });
+   853	        }
+   854	        let req_id = self.alloc_request_id();
+   855	        self.pending_menu.start(req_id, key.clone(), anchor);
+   856	        self.bar_state.open = Some(BarHit::Tray(key.clone()));
+   857	        if !self.tray.send(TrayCommand::OpenMenu { request_id: req_id, key }) {
+   858	            // Worker rejected/exited: clear highlight and pending state immediately.
+   859	            self.pending_menu.cancel();
+   860	            self.bar_state.open = None;
+   861	        }
+   862	        self.mark_dirty(Kind::Bar);
+   863	        self.sync_menu_surface(qh);
+   864	    }
+   865	
+   866	    fn focused_wlr_handle_entry(
+   867	        &self,
+   868	    ) -> Option<(ObjectId, zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1)> {
+  1062	                        _ => false,
+  1063	                    });
+  1064	                    if open_gone {
+  1065	                        self.close_menu(qh);
+  1066	                    }
+  1067	                    if self.pending_menu.active.as_ref().is_some_and(|(_, k, _)| {
+  1068	                        !self.tray_items.iter().any(|it| &it.key == k)
+  1069	                    }) {
+  1070	                        self.pending_menu.cancel();
+  1071	                        if self.menu.is_none() && self.bar_state.open.take().is_some() {
+  1072	                            self.mark_dirty(Kind::Bar);
+  1073	                        }
+  1074	                        self.sync_menu_surface(qh);
+  1075	                    }
+  1076	                    if self.tooltip_hover.as_ref().is_some_and(|(k, _, _)| {
+  1077	                        !self.tray_items.iter().any(|it| &it.key == k)
+  1078	                    }) {
+  1079	                        self.tooltip_hover = None;
+  1080	                    }
+  1081	                    if self.tooltip_shown.as_ref().is_some_and(|(k, _, _, _)| {
+  1082	                        !self.tray_items.iter().any(|it| &it.key == k)
+  1083	                    }) {
+  1084	                        self.dismiss_tooltip(qh);
+  1085	                    }
+  1086	                    self.prewarm(Kind::Bar);
+  2052	                        if let Some(request_id) = req {
+  2053	                            let _ = self.tray.send(TrayCommand::OpenSubmenu { request_id, id });
+  2054	                        }
+  2055	                        self.mark_dirty(Kind::Menu);
+  2056	                    }
+  2057	                    MenuNavEffect::Activate { id, .. } => {
+  2058	                        self.activate_menu_entry(id, event.time, qh);
+  2059	                    }
+  2060	                    MenuNavEffect::CloseMenu => {
+  2061	                        self.close_menu(qh);
+  2062	                    }
+  2063	                }
+  2064	                self.draw_dirty(qh);
+  2065	            }
+  2376	                                        }
+  2377	                                    }
+  2378	                                }
+  2379	                                None => {}
+  2380	                            }
+  2381	                        }
+  2382	                        if let Some((id, Some(request_id))) = open_sub {
+  2383	                            let _ = self.tray.send(TrayCommand::OpenSubmenu { request_id, id });
+  2384	                        }
+  2385	                        if changed {
+  2386	                            self.mark_dirty(Kind::Menu);
+  2387	                        }
+  2388	                    }
+  2389	                }
+  2390	                PointerEventKind::Leave { .. } => {
+  2391	                    if kind == Kind::Dock {
+  2392	                        self.state.dock_pointer = None;
+  2393	                        self.dock_hide_at = Some(Instant::now() + Duration::from_millis(700));
+  2394	                        self.mark_dirty(Kind::Dock);
+  2395	                    } else if kind == Kind::Bar {
+  2396	                        if self.bar_state.hover.take().is_some() {
+  2397	                            self.mark_dirty(Kind::Bar);
+  2398	                        }
+  1157	            child_focused: false,
+  1158	            icon_theme_path,
+  1159	        }
+  1160	    }
+  1161	
+  1162	    /// Re-seed active inline menu icons after a surface scale change.
+  1163	    pub fn reseed_icons(
+  1164	        &mut self,
+  1165	        roots: &[PathBuf],
+  1166	        cache: &mut IconCache,
+  1167	        tracker: &mut TrayIconTracker,
+  1168	        extra_scale: f32,
+  1169	    ) {
+  1170	        if let Some(tree) = self.tray_tree.clone() {
+  1171	            self.refresh_tray(tree, roots, cache, tracker, extra_scale);
+  1172	        }
+  1173	    }
+  1174	
+  1175	    /// Refresh an open tray menu from `MenuUpdated`, preserving hover ids,
+  1176	    /// materializing any pending lazy submenu request, and keeping open
+  1188	        let title = self.root.title.clone();
+  1189	        let subtitle = self.root.subtitle.clone();
+  1190	        let mut live_keys = HashSet::new();
+  1191	        let mut new_root = adapt_menu_node(
+  1192	            &tree,
+  1193	            title,
+  1194	            subtitle,
+  1195	            &self.icon_theme_path,
+  1196	            roots,
+  1197	            cache,
+  1198	            tracker,
+  1199	            &mut live_keys,
+  1200	            extra_scale,
+  1201	        );
+  1202	        if let Some(hid) = old_hover {
+  1203	            if new_root.entries.iter().any(|e| e.id == hid && e.enabled && !e.separator) {
+  1204	                new_root.hover = Some(hid);
+  1205	            }
+  1206	        }
+  1207	        new_root.scroll = old_scroll.min(new_root.entries.len().saturating_sub(1));
+  1208	        self.root = new_root;
+  1209	
+  1210	        if let Some((pending_id, focus_child)) = self.pending_submenu {
+  1211	            if let Some(parent_node) = find_node_by_id(&tree, pending_id) {
+  1212	                if !parent_node.visible_children().is_empty() {
+  1213	                    let mut child_view = adapt_menu_node(
+  1214	                        parent_node,
+  1215	                        None,
+  1216	                        None,
+  1217	                        &self.icon_theme_path,
+  1218	                        roots,
+  1219	                        cache,
+  1220	                        tracker,
+  1221	                        &mut live_keys,
+  1222	                        extra_scale,
+  1223	                    );
+  1224	                    if focus_child {
+  1225	                        child_view.hover = step_entry(&child_view.entries, None, 1);
+  1226	                    }
+  1227	                    self.child = Some((pending_id, child_view));
+  1228	                    self.child_focused = focus_child;
+  1229	                    self.pending_submenu = None;
+  1230	                } else {
+  1231	                    self.child = None;
+  1232	                    self.child_focused = false;
+  1233	                }
+  1234	            } else {
+  1235	                self.pending_submenu = None;
+  1236	                self.child = None;
+  1237	                self.child_focused = false;
+  1238	            }
+  1239	        } else if let Some((parent_id, old_child)) = self.child.take() {
+  1240	            if let Some(parent_node) = find_node_by_id(&tree, parent_id) {
+  1241	                let mut child_view = adapt_menu_node(
+  1242	                    parent_node,
+  1243	                    None,
+  1244	                    None,
+  1245	                    &self.icon_theme_path,
+  1246	                    roots,
+  1247	                    cache,
+  1248	                    tracker,
+  1249	                    &mut live_keys,
+  1250	                    extra_scale,
+  1251	                );
+  1252	                if let Some(ch) = old_child.hover {
+  1253	                    if child_view
+  1254	                        .entries
+  1255	                        .iter()
+  1256	                        .any(|e| e.id == ch && e.enabled && !e.separator)
+  1257	                    {
+  1258	                        child_view.hover = Some(ch);
+  1259	                    }
+  1444	            MenuNavKey::Enter => {
+  1445	                if self.child_focused {
+  1446	                    if let Some((_, child)) = &self.child {
+  1447	                        if let Some(id) = child.hover {
+  1448	                            if self.is_entry_enabled(id, true) {
+  1449	                                return MenuNavEffect::Activate { id, in_child: true };
+  1450	                            }
+  1451	                        }
+  1452	                    }
+  1453	                    MenuNavEffect::None
+  1454	                } else if let Some(id) = self.root.hover {
+  1455	                    if !self.is_entry_enabled(id, false) {
+  1456	                        MenuNavEffect::None
+  1457	                    } else if self.is_submenu_entry(id) {
+  1458	                        let request_fetch = matches!(self.source, MenuSource::Tray { .. })
+  1459	                            && !self.requested_submenus.contains(&id);
+  1460	                        MenuNavEffect::OpenSubmenu { id, request_fetch }
+  1461	                    } else {
+  1462	                        MenuNavEffect::Activate {
+  1463	                            id,
+  1464	                            in_child: false,
+  1465	                        }
+  1466	                    }
+  1467	                } else {
+  1468	                    MenuNavEffect::None
+  1469	                }
+  1470	            }
+  1471	            MenuNavKey::Escape => {
+  1472	                if self.child.is_some() || self.pending_submenu.is_some() {
+  1473	                    self.close_child();
+  1474	                    MenuNavEffect::Changed
+  1475	                } else {
+19:use matcha_render::icons::{decode_png_bytes, resize_bilinear, IconCache, IconKey, RgbaImage};
+21:    max_visible_rows_for_height, menu_panel_fit, menu_with_submenu_fit, MenuEntry, MenuHit,
+73:pub fn effective_bar_glass(base: BarGlass, solid: bool) -> BarGlass {
+122:    effective_bar_glass(bar_glass_base_from_config(cfg), cfg.solid_background)
+251:/// dock or launcher icon cache entries. Also caches decoded inline
+258:    decoded_inline: HashMap<u64, Option<RgbaImage>>,
+299:        self.decoded_inline.retain(|h, _| live_hashes.contains(h));
+311:        self.decoded_inline.len()
+366:    resolve_tray_item_icon_sized(item, roots, cache, tracker, live_keys, extra_scale, false)
+369:pub fn resolve_tray_item_icon_sized(
+682:        let decoded = if let Some(entry) = tracker.decoded_inline.get(&hash) {
+685:            let img = decode_png_bytes(&node.icon_data).ok();
+687:            if tracker.decoded_inline.len() >= 128 {
+688:                tracker.decoded_inline.clear();
+690:            tracker.decoded_inline.insert(hash, img);
+691:            tracker.decoded_inline.get(&hash).and_then(|e| e.as_ref())
+693:        if let Some(img) = decoded {
+773:        format!("Close {app_name}")
+875:        let icon = resolve_tray_item_icon_sized(
+1498:            let sub = menu_with_submenu_fit(&self.root, child, *pid, solid, avail_h);
+2016:        assert_eq!(effective_bar_glass(base_clear, false), BarGlass::Scrim);
+2017:        assert_eq!(effective_bar_glass(base_clear, true), BarGlass::Solid);
+2018:        assert_eq!(effective_bar_glass(base_clear, false), BarGlass::Scrim);
+2022:        assert_eq!(effective_bar_glass(base_frosted, false), BarGlass::Tinted);
+2023:        assert_eq!(effective_bar_glass(base_frosted, true), BarGlass::Solid);
+2024:        assert_eq!(effective_bar_glass(base_frosted, false), BarGlass::Tinted);
+README.md:27:- Frosted glass fixed opacity 0.88 + Solid toggle, blur 52 owned by Umbriel, dock magnification cap 1.4
+README.md:43:## Panel namespaces (Umbriel blur rule)
+README.md:48:fullscreen catcher for outside-click/Esc. **Blur note:** `Surface.blur_regions`
+README.md:50:those rects through a compositor blur protocol, so Umbriel's namespace
+shell-renderer/README.md:46:  Umbriel (regions published, blur never faked — proof wallpaper bleed
+shell-renderer/README.md:116:- **Blur regions**: `Surface.blur_regions` are scene-published panel
+shell-renderer/README.md:118:  blur protocol, so Umbriel namespace rule behavior on fullscreen catcher
+1136:    // and open menu session receives TrayEvent::MenuInvalidated.
+1158:        make_item("xfer-app", "New Owner", "new-icon", pixmap.clone(), Some(MENU_PATH));
+1239:                TrayEvent::MenuInvalidated { request_id: 99 } => got_invalidated = true,
+1241:                    if list.iter().any(|i| i.key == xfer_key && i.title == "New Owner") =>
+1251:    assert!(got_invalidated, "expected MenuInvalidated(99) on live owner transfer");
+1252:    assert!(got_new_owner, "expected snapshot to follow New Owner with same key");
+217:    let alpha = if state.open.as_ref() == Some(hit) {
+415:        let is_open = state.open.as_ref() == Some(&hit);
+
+exec
+/bin/bash -lc "nl -ba shell-renderer/src/menu.rs | sed -n '67,95p;505,533p'; nl -ba shell-ui/src/main.rs | sed -n '1489,1512p;1594,1615p;1917,1943p'; nl -ba tray/src/host.rs | sed -n '638,653p;1271,1307p'; rg -n 'settings|\"lock\"' daemon/src/state.rs | head; rg -n 'attention.*is_open|"'!is_open'"' shell-renderer/src/scene.rs; rg -n 'fn measure|fn estimate' shell-renderer/src/{menu,text}.rs; rg -n 'scroll_menu_view_with_limit|menu_max_rows_for_output' shell-ui/src/main.rs" in /home/hatch/workspace/matcha-eng-menubar-tray
+ succeeded in 0ms:
+    67	/// using the renderer's width estimate with fallback-font headroom.
+    68	pub fn truncate_text(text: &str, max_w: f32, size: f32, weight: u16) -> String {
+    69	    let clean = text.trim().replace(['\n', '\r'], " ");
+    70	    if clean.is_empty() {
+    71	        return clean;
+    72	    }
+    73	    let w_est = |s: &str| estimate_text_width(s, size, weight) * FALLBACK_W_FACTOR;
+    74	    if max_w <= 0.0 {
+    75	        return String::new();
+    76	    }
+    77	    if w_est(&clean) <= max_w {
+    78	        return clean;
+    79	    }
+    80	    let mut out = String::new();
+    81	    for ch in clean.chars() {
+    82	        let mut next = out.clone();
+    83	        next.push(ch);
+    84	        next.push('\u{2026}');
+    85	        if w_est(&next) > max_w {
+    86	            break;
+    87	        }
+    88	        out.push(ch);
+    89	    }
+    90	    if out.is_empty() {
+    91	        "\u{2026}".to_string()
+    92	    } else {
+    93	        out.push('\u{2026}');
+    94	        out
+    95	    }
+   505	
+   506	    let parent_panel_h = parent_surf.logical_size.1 - MENU_RIM - MENU_SHADOW_Y;
+   507	    let child_panel_h = child_surf.logical_size.1 - MENU_RIM - MENU_SHADOW_Y;
+   508	
+   509	    let row_y = parent_hits
+   510	        .iter()
+   511	        .find(|(_, id)| *id == parent_row)
+   512	        .map(|(r, _)| r.y)
+   513	        .unwrap_or(MENU_RIM + MENU_PAD);
+   514	
+   515	    let parent_dx = child_w + MENU_SUBMENU_GAP;
+   516	    let parent_dy = 0.0;
+   517	    let child_dx = 0.0;
+   518	    // Align child top row with parent row, then clamp independently within
+   519	    // `[MENU_RIM, avail_h - MENU_SHADOW_Y - child_panel_h]`.
+   520	    let child_y_raw = row_y - MENU_PAD;
+   521	    let child_y = if avail_h.is_finite() {
+   522	        let max_child_y = (avail_h - MENU_SHADOW_Y - child_panel_h).max(MENU_RIM);
+   523	        child_y_raw.clamp(MENU_RIM, max_child_y)
+   524	    } else {
+   525	        child_y_raw
+   526	    };
+   527	    let (parent_dy, child_y) = if child_y < MENU_RIM {
+   528	        // When unbounded, shift both down together to preserve row alignment.
+   529	        (MENU_RIM - child_y, MENU_RIM)
+   530	    } else {
+   531	        (parent_dy, child_y)
+   532	    };
+   533	    let child_dy = child_y - MENU_RIM;
+  1489	            let surf = &mut self.surfaces[idx];
+  1490	            let wl = surf.layer.wl_surface().clone();
+  1491	            // Input region always sent on first commit (including explicitly
+  1492	            // empty tooltip region), then only when quantized rects change.
+  1493	            let regions: Vec<(i32, i32, i32, i32)> = scene.input_regions.iter()
+  1494	                .map(|r| (r.x.round() as i32, r.y.round() as i32,
+  1495	                          r.w.round() as i32, r.h.round() as i32)).collect();
+  1496	            if should_send_input_region(&surf.input_sent, &regions) {
+  1497	                if let Ok(region) = Region::new(&self.compositor) {
+  1498	                    for r in &regions { region.add(r.0, r.1, r.2, r.3); }
+  1499	                    wl.set_input_region(Some(region.wl_region()));
+  1500	                    surf.input_sent = Some(regions);
+  1501	                }
+  1502	            }
+  1503	            let _ = surf.layer.set_buffer_scale(scale as u32);
+  1504	            let (bw, bh) = scene.buffer_size(scale);
+  1505	            wl.damage_buffer(0, 0, bw as i32, bh as i32);
+  1506	            // Frame callback before present: present() commits, and the
+  1507	            // callback paces the next dirty frame to vsync.
+  1508	            wl.frame(qh, wl.clone());
+  1509	            let mut target = surf.target.take().expect("checked");
+  1510	            let gpu = self.gpu.as_mut().expect("checked");
+  1511	            let outcome = gpu.present(&mut target, &scene, scale,
+  1512	                                      &mut self.icons, &mut self.text);
+  1594	        // closing a flyout or shrinking a menu never leaves stale pixels.
+  1595	        let (mut dx0, mut dy0, mut dx1, mut dy1) = (bw, bh, 0i32, 0i32);
+  1596	        let mut grow = |x: f32, y: f32, w: f32, h: f32| {
+  1597	            dx0 = dx0.min((x * scale).floor() as i32);
+  1598	            dy0 = dy0.min((y * scale).floor() as i32);
+  1599	            dx1 = dx1.max(((x + w) * scale).ceil() as i32);
+  1600	            dy1 = dy1.max(((y + h) * scale).ceil() as i32);
+  1601	        };
+  1602	        for q in &scene.quads { grow(q.rect.x, q.rect.y, q.rect.w, q.rect.h); }
+  1603	        for i in &scene.icons { grow(i.rect.x, i.rect.y, i.rect.w, i.rect.h); }
+  1604	        for tx in &scene.texts { grow(tx.x, tx.y, tx.w, tx.size * 1.6); }
+  1605	        let curr = (dx1 > dx0 && dy1 > dy0).then_some((dx0, dy0, dx1, dy1));
+  1606	        let (ux, uy, uw, uh) = union_damage_rect(surf.prev_damage, curr, bw, bh);
+  1607	        surf.prev_damage = curr;
+  1608	        wl.damage_buffer(ux, uy, uw, uh);
+  1609	        wl.frame(qh, wl.clone());
+  1610	        if buffer.attach_to(&wl).is_ok() {
+  1611	            surf.layer.commit();
+  1612	        }
+  1613	        surf.dirty = false;
+  1614	        surf.frame_pending = true;
+  1615	        surf.last_present = Instant::now();
+  1917	    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+  1918	        let closed_menu = self
+  1919	            .surfaces
+  1920	            .iter()
+  1921	            .any(|s| &s.layer == layer && s.kind == Kind::Menu);
+  1922	        self.surfaces.retain(|s| &s.layer != layer);
+  1923	        if closed_menu && !self.menu_surface_is_tooltip {
+  1924	            // Compositor-initiated closure clears the logical menu session too.
+  1925	            if let Some(mut prev) = self.menu.take() {
+  1926	                prev.cancel_pending_submenu();
+  1927	                if let MenuSource::Tray { request_id, .. } = prev.source {
+  1928	                    let _ = self.tray.send(TrayCommand::CloseMenu { request_id });
+  1929	                }
+  1930	            }
+  1931	            if let Some((req_id, _, _)) = self.pending_menu.cancel() {
+  1932	                let _ = self.tray.send(TrayCommand::CloseMenu { request_id: req_id });
+  1933	            }
+  1934	            self.menu_hits.clear();
+  1935	            self.menu_captured_handles.clear();
+  1936	            self.menu_surface_is_tooltip = false;
+  1937	            if self.bar_state.open.take().is_some() {
+  1938	                self.mark_dirty(Kind::Bar);
+  1939	            }
+  1940	        } else if closed_menu {
+  1941	            self.tooltip_shown = None;
+  1942	            self.menu_surface_is_tooltip = false;
+  1943	        }
+   638	    fn transfer_item_owner(&mut self, key: &str, new_owner: String, reason: &str) {
+   639	        self.invalidate_menu_session(Some(key), true, reason);
+   640	        let new_gen = self.alloc_gen();
+   641	        if let Some(entry) = self.entry_mut(key) {
+   642	            entry.owner = new_owner;
+   643	            entry.generation = new_gen;
+   644	            entry.retries = 0;
+   645	            entry.in_flight = false;
+   646	            entry.refetch_pending = false;
+   647	            entry.item = None;
+   648	        }
+   649	        self.dirty.remove(key);
+   650	        if self.dirty.is_empty() {
+   651	            self.debounce.clear();
+   652	        }
+   653	        self.spawn_item_fetch(key);
+  1271	    async fn reconcile_retained_owners(&mut self, refetch_unchanged: bool) {
+  1272	        let retained: Vec<(String, String, String)> = self
+  1273	            .items
+  1274	            .iter()
+  1275	            .map(|e| (e.key.clone(), e.bus_name.clone(), e.owner.clone()))
+  1276	            .collect();
+  1277	        for (key, bus, old_owner) in retained {
+  1278	            let res = get_name_owner_opt(&self.conn, &bus).await;
+  1279	            match &res {
+  1280	                Ok(None) => {
+  1281	                    self.remove_item(&key).await;
+  1282	                }
+  1283	                Ok(Some(new_owner)) if *new_owner != old_owner => {
+  1284	                    self.transfer_item_owner(&key, new_owner.clone(), "owner changed on resync");
+  1285	                }
+  1286	                Ok(Some(_)) | Err(_) => {
+  1287	                    if let Err(e) = &res {
+  1288	                        self.log(format!("tray: GetNameOwner({bus}) failed during resync: {e}"));
+  1289	                    }
+  1290	                    if refetch_unchanged {
+  1291	                        let spawn = self.entry_mut(&key).is_some_and(|entry| {
+  1292	                            if entry.in_flight {
+  1293	                                entry.refetch_pending = true;
+  1294	                                false
+  1295	                            } else {
+  1296	                                true
+  1297	                            }
+  1298	                        });
+  1299	                        if spawn {
+  1300	                            self.spawn_item_fetch(&key);
+  1301	                        }
+  1302	                    }
+  1303	                }
+  1304	            }
+  1305	        }
+  1306	    }
+  1307	
+11:use matcha_settings_ui::{registry, wallpaper, Picker};
+18:    "wallpaper", "app-grid", "settings", "overview", "lock",
+28:    ("control-center", "toggle|show|hide|status|tile TILE on|off|toggle", "Control settings panel", ""),
+32:    ("lock", "[toggle|show|hide|status]", "Delegate lock (no unlock verb, ever)", ""),
+43:    ("settings", "toggle|show|hide|status|open [PAGE]|search QUERY", "Open Settings", ""),
+142:            format!("settings_panel={}", vis("settings")),
+144:            format!("lock_panel={}", vis("lock")),
+219:            ["lock", "status"] => one(if self.panel_visible("lock") {
+342:            ["settings", "open"] => self.run(&["settings", "open", "appearance"]),
+343:            ["settings", "open", page] => {
+428:        if item.attention && !is_open {
+shell-renderer/src/menu.rs:198:fn measure_panel_width(view: &MenuView, entries: &[MenuEntry], has_icons: bool) -> f32 {
+shell-renderer/src/text.rs:95:    pub fn measure(&mut self, item: &TextItem, scale: f32) -> f32 {
+41:    effective_bar_glass, hit_test, menu_max_rows_for_output, menu_subtitle_for_item,
+42:    overflow_items, route_bar_click, route_menu_press, scroll_menu_view_with_limit,
+2024:                    let max_rows = menu_max_rows_for_output(active_view, menu_out_h);
+2533:                                        let max_rows = menu_max_rows_for_output(child, surf_h);
+2534:                                        scroll_menu_view_with_limit(child, rows, max_rows)
+2539:                                    let max_rows = menu_max_rows_for_output(&menu.root, surf_h);
+2540:                                    scroll_menu_view_with_limit(&mut menu.root, rows, max_rows)
+
+exec
+/bin/bash -lc "rg -n 'fn estimate_text_width|FALLBACK_W_FACTOR|TextBounds' shell-renderer/src; nl -ba shell-ui/src/main.rs | sed -n '1174,1205p;2535,2551p'; nl -ba shell-ui/src/menubar.rs | sed -n '1285,1304p;1492,1511p'; rg -n 'fn should_send' shell-ui/src/menubar.rs; git diff shell-renderer/src/gpu.rs" in /home/hatch/workspace/matcha-eng-menubar-tray
+ succeeded in 0ms:
+shell-renderer/src/menu.rs:41:const FALLBACK_W_FACTOR: f32 = 1.12;
+shell-renderer/src/menu.rs:73:    let w_est = |s: &str| estimate_text_width(s, size, weight) * FALLBACK_W_FACTOR;
+shell-renderer/src/menu.rs:444:            let sw = (estimate_text_width(&sc_text, MENU_SHORTCUT_SIZE, 400) * FALLBACK_W_FACTOR + 4.0)
+shell-renderer/src/menu.rs:917:            label_t.x + estimate_text_width(&label_t.text, MENU_LABEL_SIZE, 400) * FALLBACK_W_FACTOR;
+shell-renderer/src/scene.rs:197:pub(crate) fn estimate_text_width(label: &str, size: f32, weight: u16) -> f32 {
+shell-renderer/src/gpu.rs:511:                    bounds: glyphon::TextBounds {
+  1174	                }
+  1175	                TrayEvent::MenuFailed { request_id, key, reason } => {
+  1176	                    eprintln!("matcha-shell-ui: tray menu failed for {key} (req {request_id}): {reason}");
+  1177	                    let pending_anchor = self
+  1178	                        .pending_menu
+  1179	                        .take_matching(request_id, &key)
+  1180	                        .map(|(_, _, a)| a);
+  1181	                    let open_anchor = self.menu.as_ref().and_then(|m| match &m.source {
+  1182	                        MenuSource::Tray {
+  1183	                            key: mk,
+  1184	                            request_id: mr,
+  1185	                        } if *mr == request_id && mk == &key => Some(m.anchor),
+  1186	                        _ => None,
+  1187	                    });
+  1188	                    let Some(anchor) = pending_anchor.or(open_anchor) else {
+  1189	                        continue; // stale or cancelled request_id: no ContextMenu fallback
+  1190	                    };
+  1191	                    if open_anchor.is_some() {
+  1192	                        self.close_menu(qh);
+  1193	                    } else {
+  1194	                        if self.bar_state.open.take().is_some() {
+  1195	                            self.mark_dirty(Kind::Bar);
+  1196	                        }
+  1197	                        self.sync_menu_surface(qh);
+  1198	                    }
+  1199	                    let x = (anchor.x + anchor.w * 0.5).round() as i32;
+  1200	                    let _ = self.tray.send(TrayCommand::Click {
+  1201	                        key,
+  1202	                        kind: ClickKind::Context,
+  1203	                        x,
+  1204	                        y: 32,
+  1205	                    });
+  2535	                                    } else {
+  2536	                                        false
+  2537	                                    }
+  2538	                                } else {
+  2539	                                    let max_rows = menu_max_rows_for_output(&menu.root, surf_h);
+  2540	                                    scroll_menu_view_with_limit(&mut menu.root, rows, max_rows)
+  2541	                                }
+  2542	                            } else {
+  2543	                                false
+  2544	                            };
+  2545	                            if changed {
+  2546	                                self.mark_dirty(Kind::Menu);
+  2547	                            }
+  2548	                        }
+  2549	                    }
+  2550	                }
+  2551	                _ => {}
+  1285	        tracker: &mut TrayIconTracker,
+  1286	        extra_scale: f32,
+  1287	    ) -> bool {
+  1288	        if !self.is_entry_enabled(parent_id, false) || !self.is_submenu_entry(parent_id) {
+  1289	            return false;
+  1290	        }
+  1291	        // Clear any stale sibling submenu when opening a different parent.
+  1292	        if self.child.as_ref().is_some_and(|(pid, _)| *pid != parent_id) {
+  1293	            self.child = None;
+  1294	            self.child_focused = false;
+  1295	        }
+  1296	        let should_fetch = matches!(self.source, MenuSource::Tray { .. })
+  1297	            && self.requested_submenus.insert(parent_id);
+  1298	
+  1299	        let mut populated = false;
+  1300	        if let Some(tree) = &self.tray_tree {
+  1301	            if let Some(node) = find_node_by_id(tree, parent_id) {
+  1302	                if !node.visible_children().is_empty() {
+  1303	                    let mut live_keys = HashSet::new();
+  1304	                    let mut child_view = adapt_menu_node(
+  1492	        output_h: f32,
+  1493	        solid: bool,
+  1494	    ) -> (Surface, Vec<(Rect, MenuHit)>, Rect) {
+  1495	        let align_right = matches!(self.source, MenuSource::Tray { .. } | MenuSource::Overflow);
+  1496	        let avail_h = (output_h - MENU_TOP_Y - MENU_EDGE_PAD).max(160.0);
+  1497	        let (mut panel_surf, mut hits, parent_rect) = if let Some((pid, child)) = &self.child {
+  1498	            let sub = menu_with_submenu_fit(&self.root, child, *pid, solid, avail_h);
+  1499	            (sub.surface, sub.hits, sub.parent_rect)
+  1500	        } else {
+  1501	            let (s, h, pw) = menu_panel_fit(&self.root, solid, avail_h);
+  1502	            let panel_h = s.logical_size.1 - 1.0 - 6.0;
+  1503	            let pr = Rect::new(1.0, 1.0, pw, panel_h);
+  1504	            let mapped = h.into_iter().map(|(r, id)| (r, MenuHit::Parent(id))).collect();
+  1505	            (s, mapped, pr)
+  1506	        };
+  1507	
+  1508	        let surf_w = panel_surf.logical_size.0;
+  1509	        let surf_h = panel_surf.logical_size.1;
+  1510	        let desired_x = if align_right {
+  1511	            (self.anchor.right() + MENU_EDGE_PAD) - parent_rect.right()
+81:pub fn should_send_input_region(
+1980:    fn should_send_input_region_sends_initial_empty_then_dedupes() {
+diff --git a/shell-renderer/src/gpu.rs b/shell-renderer/src/gpu.rs
+index 4ae9b8f..a1bb626 100644
+--- a/shell-renderer/src/gpu.rs
++++ b/shell-renderer/src/gpu.rs
+@@ -44,6 +44,8 @@ struct IconInstance {
+     rect: [f32; 4],
+     uv: [f32; 4],
+     tint: [f32; 4],
++    opacity: f32,
++    _pad: [f32; 3],
+ }
+ 
+ struct FormatPipelines {
+@@ -285,7 +287,7 @@ impl GpuRenderer {
+                     buffers: &[Some(wgpu::VertexBufferLayout {
+                         array_stride: std::mem::size_of::<IconInstance>() as u64,
+                         step_mode: wgpu::VertexStepMode::Instance,
+-                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
++                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32],
+                     })],
+                     compilation_options: Default::default(),
+                 },
+@@ -445,6 +447,8 @@ impl GpuRenderer {
+                             Some(t) => [t.0, t.1, t.2, 1.0],
+                             None => [1.0, 1.0, 1.0, 0.0],
+                         },
++                        opacity: item.opacity.clamp(0.0, 1.0),
++                        _pad: [0.0; 3],
+                     })
+                 })
+                 .collect()
+
+exec
+/bin/bash -lc "nl -ba shell-renderer/src/scene.rs | sed -n '197,214p'; rg -n 'opacity|location\\(3\\)|icon.wgsl' shell-renderer/src/*wgsl shell-renderer/src/gpu.rs shell-renderer/src/cpu.rs; nl -ba shell-renderer/src/gpu.rs | sed -n '508,517p'; rg -n 'fn scroll_menu_view_with_limit' shell-ui/src/menubar.rs" in /home/hatch/workspace/matcha-eng-menubar-tray
+ succeeded in 0ms:
+   197	pub(crate) fn estimate_text_width(label: &str, size: f32, weight: u16) -> f32 {
+   198	    let base: f32 = label.chars().map(|c| match c {
+   199	        'i' | 'l' | 'j' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' => 3.2,
+   200	        ' ' => 3.5,
+   201	        't' | 'f' | 'r' | 'I' | '(' | ')' | '[' | ']' | '-' => 4.4,
+   202	        'W' | 'M' => 10.6,
+   203	        'm' | 'w' => 9.6,
+   204	        '@' | '%' => 10.0,
+   205	        c if c.is_uppercase() => 8.1,
+   206	        c if c.is_ascii_digit() => 7.2,
+   207	        '_' | '—' | '–' => 7.6,
+   208	        c if c as u32 > 0x7f => 7.8,
+   209	        _ => 6.8,
+   210	    }).sum();
+   211	    let scale = size / 13.0;
+   212	    let weight_mul = if weight >= 600 { 1.04 } else if weight >= 500 { 1.01 } else { 1.0 };
+   213	    base * scale * weight_mul
+   214	}
+rg: shell-renderer/src/*wgsl: No such file or directory (os error 2)
+shell-renderer/src/cpu.rs:166:    let op = item.opacity.clamp(0.0, 1.0);
+shell-renderer/src/cpu.rs:320:    fn icon_opacity_scales_alpha_in_cpu_render() {
+shell-renderer/src/cpu.rs:322:        let key_path = std::path::PathBuf::from("tray-pixmap://opacity-test/1.png");
+shell-renderer/src/cpu.rs:336:        s_half.icons.push(IconItem::new(Rect::new(2.0, 2.0, 16.0, 16.0), key_path.clone()).opacity(0.55));
+shell-renderer/src/cpu.rs:342:        s_zero.icons.push(IconItem::new(Rect::new(2.0, 2.0, 16.0, 16.0), key_path).opacity(0.0));
+shell-renderer/src/gpu.rs:47:    opacity: f32,
+shell-renderer/src/gpu.rs:450:                        opacity: item.opacity.clamp(0.0, 1.0),
+   508	                    left,
+   509	                    top: item.y * scale,
+   510	                    scale: 1.0,
+   511	                    bounds: glyphon::TextBounds {
+   512	                        left: 0, top: 0, right: w as i32, bottom: h as i32,
+   513	                    },
+   514	                    default_color: glyphon::Color::rgba(
+   515	                        (c.0 * 255.0) as u8, (c.1 * 255.0) as u8,
+   516	                        (c.2 * 255.0) as u8, (c.3 * 255.0) as u8,
+   517	                    ),
+1016:pub fn scroll_menu_view_with_limit(
+
+exec
+/bin/bash -lc "rg -n 'opacity|@location\\(3\\)|textureSample' shell-renderer -g '*.wgsl'; rg -n 'include_str|ICON_SHADER' shell-renderer/src/gpu.rs; nl -ba shell-ui/src/menubar.rs | sed -n '1016,1037p'; rg -n 'opacity\\(' shell-renderer/src/menu.rs; rg -n 'fn draw|width as i32' shell-renderer/src/text.rs" in /home/hatch/workspace/matcha-eng-menubar-tray
+ succeeded in 0ms:
+279:                source: wgpu::ShaderSource::Wgsl(ICON_SHADER_WGSL.into()),
+  1016	pub fn scroll_menu_view_with_limit(
+  1017	    view: &mut MenuView,
+  1018	    delta_rows: i32,
+  1019	    max_rows: usize,
+  1020	) -> bool {
+  1021	    let max_scroll = view.entries.len().saturating_sub(max_rows.max(1));
+  1022	    let next = (view.scroll as i32 + delta_rows).clamp(0, max_scroll as i32) as usize;
+  1023	    if next != view.scroll {
+  1024	        view.scroll = next;
+  1025	        true
+  1026	    } else {
+  1027	        false
+  1028	    }
+  1029	}
+  1030	
+  1031	/// Keep `view.scroll` containing the hovered entry when navigating via keyboard.
+  1032	fn ensure_hover_visible(view: &mut MenuView, max_rows: usize) {
+  1033	    let Some(hid) = view.hover else { return };
+  1034	    let Some(idx) = view.entries.iter().position(|e| e.id == hid) else { return };
+  1035	    let cap = max_rows.max(1);
+  1036	    if idx < view.scroll {
+  1037	        view.scroll = idx;
+425:                item = item.opacity(MENU_DISABLED_ALPHA);
+136:    pub fn draw_cpu(
+234:    fn draw_cpu_uncached(
+257:                let (iw, ih) = (image.placement.width as i32, image.placement.height as i32);
+
+codex
+I found a regression in the shared PNG decoder and a gap in submenu refresh handling. I’m checking the text rendering paths and the remaining wiring before giving the verdict.
+exec
+/bin/bash -lc "rg -n 'ICON_SHADER_WGSL|opacity' shell-renderer/src/lib.rs; nl -ba shell-renderer/src/text.rs | sed -n '258,276p'; nl -ba shell-ui/src/menubar.rs | sed -n '967,989p;870,885p'; rg -n 'fn find_node_by_id' shell-ui/src/menubar.rs; rg -n 'fn visible_children' tray/src/model.rs; git diff --check" in /home/hatch/workspace/matcha-eng-menubar-tray
+ succeeded in 0ms:
+109:/// app icons and pixmaps are never tinted. `opacity` multiplies the drawn
+119:    pub opacity: f32,
+126:        Self { rect, path: path.into(), tint: None, headroom: 1.0, opacity: 1.0,
+131:    pub fn opacity(mut self, o: f32) -> Self { self.opacity = o.clamp(0.0, 1.0); self }
+183:/// ordered dither against glass banding. Icons draw next (ICON_SHADER_WGSL,
+237:pub const ICON_SHADER_WGSL: &str = r#"
+246:  @location(3) opacity: f32,    // 0..1 straight alpha multiplier
+252:  @location(2) opacity: f32,
+265:  out.opacity = in.opacity;
+270:  let op = clamp(in.opacity, 0.0, 1.0);
+   258	                if iw <= 0 || ih <= 0 { continue; }
+   259	                let gx = phys.x + image.placement.left;
+   260	                let gy = phys.y - image.placement.top;
+   261	                let color = item.color;
+   262	                match image.content {
+   263	                    cosmic_text::SwashContent::Mask => {
+   264	                        for row in 0..ih {
+   265	                            for col in 0..iw {
+   266	                                let a = image.data[(row * iw + col) as usize] as f32 / 255.0
+   267	                                    * color.3;
+   268	                                blend(rgba, img_w, img_h, gx + col, gy + row,
+   269	                                      color.0, color.1, color.2, a);
+   270	                            }
+   271	                        }
+   272	                    }
+   273	                    cosmic_text::SwashContent::Color => {
+   274	                        for row in 0..ih {
+   275	                            for col in 0..iw {
+   276	                                let i = ((row * iw + col) * 4) as usize;
+   870	    let mut entries = Vec::with_capacity(hidden.len());
+   871	    let mut actions = HashMap::new();
+   872	    let mut live_keys = HashSet::new();
+   873	    for (i, item) in hidden.iter().enumerate() {
+   874	        let id = -(i as i32 + 1);
+   875	        let icon = resolve_tray_item_icon_sized(
+   876	            item,
+   877	            roots,
+   878	            cache,
+   879	            tracker,
+   880	            &mut live_keys,
+   881	            extra_scale,
+   882	            true,
+   883	        );
+   884	        entries.push(MenuEntry {
+   885	            icon: Some(icon),
+   967	pub fn route_menu_press(
+   968	    menu: &MenuState,
+   969	    hit: Option<MenuHit>,
+   970	    button: u32,
+   971	) -> MenuPressEffect {
+   972	    let Some(hit) = hit else {
+   973	        return MenuPressEffect::CloseMenu;
+   974	    };
+   975	    if button != BTN_LEFT {
+   976	        return MenuPressEffect::Ignore;
+   977	    }
+   978	    match hit {
+   979	        MenuHit::Parent(id) => {
+   980	            if !menu.is_entry_enabled(id, false) {
+   981	                return MenuPressEffect::Ignore;
+   982	            }
+   983	            if menu.is_submenu_entry(id) {
+   984	                MenuPressEffect::OpenSubmenu(id)
+   985	            } else {
+   986	                MenuPressEffect::Activate {
+   987	                    id,
+   988	                    in_child: false,
+   989	                }
+1546:fn find_node_by_id(node: &MenuNode, id: i32) -> Option<&MenuNode> {
+402:    pub fn visible_children(&self) -> Vec<&MenuNode> {
+
+codex
+## Astra — final spot-check
+
+**6 fixed, 3 partial.** The original P0 tooltip defect is resolved in code. Three P1 issues remain, including a regression introduced by the PNG hardening.
+
+Read-only review completed against the working tree, including the untracked files. `git diff --check` passed independently. I relied on the coordinator’s verified 76/76 test results.
+
+### Findings 1–9
+
+| # | Status | Evidence |
+|---|---|---|
+| 1. Tooltip input region | **Fixed** | `shell-ui/src/main.rs:741,1496–1501,1585–1590` initializes the cache to `None` and submits the initial empty region on both rendering paths. Surface recreation at `760–780` is correct. |
+| 2. Lazy submenu | **Partial** | `shell-ui/src/menubar.rs:1210–1238,1291–1326` records intent, clears siblings and materializes children. Refresh still accepts a parent that became disabled or hidden. |
+| 3. Disabled rows and secondary buttons | **Fixed** | `shell-ui/src/menubar.rs:967–989,1288–1290,1444–1465` guards activation and submenu opening. `shell-ui/src/main.rs:2330–2341,2447,2058` wires hover, presses and keyboard timestamps correctly. See #2 for the refresh exception. |
+| 4. Ownership recovery | **Fixed** | `tray/src/host.rs:613–653,1271–1311,1381–1383,1484` reconciles retained owners, invalidates sessions and advances generations. `shell-ui/src/main.rs:1155–1174` handles invalidation. Live-owner replacement covered at `tray/tests/bus.rs:1136–1252`. |
+| 5. Stable window targeting | **Fixed** | `shell-ui/src/main.rs:868–925,996–1029` captures compositor identities and validates retained handles. `shell-ui/src/menubar.rs:773` correctly labels single-window Close. |
+| 6. Responsive geometry and labels | **Partial** | Height budgeting and flyout placement are fixed at `shell-renderer/src/menu.rs:45–63,293–295,518–533` and `shell-ui/src/menubar.rs:1496–1502`. Text containment remains heuristic. |
+| 7. Pending menu dismissal | **Fixed** | `shell-ui/src/main.rs:532–540,690–691,760–780,855–863,1175–1198,1917–1943,1991–1997,2441–2447` covers catcher, rejection, cancellation, stale replies and compositor closure. |
+| 8. Sticky Solid appearance | **Fixed** | `shell-ui/src/main.rs:184,1701,2818–2819` preserves the base mode. `shell-ui/src/menubar.rs:73,2016–2024` derives and tests the effective appearance. |
+| 9. Inline PNG bounds | **Partial — regression** | `shell-renderer/src/icons.rs:83–134` correctly bounds decoded allocations, but applies the same restrictive limits to ordinary filesystem PNGs. Inline caching at `shell-ui/src/menubar.rs:682–693` is implemented. |
+
+### Wiring audit
+
+| Item | Status | Evidence |
+|---|---|---|
+| Overflow pixmap sizing | **Fixed** | `shell-ui/src/menubar.rs:336–390,875–883` |
+| Inline icon scale re-seeding | **Fixed** | `shell-ui/src/main.rs:1882–1891`, `shell-ui/src/menubar.rs:1162–1173` |
+| SHM damage union | **Fixed** | `shell-ui/src/main.rs:119,1594–1608` |
+| Settings and lock verbs | **Fixed** | `shell-ui/src/main.rs:1001–1004`, `daemon/src/state.rs:32,43,375–380` |
+| Blur documentation | **Fixed** | `README.md:48–51`, `shell-renderer/README.md:116–119` |
+| Attention-dot polish | **Fixed** | `shell-renderer/src/scene.rs:415,428` suppresses the dot while open. |
+
+### Remaining blockers
+
+**P1 — #9 introduces a filesystem icon regression.**
+
+`shell-renderer/src/icons.rs:83–106` now routes ordinary PNG files through the 256×256 inline decoder. Meanwhile `shell-ui/src/main.rs:210–227` explicitly selects installed 512×512 application icons, sometimes before smaller alternatives.
+
+Those valid icons will now fail decoding. The resolver has already selected the file.
+
+**Fix:** Separate filesystem and inline decoding limits. Preserve the strict DBusMenu bounds and restore support for legitimate larger installed icons. Add a valid 512×512 filesystem PNG regression test alongside the inline rejection test.
+
+**P1 — #6 still does not guarantee text containment.**
+
+`shell-renderer/src/menu.rs:67–94` truncates using estimated widths multiplied by 1.12. `shell-renderer/src/scene.rs:197–213` assigns most non-ASCII characters a width of 7.8px at 13px. Full-width CJK glyphs can substantially exceed that allowance.
+
+GPU clipping still covers the entire surface at `shell-renderer/src/gpu.rs:511–513`. CPU glyph blending at `shell-renderer/src/text.rs:258–269` also lacks per-label clipping.
+
+**Fix:** Use actual shaped glyph measurements or enforce per-item clipping on both backends. Include a wide-glyph label with a shortcut in the regression test.
+
+**P1 — #2 can resurrect a disabled or hidden submenu.**
+
+`shell-ui/src/menubar.rs:1202–1241` validates the refreshed root hover, then independently finds the pending parent in the raw tree and opens its children. It never rechecks whether that parent remains visible, enabled and actionable. The existing-child refresh path has the same omission.
+
+A peer can disable a submenu while its lazy response is in flight, yet the shell can still display and keyboard-focus its children.
+
+**Fix:** Validate pending and existing parent IDs against the rebuilt root’s enabled submenu entries before materializing either child. Otherwise clear the child, pending intent and child focus. Add a disabled-during-refresh regression test.
+
+Private-bus forced-overflow coverage and live Wayland input, focus, damage, Umbriel blur and Geist verification remain follow-ups. They do not independently block this review.
+
+## Merge verdict — `feature/eng-menubar-tray`
+
+**REQUEST CHANGES.** Remaining blockers only:
+
+1. Restore filesystem PNG compatibility.
+2. Guarantee menu text containment.
+3. Revalidate submenu eligibility on refresh.
+
+No architectural rework requested.
+tokens used
+35,898
+## Astra — final spot-check
+
+**6 fixed, 3 partial.** The original P0 tooltip defect is resolved in code. Three P1 issues remain, including a regression introduced by the PNG hardening.
+
+Read-only review completed against the working tree, including the untracked files. `git diff --check` passed independently. I relied on the coordinator’s verified 76/76 test results.
+
+### Findings 1–9
+
+| # | Status | Evidence |
+|---|---|---|
+| 1. Tooltip input region | **Fixed** | `shell-ui/src/main.rs:741,1496–1501,1585–1590` initializes the cache to `None` and submits the initial empty region on both rendering paths. Surface recreation at `760–780` is correct. |
+| 2. Lazy submenu | **Partial** | `shell-ui/src/menubar.rs:1210–1238,1291–1326` records intent, clears siblings and materializes children. Refresh still accepts a parent that became disabled or hidden. |
+| 3. Disabled rows and secondary buttons | **Fixed** | `shell-ui/src/menubar.rs:967–989,1288–1290,1444–1465` guards activation and submenu opening. `shell-ui/src/main.rs:2330–2341,2447,2058` wires hover, presses and keyboard timestamps correctly. See #2 for the refresh exception. |
+| 4. Ownership recovery | **Fixed** | `tray/src/host.rs:613–653,1271–1311,1381–1383,1484` reconciles retained owners, invalidates sessions and advances generations. `shell-ui/src/main.rs:1155–1174` handles invalidation. Live-owner replacement covered at `tray/tests/bus.rs:1136–1252`. |
+| 5. Stable window targeting | **Fixed** | `shell-ui/src/main.rs:868–925,996–1029` captures compositor identities and validates retained handles. `shell-ui/src/menubar.rs:773` correctly labels single-window Close. |
+| 6. Responsive geometry and labels | **Partial** | Height budgeting and flyout placement are fixed at `shell-renderer/src/menu.rs:45–63,293–295,518–533` and `shell-ui/src/menubar.rs:1496–1502`. Text containment remains heuristic. |
+| 7. Pending menu dismissal | **Fixed** | `shell-ui/src/main.rs:532–540,690–691,760–780,855–863,1175–1198,1917–1943,1991–1997,2441–2447` covers catcher, rejection, cancellation, stale replies and compositor closure. |
+| 8. Sticky Solid appearance | **Fixed** | `shell-ui/src/main.rs:184,1701,2818–2819` preserves the base mode. `shell-ui/src/menubar.rs:73,2016–2024` derives and tests the effective appearance. |
+| 9. Inline PNG bounds | **Partial — regression** | `shell-renderer/src/icons.rs:83–134` correctly bounds decoded allocations, but applies the same restrictive limits to ordinary filesystem PNGs. Inline caching at `shell-ui/src/menubar.rs:682–693` is implemented. |
+
+### Wiring audit
+
+| Item | Status | Evidence |
+|---|---|---|
+| Overflow pixmap sizing | **Fixed** | `shell-ui/src/menubar.rs:336–390,875–883` |
+| Inline icon scale re-seeding | **Fixed** | `shell-ui/src/main.rs:1882–1891`, `shell-ui/src/menubar.rs:1162–1173` |
+| SHM damage union | **Fixed** | `shell-ui/src/main.rs:119,1594–1608` |
+| Settings and lock verbs | **Fixed** | `shell-ui/src/main.rs:1001–1004`, `daemon/src/state.rs:32,43,375–380` |
+| Blur documentation | **Fixed** | `README.md:48–51`, `shell-renderer/README.md:116–119` |
+| Attention-dot polish | **Fixed** | `shell-renderer/src/scene.rs:415,428` suppresses the dot while open. |
+
+### Remaining blockers
+
+**P1 — #9 introduces a filesystem icon regression.**
+
+`shell-renderer/src/icons.rs:83–106` now routes ordinary PNG files through the 256×256 inline decoder. Meanwhile `shell-ui/src/main.rs:210–227` explicitly selects installed 512×512 application icons, sometimes before smaller alternatives.
+
+Those valid icons will now fail decoding. The resolver has already selected the file.
+
+**Fix:** Separate filesystem and inline decoding limits. Preserve the strict DBusMenu bounds and restore support for legitimate larger installed icons. Add a valid 512×512 filesystem PNG regression test alongside the inline rejection test.
+
+**P1 — #6 still does not guarantee text containment.**
+
+`shell-renderer/src/menu.rs:67–94` truncates using estimated widths multiplied by 1.12. `shell-renderer/src/scene.rs:197–213` assigns most non-ASCII characters a width of 7.8px at 13px. Full-width CJK glyphs can substantially exceed that allowance.
+
+GPU clipping still covers the entire surface at `shell-renderer/src/gpu.rs:511–513`. CPU glyph blending at `shell-renderer/src/text.rs:258–269` also lacks per-label clipping.
+
+**Fix:** Use actual shaped glyph measurements or enforce per-item clipping on both backends. Include a wide-glyph label with a shortcut in the regression test.
+
+**P1 — #2 can resurrect a disabled or hidden submenu.**
+
+`shell-ui/src/menubar.rs:1202–1241` validates the refreshed root hover, then independently finds the pending parent in the raw tree and opens its children. It never rechecks whether that parent remains visible, enabled and actionable. The existing-child refresh path has the same omission.
+
+A peer can disable a submenu while its lazy response is in flight, yet the shell can still display and keyboard-focus its children.
+
+**Fix:** Validate pending and existing parent IDs against the rebuilt root’s enabled submenu entries before materializing either child. Otherwise clear the child, pending intent and child focus. Add a disabled-during-refresh regression test.
+
+Private-bus forced-overflow coverage and live Wayland input, focus, damage, Umbriel blur and Geist verification remain follow-ups. They do not independently block this review.
+
+## Merge verdict — `feature/eng-menubar-tray`
+
+**REQUEST CHANGES.** Remaining blockers only:
+
+1. Restore filesystem PNG compatibility.
+2. Guarantee menu text containment.
+3. Revalidate submenu eligibility on refresh.
+
+No architectural rework requested.
+EXIT:0

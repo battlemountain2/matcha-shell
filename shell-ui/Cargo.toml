@@ -18,6 +18,7 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 surfaces-core = { path = "../surfaces-core" }
 matcha-settings-ui = { path = "../settings-ui" }
 matcha-launcher-extras = { path = "../launcher-extras" }
+matcha-tray = { path = "../tray" }
 
 [profile.dev]
 debug = 0

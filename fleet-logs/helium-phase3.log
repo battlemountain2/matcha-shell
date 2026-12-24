@@ -1,0 +1,55 @@
+root agent idle; waiting for 2 background task(s) to finish
+Waiting for the initial `shell-ui` `cargo check --tests` and `shell-renderer` `cargo test` runs to finish.
+`shell-renderer` tests passed (40/40). Waiting for `shell-ui` `cargo check --tests` to finish.
+Waiting for the incremental `shell-ui` `cargo check --tests` pass to finish.
+`shell-ui` `cargo check --tests` passed with zero errors and zero warnings in our crates. Now compiling and running `shell-ui` tests incrementally.
+Waiting for the incremental `shell-ui` test build/run to finish.
+`tray` tests passed (8/8). Waiting for `shell-ui --proof` to finish rendering into `fleet-logs/proofs-phase3/`.
+Phase 3 (`shell-ui` tray, menu bar, and menu overlay wiring) is complete in the working tree (no commits, no pushes, no live matcha access, no `~/Personal` or `~/Brain` touched).
+
+### Files changed (Phase 3)
+- [Cargo.toml](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/Cargo.toml) & [Cargo.lock](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/Cargo.lock) — added `matcha-tray = { path = "../tray" }`.
+- [menubar.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/menubar.rs) (new) — pure lib module with `bar_glass_from_config`, `resolve_themed_icon_in`, `seed_tray_pixmap`, `TrayIconTracker` (opportunistic stale-revision pruning via `IconCache::invalidate`), `adapt_bar_tray`, `BarWidthCache`, `build_bar_content`, `tooltip_for_item`, `menu_subtitle_for_item`, `route_bar_click`, `axis_to_sni_delta`, `overflow_items`, `adapt_menu_node` (including inline PNG `icon-data` seeding), `build_app_menu`, `build_window_menu`, `build_overflow_menu`, `MenuState` (compose + submenu + refresh preserving hover ids + keyboard nav state machine), and 9 unit tests.
+- [lib.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/lib.rs) — exported `pub mod menubar;` and updated the Umbriel namespace regex comment to include `menu`.
+- [main.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/main.rs) — wired `TrayHandle` lifecycle + nonblocking `drain_tray` in `tick()` (`<=100ms` idle poll latency), `Kind::Menu` (`matcha-menu`, `Layer::Overlay`, fullscreen catcher for menus with `Exclusive` keyboard / click-through for tooltips with `None` keyboard and empty input region), bar `scene_for` using `menu_bar_layout` + cached widths, full bar/menu pointer routing (motion hover, 600ms tooltip dwell, left/right/middle click, `Axis` wheel `±120` SNI scroll, outside-click dismiss, submenu hover/click), menu keyboard navigation, local App/Window/Overflow actions (`settings toggle`, `lock toggle`, `wlr` `close`/`set_minimized`/activate), stale `request_id` filtering, `MenuFailed` -> `Click Context` fallback, `sync_panels` closing open menus, `scale_factor_changed` re-seeding bar pixmaps, `TrayCommand::Shutdown` on exit, and Phase 3 proofs in `--proof`.
+- [icons.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/icons.rs) — extracted `pub fn decode_png_bytes(&[u8]) -> Result<RgbaImage, String>` (reused by `decode_png` and `menubar.rs` for DBusMenu `icon-data`).
+- [menu.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/menu.rs) — added `tooltip_pill(title, body, solid)` (macOS pill: radius `8`, glass `0.88`, `12px` text: title `600` + optional body `400`, 2 lines max, clamped `<= 320px`, empty `input_regions`) + `tooltip_pill_is_click_through_two_lines_clamped` unit test.
+- [shell-renderer/README.md](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/README.md) — documented `tooltip_pill` and `decode_png_bytes`.
+- [README.md](file:///home/hatch/workspace/matcha-eng-menubar-tray/README.md) — documented `tray/` system, `matcha-menu` in Umbriel blur namespace regex, click-through tooltip exception, and Phase 3 honest limits.
+
+### Exact test & check counts
+- `tray` (`cargo test`): **8 passed; 0 failed; 0 ignored** (7/7 unit + 1/1 `tests/bus.rs` integration).
+- `shell-renderer` (`cargo test`): **40 passed; 0 failed; 0 ignored** (up from 39/39; +1 `tooltip_pill` test).
+- `shell-ui` (`cargo test`): **17 passed; 0 failed; 0 ignored** (14/14 lib including 9 new `menubar::tests` + 3/3 `main.rs` `dock_filter_tests`).
+- `shell-ui` (`cargo check` & `cargo check --tests`): **passed cleanly** (zero warnings in `matcha-shell-ui`, `matcha-tray`, or `matcha-render`; only 3 pre-existing warnings in `surfaces-core`).
+
+### Proof list ([fleet-logs/proofs-phase3/](file:///home/hatch/workspace/matcha-eng-menubar-tray/fleet-logs/proofs-phase3/), 1.6 MB total)
+- **New Phase 3 proofs (2x)**:
+  - `proof-menubar-live.png` (3840×880, 370.8 KB) — live bar via `adapt_bar_tray` + `BarWidthCache` + `menu_bar_layout` (pixmap-seeded `discord-pix`, `audio` attention dot + open pill, `network` passive `0.55`, overflow `‹` with 12 fixture items, `Window` hover pill) + `Sound` tray menu (`MenuState::tray` + `compose`) with header/subtitle, check, radio, disabled row, icon, shortcuts, and `Audio Profiles` submenu flyout left.
+  - `proof-app-menu-live.png` (3840×560, 237.3 KB) — live bar with `Files` open pill + `build_app_menu("Files", true)` composed via `MenuState::local`.
+  - `proof-tooltip-live.png` (1520×280, 97.5 KB) — live bar with hover pill on pixmap-seeded `discord-pix` + `tooltip_pill` anchored beneath.
+- **All 19 existing proofs** (`proof-desktop.png`, `proof-dock.png`, `proof-launcher-*.png`, `proof-modk.png`, `proof-control-center.png`, `proof-notifications.png`, `proof-settings.png`, `proof-wallpaper.png`, `proof-app-grid.png`, `proof-overview.png`, `proof-lock.png`, `proof-clipboard.png`, `proof-file-search.png`, `proof-page-*.png`) also re-rendered cleanly with zero `matcha-tray://` errors.
+
+### Decisions & justifications
+- **Pixmap/icon-data cache headroom (`1.4`, not `2.0`)**: Phase 2's `menu_bar_layout` and `menu_panel` call `BarIcon::to_icon_item(..., 1.4)` (`18px` bar -> `26 @1x` / `51 @2x`; `16px` menu -> `23 @1x` / `45 @2x`). Seeding only at `headroom = 2.0` (`36`/`72`) would miss `IconCache` and fail `prewarm_surface` trying to open `matcha-tray://` from disk. `menubar.rs` therefore seeds at `ceil(logical * scale * 1.4)` for scales `1.0`, `2.0`, and the active scale if fractional, without reworking Phase 2 `scene.rs`.
+- **Stale revision pruning via `TrayIconTracker`**: `IconCache::retain` would drop unrelated dock/launcher icons unless we collected every live key globally; tracking only synthetic `matcha-tray://` / `matcha-tray-menu://` paths and calling `IconCache::invalidate` cleanly bounds animated tray icon cache growth with zero impact on other caches.
+- **Immediate submenu hover**: Hovering a submenu parent row opens populated children immediately and sends `OpenSubmenu` at most once per row per session (documented in `menubar.rs` and `main.rs`). Feels responsive without an extra 150ms dwell timer.
+- **Click-through tooltip surface**: Reuses `Kind::Menu` (`matcha-menu`) when no menu is open, recreating the layer surface when toggling between `KeyboardInteractivity::None` (tooltip, empty `input_regions`) and `KeyboardInteractivity::Exclusive` (menu, fullscreen catcher).
+- **SCTK 0.20 `PointerEventKind::Axis`**: Uses `vertical`/`horizontal: AxisScroll` (`value120`, deprecated `discrete`, `absolute`); `axis_to_sni_delta` prioritizes `value120`, falls back to `discrete`, then `absolute`, emitting `sign * 120` per SNI/DBusMenu convention.
+- **`MenuBar::Clear` -> `BarGlass::Scrim`**: Honors Brayan's 2026-12-24 scrim default override; `MenuBar::Frosted` -> `Tinted`; `MenuBar::Solid` or `solid_background = true` -> `Solid`.
+
+### Visual critique of rendered proofs
+Inspected `proof-menubar-live.png`, `proof-app-menu-live.png`, `proof-tooltip-live.png`, and `proof-desktop.png` directly (plus pixel-measured bounding boxes):
+- **Alignment & spacing**: Bar-to-menu top gap measures exactly `4.0` logical px (`y = 36.0`). `proof-app-menu-live.png` aligns the `Files` open pill flush with the App menu panel left edge (`x = 8.0`). Submenu flyout rows align cleanly to `Audio Profiles`, with `1.5` logical px visible rim-to-rim gap (`4.0` glass gap minus two `1.0` rim rings).
+- **Tooltip pill**: `proof-tooltip-live.png` measures balanced padding (`left 10.5 / right 11.5 / top 9.5 / bottom 8.5` logical px), crisp radius `8` glass `0.88`, clear `600`/`400` hierarchy, untinted full-color pixmap icon, and properly dimmed passive icons.
+- **Attention dot vs open pill (flagged, not reworked in Phase 2 `scene.rs`)**: In `proof-menubar-live.png`, the sage attention dot (`y = 26..30`) on the `audio` speaker icon hangs ~2px below the bottom rounded edge of the open pill (`y = 4..28`). Looks acceptable as an indicator dot when closed (`proof-tooltip-live.png`), slightly tight when open — worth a Phase 2 polish call (`BAR_ATTENTION_Y` or hiding dot under open pill) if Brayan/Astra agree.
+- **Existing desktop proof**: `proof-desktop.png` renders intact with `Files` + `Window`, launcher, and dock unchanged.
+
+### Open risks & honest limits
+- **Overlay icons**: `overlay_icon_name` / `overlay_pixmaps` are not rendered in the menu bar in this slice.
+- **Tray drain latency**: Nonblocking drain in `tick()` bounds idle latency to `<=100ms` (no busy-spin; no self-pipe wakeup added).
+- **`ext-foreign-toplevel-list` / `/proc` window fallbacks**: Cannot close or minimize windows, so `Quit {app}`, `Minimize`, and `Close Window` are honestly disabled when no `zwlr-foreign-toplevel-management-v1` handle is focused (menus do not display row tooltips).
+- **Fonts on VM**: Geist and Maple Mono are absent (matched Noto Sans / Noto Sans Mono); final baseline/width polish should be re-checked on matcha with real fonts.
+- **Owned icon contrast**: Existing `control-center.svg` dark squircle plate reads slightly heavy on the scrim bar (carried over from Phase 2).
+- **Live Wayland runtime**: Layer-shell surface recreation (`matcha-menu` tooltip <-> interactive menu), compositor blur regions, real D-Bus apps, and wheel/pointer events were verified via compilation, pure unit tests, `tray` bus integration tests, and offscreen CPU proofs, not a live Umbriel session on matcha.
+EXIT:0
