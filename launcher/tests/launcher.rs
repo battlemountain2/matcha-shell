@@ -128,13 +128,14 @@ fn desktop_icon_path_vs_theme() {
 }
 
 #[test]
-fn scan_real_vm_app_dirs() {
-    // Integration: the VM's real /usr/share/applications. Vim and
-    // LibreOffice are present; NoDisplay entries are not shown.
+fn scan_real_app_dirs() {
+    // Integration: real /usr/share/applications on whatever machine runs
+    // this (VM has LibreOffice, matcha does not). Assert scan invariants,
+    // never a specific installed app.
     let apps = scan_apps(&[PathBuf::from("/usr/share/applications")]);
+    assert!(!apps.is_empty(), "scan found no apps");
+    assert!(apps.iter().all(|a| !a.name.is_empty() && !a.exec.is_empty()));
     let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
-    assert!(names.contains(&"Vim"), "got {names:?}");
-    assert!(names.contains(&"LibreOffice"), "got {names:?}");
     assert!(!names.iter().any(|n| n.contains("XSLT")), "NoDisplay leaked: {names:?}");
 }
 

@@ -88,6 +88,9 @@ impl State {
             ["status"] => Ok(vec![
                 "protocol=1".into(),
                 format!("panels={}", self.panels.iter().filter(|&&v| v).count()),
+                format!("launcher={}", self.panels[0] as u8),
+                format!("clipboard_panel={}", self.panels[1] as u8),
+                format!("control_center={}", self.panels[2] as u8),
                 format!("dock={}", self.dock as u8),
                 format!("clipboard={}", self.history.len()),
                 format!("notifications={}", self.notifications),

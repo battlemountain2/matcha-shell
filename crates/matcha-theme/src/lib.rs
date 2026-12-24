@@ -84,3 +84,31 @@ mod tests {
         assert!(neighbor > 1.2 && neighbor < 1.35, "neighbor {neighbor}");
     }
 }
+
+/// Settings sidebar opacity (Brayan pick): frosted sidebar over wallpaper,
+/// content solid. Dark 0.62, light 0.55.
+pub const SIDEBAR_OPACITY_DARK: f32 = 0.62;
+pub const SIDEBAR_OPACITY_LIGHT: f32 = 0.55;
+/// Settings tiles: A color plate + white glyph = light mode,
+/// B black plate + color glyph = dark mode (iOS-dark, glyph pushed front).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTileRule { LightColorPlate, DarkBlackPlate }
+pub fn settings_tile_rule(light: bool) -> SettingsTileRule {
+    if light { SettingsTileRule::LightColorPlate } else { SettingsTileRule::DarkBlackPlate }
+}
+pub const LIGHT: Theme = Theme {
+    glass_panel: rgba((0xF4, 0xF2, 0xEC), GLASS_ALPHA),
+    glass_sidebar: rgba((0xEC, 0xE9, 0xE1), 140),
+    glass_edge: rgba((0xC9, 0xC4, 0xB8), 255),
+    text_primary: rgba((0x1C, 0x1E, 0x20), 255),
+    text_secondary: rgba((0x5C, 0x60, 0x58), 255),
+    accent_sage: rgba((0x5F, 0x7D, 0x5C), 255),
+    glass_opacity: GLASS_OPACITY,
+    blur_panel_px: BLUR_PANEL_PX,
+    blur_sidebar_px: BLUR_SIDEBAR_PX,
+    glass_saturate: GLASS_SATURATE,
+    radius_launcher: RADIUS_LAUNCHER_PX,
+    radius_dock: RADIUS_DOCK_PX,
+    font_ui: FONT_UI,
+    font_mono: FONT_MONO,
+};

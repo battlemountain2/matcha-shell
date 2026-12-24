@@ -59,13 +59,32 @@ pub fn render(
     scale: f32,
     cache: &mut IconCache,
     text: &mut TextEngine,
+) -> Image { render_inner(surface, scale, cache, text, true) }
+
+/// Layer-shell presentation: transparent clear, straight alpha out.
+/// Umbriel composites + blurs behind glass; headroom stays clear.
+pub fn render_transparent(
+    surface: &Surface,
+    scale: f32,
+    cache: &mut IconCache,
+    text: &mut TextEngine,
+) -> Image { render_inner(surface, scale, cache, text, false) }
+
+fn render_inner(
+    surface: &Surface,
+    scale: f32,
+    cache: &mut IconCache,
+    text: &mut TextEngine,
+    wallpaper_bg: bool,
 ) -> Image {
     let (w, h) = surface.buffer_size(scale);
     let mut img = Image { w, h, rgba: vec![0; (w * h * 4) as usize] };
-    for y in 0..h { for x in 0..w {
-        let i = ((y * w + x) * 4) as usize;
-        img.rgba[i..i + 4].copy_from_slice(&wallpaper(x, y, w, h));
-    }}
+    if wallpaper_bg {
+        for y in 0..h { for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            img.rgba[i..i + 4].copy_from_slice(&wallpaper(x, y, w, h));
+        }}
+    }
     // 1. SDF quads
     for q in &surface.quads {
         if q.color.3 <= 0.0 { continue; }
@@ -144,11 +163,14 @@ fn draw_icon(img: &mut Image, item: &IconItem, icon: &crate::icons::RgbaImage, s
 fn blend(img: &mut Image, x: u32, y: u32, r: f32, g: f32, b: f32, a: f32) {
     if a <= 0.0 || x >= img.w || y >= img.h { return; }
     let i = ((y * img.w + x) * 4) as usize;
+    let da = img.rgba[i + 3] as f32 / 255.0;
+    let out_a = a + da * (1.0 - a);
+    if out_a <= 0.0 { return; }
     for (ch, src) in [r, g, b].iter().enumerate() {
         let dst = img.rgba[i + ch] as f32 / 255.0;
-        img.rgba[i + ch] = ((src * a + dst * (1.0 - a)) * 255.0).round() as u8;
+        img.rgba[i + ch] = (((src * a + dst * da * (1.0 - a)) / out_a) * 255.0).round() as u8;
     }
-    img.rgba[i + 3] = 255;
+    img.rgba[i + 3] = (out_a * 255.0).round() as u8;
 }
 
 /// Prewarm every icon a surface needs at `scale` (no pop-in first frame).
