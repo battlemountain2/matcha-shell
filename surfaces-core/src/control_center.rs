@@ -110,6 +110,9 @@ pub struct ControlCenter {
     pub volume: f32,     // 0..=1
     pub muted: bool,
     pub sound_output_name: String,
+    /// Keyboard backlight 0..=1; None = no such hardware (pill says so).
+    pub keyboard_backlight: Option<f32>,
+    pub localsend_available: bool,
     pub surface: Surface,
 }
 
@@ -127,6 +130,8 @@ impl Default for ControlCenter {
             volume: 0.55,
             muted: false,
             sound_output_name: "Built-in Output".to_string(),
+            keyboard_backlight: None,
+            localsend_available: false,
             surface: Surface::Closed,
         }
     }

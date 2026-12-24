@@ -227,8 +227,16 @@ pub fn subscribe_stream(path: &Path) -> io::Result<(UnixStream, Vec<String>)> {
     Ok((stream, fields))
 }
 
+impl Shared {
+    /// Production state: real controls only under MATCHA_CONTROLS=live
+    /// (matcha autostart); everywhere else dry-run planning.
+    fn from_env() -> Self {
+        Self { state: Mutex::new(State::from_env()), changed: Condvar::new() }
+    }
+}
+
 pub fn serve(listener: UnixListener) -> io::Result<()> {
-    let state = Arc::new(Shared::default());
+    let state = Arc::new(Shared::from_env());
     for stream in listener.incoming() {
         // Transient accept/spawn errors (EMFILE, ECONNABORTED, ...) must not kill the daemon.
         let stream = match stream {
@@ -396,7 +404,7 @@ mod tests {
     fn spec_verbs_and_validation() {
         let mut s = State::default();
         assert_eq!(&send(&mut s, "control-center tile wifi off")[3..],
-                   ["tile=wifi", "state=off"]);
+                   ["tile=wifi", "state=off", "executed=false"]); // dry-run default
         assert_eq!(send(&mut s, "control-center tile bogus on")[3], "E_NOT_FOUND");
         assert_eq!(send(&mut s, "control-center tile wifi sideways")[3], "E_BAD_ARGS");
         assert_eq!(send(&mut s, "notifications dnd on")[3], "dnd=on");
@@ -422,6 +430,54 @@ mod tests {
         assert_eq!(send(&mut s, "app-grid status")[3], "hidden");
         let long = "x".repeat(600);
         assert_eq!(send(&mut s, &format!("notifications post {long}"))[3], "E_BAD_ARGS");
+    }
+
+    #[test]
+    fn real_controls_execute_through_mock_and_fail_honestly() {
+        use surfaces_core::system_controls::{Controls, MockRunner};
+        let mock = MockRunner::new().available("localsend")
+            .on("brightnessctl --list -m",
+                "tpacpi::kbd_backlight,leds,0,0%,2\n")
+            .on("brightnessctl -d tpacpi::kbd_backlight -m info",
+                "tpacpi::kbd_backlight,leds,0,0%,2\n");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock.clone()), true));
+        assert_eq!(&send(&mut s, "control-center tile wifi off")[3..],
+                   ["tile=wifi", "state=off", "executed=true"]);
+        assert_eq!(&send(&mut s, "control-center brightness 72")[3..],
+                   ["brightness=72", "executed=true"]);
+        assert_eq!(&send(&mut s, "control-center volume 40")[3..],
+                   ["volume=40", "muted=0", "executed=true"]);
+        assert_eq!(&send(&mut s, "control-center keyboard cycle")[3..],
+                   ["keyboard=50", "executed=true"]);
+        let rev_before = s.revision();
+        assert_eq!(send(&mut s, "control-center localsend status")[3], "localsend=1");
+        assert!(s.revision() > rev_before, "localsend availability change must bump revision");
+        assert_eq!(&send(&mut s, "control-center localsend launch")[3..],
+                   ["localsend=launch", "executed=true"]);
+        assert_eq!(mock.spawned(), ["localsend"]);
+        assert_eq!(send(&mut s, "control-center mute on")[3], "muted=1");
+        assert_eq!(&send(&mut s, "control-center volume 0.1")[3..],
+                   ["volume=0", "muted=1", "executed=true"]);
+        assert_eq!(&send(&mut s, "control-center volume 40")[3..],
+                   ["volume=40", "muted=0", "executed=true"]);
+        let status = send(&mut s, "status");
+        for f in ["brightness=72", "volume=40", "keyboard=50",
+                  "localsend=1", "controls_live=1"] {
+            assert!(status.iter().any(|x| x == f), "{f} in {status:?}");
+        }
+        assert_eq!(send(&mut s, "control-center brightness 101")[3], "E_BAD_ARGS");
+
+        // Tool failure: error reply, model unchanged.
+        let mock = MockRunner::new()
+            .on_fail("nmcli radio wifi off", "boom")
+            .on_fail("rfkill block wlan", "denied");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock), true));
+        let reply = send(&mut s, "control-center tile wifi off");
+        assert_eq!(&reply[2..4], ["err", "E_CONTROL"]);
+        assert!(reply[4].contains("boom"), "{reply:?}");
+        assert!(send(&mut s, "status").iter().any(|x| x == "tile_wifi=1"));
     }
 
     #[test]

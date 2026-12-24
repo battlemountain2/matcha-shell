@@ -652,11 +652,23 @@ impl App {
             Panel::Clipboard => self.refresh_clipboard(),
             Panel::Notifications => self.refresh_notifications(),
             Panel::ControlCenter => {
-                if let Some(b) = surfaces_core::probe::brightness() {
-                    self.cc.set_brightness(b);
-                }
-                if let Some(up) = surfaces_core::probe::wifi_up() {
-                    self.cc.wifi = up;
+                // Real system state on show: daemon snapshot (live
+                // probes there), local probes if the daemon is down.
+                if let Some(fields) = self.daemon(&["control-center", "snapshot"]) {
+                    self.apply_cc_fields(&fields);
+                } else {
+                    let snap = surfaces_core::system_controls::Controls::from_env()
+                        .snapshot();
+                    if let Some(b) = snap.brightness { self.cc.brightness = b; }
+                    if let Some(v) = snap.volume { self.cc.volume = v; }
+                    if let Some(m) = snap.muted { self.cc.muted = m; }
+                    if let Some(w) = snap.wifi { self.cc.wifi = w; }
+                    if let Some(b) = snap.bluetooth { self.cc.bluetooth = b; }
+                    if let Some(d) = snap.dark { self.cc.dark = d; }
+                    if snap.keyboard.is_some() {
+                        self.cc.keyboard_backlight = snap.keyboard;
+                    }
+                    self.cc.localsend_available = snap.localsend_available;
                 }
             }
             Panel::Launcher => self.hint.on_open(),
@@ -672,6 +684,20 @@ impl App {
     fn daemon(&self, args: &[&str]) -> Option<Vec<String>> {
         let path = matcha_daemon_ipc::socket_path(None).ok()?;
         matcha_daemon_ipc::client(&path, args).ok()
+    }
+
+    /// Control verbs must tell "daemon down" (run controls locally)
+    /// apart from "daemon ran it and the tool failed" (never retry
+    /// locally; the system already said no).
+    fn daemon_control(&self, args: &[&str]) -> Result<Option<Vec<String>>, ()> {
+        let Ok(path) = matcha_daemon_ipc::socket_path(None) else {
+            return Ok(None);
+        };
+        match matcha_daemon_ipc::client(&path, args) {
+            Ok(fields) => Ok(Some(fields)),
+            Err(e) if e.to_string().starts_with("E_") => Err(()),
+            Err(_) => Ok(None),
+        }
     }
 
     fn hide_panel(&mut self, qh: &QueueHandle<Self>) {
@@ -693,19 +719,7 @@ impl App {
         }
         self.dnd = get("dnd=") == Some("1");
         self.cc.focus = self.dnd;
-        for (key, tile) in [("tile_wifi=", Tile::Wifi), ("tile_bluetooth=", Tile::Bluetooth),
-                            ("tile_dark=", Tile::Dark), ("tile_airplane=", Tile::Airplane)] {
-            if let Some(v) = get(key) {
-                let on = v == "1";
-                match tile {
-                    Tile::Wifi => self.cc.wifi = on,
-                    Tile::Bluetooth => self.cc.bluetooth = on,
-                    Tile::Dark => self.cc.dark = on,
-                    Tile::Airplane => self.cc.airplane = on,
-                    Tile::Focus => {}
-                }
-            }
-        }
+        self.apply_cc_fields(fields);
         if let Some(current) = get("wallpaper_current=") {
             if let Some(w) = wp_catalog::wallpaper(current) {
                 self.picker.select(w.id);
@@ -731,6 +745,99 @@ impl App {
         if self.state.panel == Panel::Notifications {
             self.refresh_notifications();
         }
+    }
+
+    /// Tile/slider/pill fields from a daemon status or snapshot frame.
+    fn apply_cc_fields(&mut self, fields: &[String]) {
+        let get = |k: &str| fields.iter().find_map(|f| f.strip_prefix(k));
+        if let Some(v) = get("dnd=") {
+            self.dnd = v == "1";
+            self.cc.focus = self.dnd;
+        }
+        for (key, tile) in [("tile_wifi=", Tile::Wifi), ("tile_bluetooth=", Tile::Bluetooth),
+                            ("tile_dark=", Tile::Dark), ("tile_airplane=", Tile::Airplane)] {
+            if let Some(v) = get(key) {
+                let on = v == "1";
+                match tile {
+                    Tile::Wifi => self.cc.wifi = on,
+                    Tile::Bluetooth => self.cc.bluetooth = on,
+                    Tile::Dark => self.cc.dark = on,
+                    Tile::Airplane => self.cc.airplane = on,
+                    Tile::Focus => {}
+                }
+            }
+        }
+        if let Some(v) = get("brightness=").and_then(|v| v.parse::<f32>().ok()) {
+            self.cc.brightness = (v / 100.0).clamp(0.0, 1.0);
+        }
+        if let Some(v) = get("volume=").and_then(|v| v.parse::<f32>().ok()) {
+            self.cc.volume = (v / 100.0).clamp(0.0, 1.0);
+        }
+        if let Some(v) = get("muted=") { self.cc.muted = v == "1"; }
+        if let Some(v) = get("keyboard=") {
+            self.cc.keyboard_backlight =
+                v.parse::<f32>().ok().map(|n| (n / 100.0).clamp(0.0, 1.0));
+        }
+        if let Some(v) = get("localsend=") {
+            self.cc.localsend_available = v == "1";
+        }
+    }
+
+    /// Slider set: model first for responsiveness, then the real
+    /// system via daemon verb (local controls if daemon is down).
+    /// A failed live command reverts to the previous value and
+    /// best-effort re-syncs from the daemon snapshot.
+    fn apply_slider(&mut self, is_brightness: bool, v: f32) {
+        let (prev_b, prev_v, prev_m) =
+            (self.cc.brightness, self.cc.volume, self.cc.muted);
+        if is_brightness { self.cc.set_brightness(v); }
+        else { self.cc.set_volume(v); }
+        let pct = ((if is_brightness { self.cc.brightness } else { self.cc.volume })
+                   * 100.0).round() as i32;
+        let verb = if is_brightness { "brightness" } else { "volume" };
+        match self.daemon_control(&["control-center", verb, &pct.to_string()]) {
+            Ok(Some(fields)) => self.apply_cc_fields(&fields),
+            Ok(None) => {
+                let mut controls =
+                    surfaces_core::system_controls::Controls::from_env();
+                let res = if is_brightness {
+                    controls.set_brightness(self.cc.brightness)
+                } else {
+                    controls.set_volume(self.cc.volume)
+                };
+                if res.is_err() {
+                    self.cc.brightness = prev_b;
+                    self.cc.volume = prev_v;
+                    self.cc.muted = prev_m;
+                }
+            }
+            Err(()) => {
+                // Tool refused: revert immediately, then refresh truth.
+                self.cc.brightness = prev_b;
+                self.cc.volume = prev_v;
+                self.cc.muted = prev_m;
+                if let Some(fields) = self.daemon(&["control-center", "snapshot"]) {
+                    self.apply_cc_fields(&fields);
+                }
+            }
+        }
+        self.mark_panel_dirty();
+    }
+
+    fn toggle_mute(&mut self) {
+        let want = !self.cc.muted;
+        match self.daemon_control(&["control-center", "mute",
+                                    if want { "on" } else { "off" }]) {
+            Ok(Some(fields)) => self.apply_cc_fields(&fields),
+            Ok(None) => {
+                if surfaces_core::system_controls::Controls::from_env()
+                    .set_muted(want).is_ok() {
+                    self.cc.muted = want;
+                }
+            }
+            Err(()) => {}
+        }
+        self.mark_panel_dirty();
     }
 
     /// Subscribe to daemon revision events; reconnect with backoff.
@@ -1068,11 +1175,18 @@ impl App {
             Tile::Focus => "focus", Tile::Dark => "dark",
             Tile::Airplane => "airplane",
         };
-        // Daemon owns tile state; subscribe event mirrors it back.
-        // Local toggle keeps the panel responsive if daemon is down.
-        if self.daemon(&["control-center", "tile", name, "toggle"]).is_none() {
-            self.cc.toggle(tile);
-            self.dnd = self.cc.focus;
+        // Daemon owns tile state and runs the real system command;
+        // subscribe event mirrors it back. If the daemon is down, run
+        // the same controls locally and toggle only on success.
+        if matches!(self.daemon_control(
+            &["control-center", "tile", name, "toggle"]), Ok(None)) {
+            let want = !self.cc.is_on(tile);
+            if self.cc.tile_enabled(tile)
+                && surfaces_core::system_controls::Controls::from_env()
+                    .set_tile(tile, want).is_ok() {
+                self.cc.toggle(tile);
+                self.dnd = self.cc.focus;
+            }
         }
         self.mark_panel_dirty();
     }
@@ -1434,9 +1548,14 @@ impl KeyboardHandler for App {
                     self.activate_selected(qh); return;
                 }
                 Keysym::plus | Keysym::equal => {
-                    self.cc.set_volume(self.cc.volume + 0.05);
+                    let v = self.cc.volume + 0.05;
+                    self.apply_slider(false, v);
                 }
-                Keysym::minus => self.cc.set_volume(self.cc.volume - 0.05),
+                Keysym::minus => {
+                    let v = self.cc.volume - 0.05;
+                    self.apply_slider(false, v);
+                }
+                Keysym::m => self.toggle_mute(),
                 _ => {}
             },
             Panel::Notifications => match event.keysym {
@@ -1664,21 +1783,72 @@ impl App {
                         return;
                     }
                 }
-                // Slider cards: click sets value (local model; no
-                // system setter wired yet).
+                // Slider cards: click sets value and applies it to
+                // the real display/sink (daemon verb, local fallback).
                 for (card, is_brightness) in
                     [(layout.brightness_card, true), (layout.volume_card, false)] {
                     if lx >= card.x && lx < card.x + card.w
                         && ly >= card.y && ly < card.y + card.h {
                         let v = ((lx - card.x - 16.0) / (card.w - 32.0)).clamp(0.0, 1.0); // capsule track
-                        if is_brightness {
-                            self.cc.set_brightness(v);
-                        } else {
-                            self.cc.set_volume(v);
-                        }
-                        self.mark_panel_dirty();
+                        self.apply_slider(is_brightness, v);
                         return;
                     }
+                }
+                // Keyboard pill: cycle backlight off/half/full.
+                let k = layout.keyboard_card;
+                if lx >= k.x && lx < k.x + k.w && ly >= k.y && ly < k.y + k.h {
+                    match self.daemon_control(
+                        &["control-center", "keyboard", "cycle"]) {
+                        Ok(Some(fields)) => {
+                            if fields.iter().any(|f| f == "executed=true") {
+                                self.apply_cc_fields(&fields);
+                            }
+                        }
+                        Ok(None) => {
+                            if let Ok((level, outcome)) =
+                                surfaces_core::system_controls::Controls::from_env()
+                                    .cycle_keyboard_backlight() {
+                                if outcome.executed {
+                                    self.cc.keyboard_backlight = Some(level);
+                                }
+                            }
+                        }
+                        Err(()) => {} // refused: keep last known level
+                    }
+                    self.mark_panel_dirty();
+                    return;
+                }
+                // LocalSend pill: launch it, panel gets out of the way.
+                let l = layout.localsend_card;
+                if lx >= l.x && lx < l.x + l.w && ly >= l.y && ly < l.y + l.h {
+                    match self.daemon_control(
+                        &["control-center", "localsend", "launch"]) {
+                        Ok(Some(fields)) => {
+                            if fields.iter().any(|f| f == "executed=true") {
+                                self.hide_panel(qh);
+                            }
+                        }
+                        Ok(None) => {
+                            match surfaces_core::system_controls::Controls::from_env()
+                                .launch_localsend() {
+                                Ok(o) if o.executed => self.hide_panel(qh),
+                                Ok(_) => {} // dry-run: keep availability as-is
+                                Err(surfaces_core::system_controls::ControlError::Unavailable(_)) => {
+                                    self.cc.localsend_available = false;
+                                    self.mark_panel_dirty();
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        Err(()) => {
+                            if let Some(fields) = self.daemon(
+                                &["control-center", "localsend", "status"]) {
+                                self.apply_cc_fields(&fields);
+                            }
+                            self.mark_panel_dirty();
+                        }
+                    }
+                    return;
                 }
             }
             Panel::Notifications => {
