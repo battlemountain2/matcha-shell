@@ -1,0 +1,58 @@
+//! Proof sheets: launcher marks + Edit Controls catalog.
+use matcha_render::scene::owned_icon;
+use matcha_render::{cpu, icons::IconCache, text::TextEngine, Color, IconItem, Quad, QuadKind, Rect, Surface, TextItem};
+fn prim() -> Color { Color::hex(0xf2efe9, 1.0) }
+fn sec() -> Color { Color::hex(0xb8b4ac, 1.0) }
+fn bg(s: &mut Surface, w: f32, h: f32) {
+    s.quads.push(Quad::new(Rect::new(0.0, 0.0, w, h), 0.0, Color::hex(0x181a18, 1.0), QuadKind::Solid));
+}
+fn main() {
+    let dir = std::path::PathBuf::from(std::env::args().nth(1).expect("out dir"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut text = TextEngine::new();
+    let mut icons = IconCache::default();
+    let mut write = |name: &str, s: &Surface, icons: &mut IconCache, text: &mut TextEngine| {
+        for e in cpu::prewarm_surface(s, 1.0, icons) { eprintln!("icon: {e}"); }
+        cpu::render_transparent(s, 1.0, icons, text).write_png(&dir.join(name)).unwrap();
+        println!("sheet {name}");
+    };
+    // Launcher marks
+    let mut s = Surface { logical_size: (1800.0, 900.0), ..Default::default() };
+    bg(&mut s, 1800.0, 900.0);
+    s.texts.push(TextItem::new(60.0, 44.0, 1200.0, "Launcher mark options (original, minimal)", 34.0, prim()).weight(600));
+    let opts = [("launcher-mark-a.svg", "A  Steeped Leaf", "leaf split, Matcha signature"),
+                ("launcher-mark-b.svg", "B  Whisk Ring", "arc + dot, picked for launcher.svg"),
+                ("launcher-mark-c.svg", "C  Folded Tile", "layered glass planes")];
+    for (i, (f, title, sub)) in opts.iter().enumerate() {
+        let x = 80.0 + i as f32 * 580.0;
+        s.quads.push(Quad::new(Rect::new(x, 140.0, 500.0, 560.0), 36.0, Color::hex(0x232529, 1.0), QuadKind::Solid));
+        s.icons.push(IconItem::new(Rect::new(x + 100.0, 200.0, 300.0, 300.0), owned_icon(f)).headroom(1.0));
+        for (j, sz) in [64.0, 32.0, 16.0].iter().enumerate() {
+            s.icons.push(IconItem::new(Rect::new(x + 120.0 + j as f32 * 110.0, 540.0 + (64.0 - sz) / 2.0, *sz, *sz), owned_icon(f)).headroom(2.0));
+        }
+        s.texts.push(TextItem::new(x + 40.0, 730.0, 460.0, title, 30.0, prim()).weight(600));
+        s.texts.push(TextItem::new(x + 40.0, 782.0, 460.0, sub, 24.0, sec()));
+    }
+    write("proof-launcher-marks.png", &s, &mut icons, &mut text);
+    // Edit Controls catalog
+    let catalog = [("cc-airplane.svg","Airplane"),("cc-vpn.svg","VPN"),("cc-night-light.svg","Night Light"),
+        ("cc-screenshot.svg","Screenshot"),("cc-screen-record.svg","Screen Record"),("cc-mic.svg","Microphone"),
+        ("cc-camera.svg","Camera"),("cc-location.svg","Location"),("cc-accessibility.svg","Accessibility"),
+        ("cc-overview.svg","Overview"),("cc-clipboard.svg","Clipboard"),("cc-color-picker.svg","Color Picker"),
+        ("cc-timer.svg","Timer"),("cc-calculator.svg","Calculator"),("cc-translate.svg","Translate"),
+        ("cc-localsend.svg","LocalSend"),("cc-game-mode.svg","Game Mode")];
+    let mut s = Surface { logical_size: (1800.0, 1240.0), ..Default::default() };
+    bg(&mut s, 1800.0, 1240.0);
+    s.texts.push(TextItem::new(60.0, 44.0, 1400.0, "Edit Controls catalog (addable, not default)", 34.0, prim()).weight(600));
+    for (i, (f, label)) in catalog.iter().enumerate() {
+        let (col, row) = ((i % 4) as f32, (i / 4) as f32);
+        let (x, y) = (60.0 + col * 430.0, 140.0 + row * 260.0);
+        s.quads.push(Quad::new(Rect::new(x, y, 390.0, 220.0), 36.0, Color::hex(0x232529, 1.0), QuadKind::Solid));
+        s.quads.push(Quad::new(Rect::new(x + 28.0, y + 56.0, 108.0, 108.0), 54.0, Color::hex(0xffffff, 0.14), QuadKind::Dot));
+        s.icons.push(IconItem::new(Rect::new(x + 46.0, y + 74.0, 72.0, 72.0), owned_icon(f))
+            .tinted(prim()).headroom(2.0));
+        s.texts.push(TextItem::new(x + 164.0, y + 82.0, 220.0, label, 26.0, prim()).weight(500));
+        s.texts.push(TextItem::new(x + 164.0, y + 122.0, 220.0, "Add", 24.0, Color::hex(0x9db89a, 1.0)));
+    }
+    write("proof-edit-controls.png", &s, &mut icons, &mut text);
+}

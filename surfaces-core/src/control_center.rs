@@ -1,6 +1,8 @@
 //! Control center: 420px wide, Mac-like but smaller.
-//! Tiles: Wi-Fi / Bluetooth / Focus, then Dark / Airplane wide tiles,
-//! brightness + volume sliders, sound output row (opens the sound panel).
+//! Default tiles (Brayan 2026-12-24): Wi-Fi / Bluetooth / Focus / Dark,
+//! media card, Display + Sound sliders, Keyboard + LocalSend pills.
+//! Airplane is NOT a main control; it lives in the Edit Controls
+//! catalog (`ExtraControl`) with the other addable controls.
 
 use crate::geometry::{centered_square, clamp01, columns, Rect};
 use crate::tokens::metric;
@@ -26,6 +28,60 @@ impl Tile {
     }
     pub const ALL: [Tile; 5] = [
         Tile::Wifi, Tile::Bluetooth, Tile::Focus, Tile::Dark, Tile::Airplane,
+    ];
+    /// Tiles shown by default. Airplane is catalog-only (Edit Controls).
+    pub const DEFAULT: [Tile; 4] = [
+        Tile::Wifi, Tile::Bluetooth, Tile::Focus, Tile::Dark,
+    ];
+}
+
+/// Edit Controls catalog: addable controls, none in the default grid.
+/// Order is the picker order Brayan asked for 2026-12-24.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExtraControl {
+    Airplane, Vpn, NightLight, Screenshot, ScreenRecord, Mic, Camera,
+    Location, Accessibility, Overview, Clipboard, ColorPicker, Timer,
+    Calculator, Translate, LocalSend, GameMode,
+}
+impl ExtraControl {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Airplane => "Airplane", Self::Vpn => "VPN",
+            Self::NightLight => "Night Light", Self::Screenshot => "Screenshot",
+            Self::ScreenRecord => "Screen Record", Self::Mic => "Microphone",
+            Self::Camera => "Camera", Self::Location => "Location",
+            Self::Accessibility => "Accessibility", Self::Overview => "Overview",
+            Self::Clipboard => "Clipboard", Self::ColorPicker => "Color Picker",
+            Self::Timer => "Timer", Self::Calculator => "Calculator",
+            Self::Translate => "Translate", Self::LocalSend => "LocalSend",
+            Self::GameMode => "Game Mode",
+        }
+    }
+    pub fn icon(&self) -> &'static str {
+        match self {
+            Self::Airplane => "cc-airplane.svg", Self::Vpn => "cc-vpn.svg",
+            Self::NightLight => "cc-night-light.svg",
+            Self::Screenshot => "cc-screenshot.svg",
+            Self::ScreenRecord => "cc-screen-record.svg",
+            Self::Mic => "cc-mic.svg", Self::Camera => "cc-camera.svg",
+            Self::Location => "cc-location.svg",
+            Self::Accessibility => "cc-accessibility.svg",
+            Self::Overview => "cc-overview.svg",
+            Self::Clipboard => "cc-clipboard.svg",
+            Self::ColorPicker => "cc-color-picker.svg",
+            Self::Timer => "cc-timer.svg",
+            Self::Calculator => "cc-calculator.svg",
+            Self::Translate => "cc-translate.svg",
+            Self::LocalSend => "cc-localsend.svg",
+            Self::GameMode => "cc-game-mode.svg",
+        }
+    }
+    pub const ALL: [ExtraControl; 17] = [
+        Self::Airplane, Self::Vpn, Self::NightLight, Self::Screenshot,
+        Self::ScreenRecord, Self::Mic, Self::Camera, Self::Location,
+        Self::Accessibility, Self::Overview, Self::Clipboard,
+        Self::ColorPicker, Self::Timer, Self::Calculator, Self::Translate,
+        Self::LocalSend, Self::GameMode,
     ];
 }
 
@@ -186,7 +242,6 @@ pub fn layout() -> ControlCenterLayout {
         (Tile::Bluetooth, Rect::new(pad, 100.0, col_w, pill_h)),
         (Tile::Focus, Rect::new(pad, 184.0, col_w, pill_h)),
         (Tile::Dark, Rect::new(x2, 184.0, col_w, pill_h)),
-        (Tile::Airplane, Rect::new(x2, 436.0, col_w, pill_h)),
     ];
     // Icon circle optical box: 48 circle at pill left, glyph inside.
     let tile_icons = tiles.iter().map(|(_, r)| Rect::new(r.x + 12.0, r.y + 12.0, 48.0, 48.0)).collect();
@@ -194,13 +249,15 @@ pub fn layout() -> ControlCenterLayout {
     let brightness_card = Rect::new(pad, 268.0, width - 32.0, pill_h);
     let volume_card = Rect::new(pad, 352.0, width - 32.0, pill_h);
     let keyboard_card = Rect::new(pad, 436.0, col_w, pill_h);
-    let localsend_card = Rect::new(x2, 520.0, col_w, pill_h);
+    let localsend_card = Rect::new(x2, 436.0, col_w, pill_h);
     let sound_row = volume_card;
-    let circles = (0..4).map(|i| Rect::new(pad + i as f32 * 105.0, 520.0, 72.0, 72.0)).collect::<Vec<_>>();
-    let edit_pill = Rect::new(width / 2.0 - 72.0, 608.0, 144.0, 36.0);
+    // No duplicate circles row (edit/personal/dark/localsend repeated
+    // pills above); extras live behind Edit Controls.
+    let circles: Vec<Rect> = Vec::new();
+    let edit_pill = Rect::new(width / 2.0 - 72.0, 524.0, 144.0, 36.0);
     let track = |card: Rect| Rect::new(card.x + 56.0, card.y + 46.0, card.w - 112.0, 6.0);
     ControlCenterLayout {
-        panel: Rect::new(0.0, 0.0, width, 660.0),
+        panel: Rect::new(0.0, 0.0, width, 576.0),
         tiles, tile_icons,
         brightness_track: track(brightness_card), brightness_card,
         volume_track: track(volume_card), volume_card,
@@ -222,8 +279,7 @@ mod tests {
         let l = layout();
         assert_eq!(l.panel.w, 420.0);
         assert_eq!(l.panel.w, metric::CONTROL_CENTER_WIDTH);
-        // 16 + 82 + 12 + 82 + 12 + 64 + 12 + 64 + 12 + 56 + 16
-        assert_eq!(l.panel.h, 660.0);
+        assert_eq!(l.panel.h, 576.0);
     }
 
     #[test]
@@ -237,6 +293,12 @@ mod tests {
         assert_eq!(l.media_card.h, 156.0);
         assert!(l.edit_pill.bottom() <= l.panel.h - 16.0);
         for c in &l.circles { assert_eq!(c.w, c.h); }
+        // Airplane is Edit-Controls catalog only, never a default tile.
+        assert!(!l.tiles.iter().any(|(t, _)| *t == Tile::Airplane));
+        assert_eq!(l.tiles.len(), Tile::DEFAULT.len());
+        assert!(ExtraControl::ALL.contains(&ExtraControl::Airplane));
+        assert_eq!(ExtraControl::ALL.len(), 17);
+        assert_eq!(l.localsend_card.y, l.keyboard_card.y);
     }
     #[test]
     fn slider_tracks_centered_in_cards() {

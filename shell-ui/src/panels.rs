@@ -117,8 +117,7 @@ pub fn control_center(cc: &ControlCenter, solid: bool) -> Surface {
     s.quads.push(Quad::new(Rect::new(m.x + 16.0, m.y + 16.0, 56.0, 56.0), 14.0, Color::hex(0x8a4a3a, 1.0), QuadKind::Solid));
     s.quads.push(Quad::new(Rect::new(m.x + 16.0, m.y + 44.0, 56.0, 28.0), 14.0, Color::hex(0x2c2f2a, 0.85), QuadKind::Solid));
     s.icons.push(IconItem::new(Rect::new(m.x + 32.0, m.y + 32.0, 24.0, 24.0), owned_icon("cc-media.svg")).tinted(Color::hex(0xf4f3ee, 0.9)).headroom(2.0));
-    s.texts.push(TextItem::new(m.x + 84.0, m.y + 20.0, 88.0, "Nothing", 14.0, primary()).weight(600));
-    s.texts.push(TextItem::new(m.x + 84.0, m.y + 42.0, 88.0, "playing", 14.0, primary()).weight(600));
+    s.texts.push(TextItem::new(m.x + 84.0, m.y + 24.0, 92.0, "Not Playing", 14.5, primary()).weight(600));
     s.texts.push(TextItem::new(m.x + 16.0, m.y + 84.0, m.w - 32.0, &trunc(&cc.sound_output_name, 24), 12.0, secondary()));
     for (i, icon) in ["cc-prev.svg", "cc-media.svg", "cc-next.svg"].iter().enumerate() {
         let cx = m.x + 48.0 + i as f32 * 48.0;
@@ -151,14 +150,12 @@ pub fn control_center(cc: &ControlCenter, solid: bool) -> Surface {
     glyph_circle(&mut s, k.x + 36.0, k.y + 36.0, 48.0, "cc-keyboard.svg", false);
     s.texts.push(TextItem::new(k.x + 72.0, k.y + 16.0, 110.0, "Keyboard", 15.0, primary()).weight(600));
     s.texts.push(TextItem::new(k.x + 72.0, k.y + 39.0, 110.0, "Backlight", 12.5, secondary()));
-    // Circles row + LocalSend wide pill beside it
-    for (i, gr) in l.circles.iter().enumerate() {
-        let r = Rect::new(gr.x, gr.y, gr.w, gr.h);
-        module(&mut s, r, 36.0);
-        let icon = ["cc-edit.svg", "cc-personal.svg", "cc-dark.svg", "cc-localsend.svg"][i];
-        s.icons.push(IconItem::new(Rect::new(r.x + 22.0, r.y + 22.0, 28.0, 28.0), owned_icon(icon))
-            .tinted(if i == 2 { primary() } else { secondary() }).headroom(2.0));
-    }
+    // LocalSend pill beside Keyboard (Airplane moved to Edit Controls)
+    let ls = Rect::new(l.localsend_card.x, l.localsend_card.y, l.localsend_card.w, l.localsend_card.h);
+    module(&mut s, ls, 36.0);
+    glyph_circle(&mut s, ls.x + 36.0, ls.y + 36.0, 48.0, "cc-localsend.svg", false);
+    s.texts.push(TextItem::new(ls.x + 72.0, ls.y + 16.0, 110.0, "LocalSend", 15.0, primary()).weight(600));
+    s.texts.push(TextItem::new(ls.x + 72.0, ls.y + 39.0, 110.0, "Share nearby", 12.5, secondary()));
     let e = Rect::new(l.edit_pill.x, l.edit_pill.y, l.edit_pill.w, l.edit_pill.h);
     module(&mut s, e, 18.0);
     s.texts.push(TextItem::new(e.x, e.y + 9.0, e.w, "Edit Controls", 12.5, secondary()).weight(500).center());
@@ -509,9 +506,14 @@ pub fn modk_menu(actions: &[Action], selected: usize, panel_w: f32, panel_h: f32
     let row_h = 44.0;
     let shown = actions.len().min(5); let h = shown as f32 * row_h + 96.0;
     let mut s = panel_surface(w, h, solid, 20.0);
+    // Layered glass level 2 is near-opaque: row type labels behind the
+    // menu must not bleed through (Brayan screenshot).
+    if let Some(g) = s.quads.first_mut() { g.color.3 = if solid { 1.0 } else { 0.97 }; }
     s.logical_size = (panel_w, panel_h);
     let dx = panel_w - w - 16.0;
-    let dy = panel_h - h - 16.0;
+    // Bottom-safe: menu sits 8px above the 52px footer zone, never
+    // covering the footer action pill (Brayan screenshot overlap).
+    let dy = (panel_h - 60.0 - h).max(84.0);
     s.offset(dx, dy);
     s.input_regions = vec![Rect::new(dx, dy, w, h)];
     s.blur_regions = if solid { vec![] } else { vec![Rect::new(dx + 3.0, dy + 3.0, w - 6.0, h - 6.0)] };

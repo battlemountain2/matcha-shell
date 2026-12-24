@@ -515,7 +515,6 @@ pub fn launcher_live(
             }
             s.icons.push(IconItem::new(Rect::new(24.0, y + 8.0, 34.0, 34.0), icon.clone()).headroom(2.0));
             s.texts.push(TextItem::new(70.0, y + 14.0, 300.0, name, 15.0, primary()).weight(500));
-            s.texts.push(TextItem::new(70.0 + 14.0 + name.chars().count() as f32 * 8.5, y + 16.0, 220.0, "Matcha", 13.0, secondary()));
             s.texts.push(TextItem::new(LAUNCHER_W - 180.0, y + 15.0, 156.0, "Application", 13.0, secondary()).right());
             y += row_h + 2.0; idx += 1;
             if y > LAUNCHER_H - 170.0 { break; }
@@ -535,30 +534,55 @@ pub fn launcher_live(
         if !row.subtitle.is_empty() {
             s.texts.push(TextItem::new(70.0, y + 29.0, 500.0, &row.subtitle, 12.0, secondary()));
         }
-        let kind = if row.action == "matcha-extra-row" { "Calculator" } else { "Command" };
-        s.texts.push(TextItem::new(LAUNCHER_W - 180.0, y + 15.0, 156.0, kind, 13.0, secondary()).right());
+        // Extra row kind lives in the preview card pill; a right type
+        // label here would collide with the card edge.
+        if row.action != "matcha-extra-row" {
+            s.texts.push(TextItem::new(LAUNCHER_W - 180.0, y + 15.0, 156.0, "Command", 13.0, secondary()).right());
+        }
         y += row_h + 2.0; idx += 1;
     }
     if let Some(row) = rows.get(selected.saturating_sub(idx.saturating_sub(rows.len()))) {
         if row.action == "matcha-extra-row" {
-            let card = Rect::new(560.0, 120.0, 292.0, 300.0);
+            // Raycast split card: expression | result, one baseline,
+            // label pills on one y. Card sized to content, no void.
+            let card = Rect::new(560.0, 120.0, 292.0, 168.0);
             s.quads.push(Quad::new(card, 20.0, Color::hex(0xffffff, 0.05), QuadKind::Solid));
-            s.texts.push(TextItem::new(card.x, 190.0, card.w, &row.subtitle, 15.0, secondary()).center().mono());
-            s.texts.push(TextItem::new(card.x, 220.0, card.w, &row.title, 56.0, primary()).weight(600).center());
-            s.texts.push(TextItem::new(card.x, 300.0, card.w, "Calculator", 12.5, secondary()).center());
+            let half = card.w / 2.0;
+            s.quads.push(Quad::new(Rect::new(card.x + half, card.y + 20.0, 1.0, card.h - 40.0), 0.0,
+                                   edge_color().with_alpha(0.35), QuadKind::Hairline));
+            let expr_size = if row.subtitle.chars().count() > 12 { 17.0 } else { 22.0 };
+            let ans_size = if row.title.chars().count() > 10 { 22.0 } else { 30.0 };
+            // Baseline-locked primary slot: both numbers share y=card.y+52
+            // top with size-compensated offsets so baselines coincide.
+            s.texts.push(TextItem::new(card.x + 12.0, card.y + 52.0 + (30.0 - expr_size), half - 24.0,
+                                       &row.subtitle, expr_size, primary()).weight(500).center());
+            s.texts.push(TextItem::new(card.x + half + 12.0, card.y + 52.0 + (30.0 - ans_size), half - 24.0,
+                                       &row.title, ans_size, primary()).weight(600).center());
+            s.texts.push(TextItem::new(card.x + half - 10.0, card.y + 62.0, 20.0, "\u{2192}", 15.0,
+                                       secondary().with_alpha(0.7)).center());
+            for (lx, label) in [(card.x, "Expression"), (card.x + half, "Calculator")] {
+                let pill = Rect::new(lx + half / 2.0 - 44.0, card.y + 112.0, 88.0, 22.0);
+                s.quads.push(Quad::new(pill, 7.0, Color::hex(0xffffff, 0.07), QuadKind::Solid));
+                s.texts.push(TextItem::new(pill.x, pill.y + 4.5, pill.w, label, 11.0, secondary()).weight(500).center());
+            }
         }
     }
     // Footer action pill
     let fy = LAUNCHER_H - 48.0;
     s.quads.push(Quad::new(Rect::new(0.0, fy - 4.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
-    s.icons.push(IconItem::new(Rect::new(20.0, fy + 4.0, 24.0, 24.0), owned_icon("launcher.svg")).headroom(2.0));
-    s.texts.push(TextItem::new(52.0, fy + 8.0, 200.0, "Matcha", 12.5, secondary()).weight(500));
+    // Bottom-left: circular menu button only, no name text (Raycast).
+    s.quads.push(Quad::new(Rect::new(16.0, fy + 2.0, 32.0, 32.0), 16.0,
+                           Color::hex(0xffffff, 0.09), QuadKind::Dot));
+    s.icons.push(IconItem::new(Rect::new(23.0, fy + 9.0, 18.0, 18.0),
+                               owned_icon("launcher-menu.svg")).tinted(primary()).headroom(2.0));
+    s.input_regions.push(Rect::new(12.0, fy - 2.0, 40.0, 40.0));
     let pill = Rect::new(LAUNCHER_W - 360.0, fy, 344.0, 36.0);
     s.quads.push(Quad::new(pill, 18.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
     s.texts.push(TextItem::new(pill.x + 18.0, fy + 9.0, 190.0, footer_action, 13.0, primary()).weight(500));
     s.texts.push(TextItem::new(pill.x + 196.0, fy + 9.0, 30.0, "↵", 13.0, secondary()).center());
     if let Some(label) = modk_label {
-        s.texts.push(TextItem::new(pill.x + 220.0, fy + 9.0, 112.0, &format!("Actions {label}"), 12.0, secondary()).right());
+        let label = if label.contains("Actions") { label.to_string() } else { format!("Actions {label}") };
+        s.texts.push(TextItem::new(pill.x + 216.0, fy + 9.0, 116.0, &label, 12.0, secondary()).right());
     }
     let _ = first_screen;
     s

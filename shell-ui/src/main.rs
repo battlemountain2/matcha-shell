@@ -2046,7 +2046,7 @@ fn proof(dir: &std::path::Path) {
             rows.insert(0, extra);
         }
         let scene = launcher_live(&rows, 0, &[], false, false, query,
-                                  "Copy", Some("Mod+K  Actions"));
+                                  "Copy", Some("Actions  Mod+K"));
         write(name, &scene, 1.0, &mut icons, &mut text);
     }
     // Mod+K menu over launcher.
@@ -2056,10 +2056,11 @@ fn proof(dir: &std::path::Path) {
     let mut hint = HintState::default();
     let menu = ActionsMenu::open(ModkPage::Launcher, &ctx, &mut hint);
     let mut scene = launcher_live(&proof_launcher_rows(), 0, &proof_favorites(),
-                                  false, false, "", "Open", Some("Mod+K  Actions"));
+                                  false, false, "", "Open", Some("Actions  Mod+K"));
     let overlay = panels::modk_menu(&menu.actions, 0, LAUNCHER_W, LAUNCHER_H, false);
     scene.quads.extend(overlay.quads);
     scene.texts.extend(overlay.texts);
+    scene.icons.extend(overlay.icons);
     write("proof-modk.png", &scene, 1.0, &mut icons, &mut text);
     // Panels at full logical size.
     let cc = ControlCenter::default();

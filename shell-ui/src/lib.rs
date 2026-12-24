@@ -133,7 +133,7 @@ impl ShellState {
         match self.panel {
             Panel::Launcher if self.query.is_empty() && !self.modk_used
                 && self.launcher_opens <= 5 => Some("Mod+K"),
-            Panel::Launcher => Some("Mod+K  Actions"),
+            Panel::Launcher => Some("Actions  Mod+K"),
             Panel::Clipboard => Some("Mod+K  Pin \u{b7} Remove \u{b7} Clear"),
             Panel::AppGrid => Some("Mod+K  Favorite \u{b7} Open"),
             Panel::Notifications => Some("Mod+K  Dismiss \u{b7} Clear"),
@@ -232,7 +232,7 @@ mod tests {
         s.toggle(Panel::Launcher);
         assert_eq!(s.modk_label(), Some("Mod+K"));
         s.query = "steam".into();
-        assert_eq!(s.modk_label(), Some("Mod+K  Actions"));
+        assert_eq!(s.modk_label(), Some("Actions  Mod+K"));
         s.toggle(Panel::Clipboard);
         assert!(s.modk_label().unwrap().contains("Pin"));
         s.toggle(Panel::Clipboard);
