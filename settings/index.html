@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Matcha Settings</title>
+<style>
+  :root{
+    --accent:#7fb069; --radius:14px;
+    --font:"Geist","Noto Sans",system-ui,sans-serif;
+    --mono:"Maple Mono","Noto Sans Mono",ui-monospace,monospace;
+  }
+  html[data-theme="dark"]{
+    --bg-panel:rgba(30,30,34,.88); --bg-sidebar:rgba(24,24,28,.55);
+    --bg-card:rgba(255,255,255,.045); --bg-row-hover:rgba(255,255,255,.05);
+    --ink-primary:#f5f3ee; --ink-muted:#c2beb4; --ink-faint:#a49f93;
+    --border-subtle:rgba(255,255,255,.09); --wash-match:rgba(127,176,105,.20);
+    --focus-ring:var(--accent); --switch-off:rgba(255,255,255,.22);
+    --danger:#e07a6b; --shadow:0 24px 70px rgba(0,0,0,.55);
+  }
+  html[data-theme="light"]{
+    --bg-panel:rgba(246,245,242,.88); --bg-sidebar:rgba(238,237,233,.88);
+    --bg-card:rgba(0,0,0,.04); --bg-row-hover:rgba(0,0,0,.045);
+    --ink-primary:#1d1d1f; --ink-muted:#4c4a44; --ink-faint:#6b6860;
+    --border-subtle:rgba(0,0,0,.10); --wash-match:rgba(90,140,70,.20);
+    --focus-ring:var(--accent); --switch-off:rgba(0,0,0,.20);
+    --danger:#b3372a; --shadow:0 24px 70px rgba(0,0,0,.30);
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:var(--font);color:var(--ink-primary);min-height:100vh;
+    display:grid;place-items:center;padding:28px;
+    background:linear-gradient(140deg,#23351f 0%,#3d5a34 34%,#7d9b5e 58%,#2b3a4a 100%)}
+  body[data-wallpaper="bright"]{background:linear-gradient(140deg,#f4ecd8,#e8d9a8 45%,#cfe0ef)}
+  body[data-wallpaper="busy"]{background:
+    repeating-linear-gradient(35deg,#8a4b2a 0 26px,#d9c27a 26px 52px,#3f5a3a 52px 78px,#7a3a4a 78px 104px)}
+  .window{width:min(1180px,100%);height:min(820px,calc(100vh - 56px));display:flex;
+    background:var(--bg-panel);backdrop-filter:blur(22px) saturate(1.25);
+    border:1px solid var(--border-subtle);border-radius:20px;box-shadow:var(--shadow);overflow:hidden}
+  .window.solid{background:var(--bg-panel);backdrop-filter:none}
+  html[data-theme="dark"] .window.solid{background:#1e1e22}
+  html[data-theme="light"] .window.solid{background:#f6f5f2}
+  /* sidebar */
+  .sidebar{width:264px;flex:0 0 auto;background:var(--bg-sidebar);border-right:1px solid var(--border-subtle);
+    padding:18px 14px;display:flex;flex-direction:column;gap:6px;transition:width .18s ease}
+  .window.rail .sidebar{width:72px;padding:18px 10px}
+  .brand{display:flex;align-items:center;gap:10px;padding:2px 8px 14px;font-weight:650;font-size:17px}
+  .brand svg{width:30px;height:30px;flex:0 0 auto}
+  .window.rail .brand span,.window.rail .nav-item span,.window.rail .collapse-btn .label{display:none}
+  .window.rail .group-title{display:none}
+  .window.rail .group + .group{border-top:1px solid var(--border-subtle);margin-top:10px;padding-top:10px}
+  .search-wrap{position:relative;margin-bottom:12px}
+  .search{width:100%;padding:9px 12px 9px 34px;border-radius:10px;border:1px solid var(--border-subtle);
+    background:var(--bg-card);color:var(--ink-primary);font:inherit;font-size:14px;outline:none}
+  .search:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--wash-match)}
+  .search-icon{position:absolute;left:11px;top:50%;translate:0 -50%;color:var(--ink-faint);font-size:14px;pointer-events:none}
+  .window.rail .search-wrap{display:none}
+  .results{position:absolute;top:calc(100% + 6px);left:0;right:-40px;z-index:30;display:none;
+    background:var(--bg-panel);border:1px solid var(--border-subtle);border-radius:12px;
+    box-shadow:var(--shadow);padding:6px;max-height:380px;overflow:auto}
+  .results.open{display:block}
+  .result{display:block;width:100%;text-align:left;background:none;border:0;color:inherit;font:inherit;
+    padding:8px 10px;border-radius:8px;cursor:pointer}
+  .result .t{font-size:14px;font-weight:560}
+  .result .p{font-size:12px;color:var(--ink-muted)}
+  .result.active,.result:hover{background:var(--wash-match)}
+  .group-title{display:flex;align-items:center;justify-content:space-between;width:100%;background:none;border:0;
+    color:var(--ink-faint);font:inherit;font-size:12px;font-weight:650;letter-spacing:.06em;text-transform:uppercase;
+    padding:14px 10px 6px;cursor:pointer}
+  .group-title .chev{transition:rotate .15s ease}
+  .group.collapsed .group-title .chev{rotate:-90deg}
+  .group.collapsed .nav-item{display:none}
+  .nav-item{display:flex;align-items:center;gap:11px;width:100%;text-align:left;background:none;border:0;
+    color:inherit;font:inherit;font-size:15px;padding:7px 10px;border-radius:10px;cursor:pointer}
+  .nav-item svg{width:28px;height:28px;flex:0 0 auto;border-radius:7px}
+  .nav-item:hover{background:var(--bg-row-hover)}
+  .nav-item[aria-current="page"]{background:var(--wash-match);font-weight:600}
+  .window.rail .nav-item{justify-content:center;padding:7px 0}
+  .spacer{flex:1}
+  .collapse-btn{display:flex;gap:8px;align-items:center;background:none;border:1px solid var(--border-subtle);
+    color:var(--ink-muted);font:inherit;font-size:13px;padding:8px 10px;border-radius:10px;cursor:pointer}
+  .window.rail .collapse-btn{justify-content:center}
+  /* main */
+  .main{flex:1;overflow:auto;padding:30px 40px 48px;scroll-behavior:smooth}
+  .page-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+  h1{font-size:30px;margin:0;font-weight:700;letter-spacing:-.01em}
+  .more-wrap{position:relative}
+  .more-btn{background:var(--bg-card);border:1px solid var(--border-subtle);color:inherit;font:inherit;
+    font-size:14px;padding:7px 14px;border-radius:10px;cursor:pointer}
+  .more-menu{position:absolute;right:0;top:calc(100% + 6px);z-index:20;min-width:300px;display:none;
+    background:var(--bg-panel);border:1px solid var(--border-subtle);border-radius:12px;
+    box-shadow:var(--shadow);padding:6px}
+  .more-menu.open{display:block}
+  .more-item{display:block;width:100%;text-align:left;background:none;border:0;color:inherit;font:inherit;
+    padding:9px 11px;border-radius:8px;cursor:pointer}
+  .more-item:hover,.more-item.highlight{background:var(--wash-match)}
+  .more-item .t{font-size:14px;font-weight:560}
+  .more-item .p{font-size:12.5px;color:var(--ink-muted)}
+  .more-item.destructive .t{color:var(--danger)}
+  h2{font-size:13px;font-weight:650;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-faint);
+    margin:28px 4px 8px}
+  .card{background:var(--bg-card);border:1px solid var(--border-subtle);border-radius:var(--radius);overflow:hidden}
+  .row{display:flex;align-items:center;gap:18px;padding:13px 18px;min-height:56px;scroll-margin-top:90px;
+    border-left:3px solid transparent}
+  .row + .row{border-top:1px solid var(--border-subtle)}
+  .row.highlight{background:var(--wash-match);border-left-color:var(--accent)}
+  .row .text{flex:1;min-width:0}
+  .row .title{font-size:15.5px;font-weight:560}
+  .row .sub{font-size:13px;color:var(--ink-muted);margin-top:2px;line-height:1.35}
+  .row .reason{font-size:12.5px;color:var(--ink-faint);margin-top:3px}
+  /* controls */
+  .switch{width:50px;height:30px;border-radius:999px;border:0;background:var(--switch-off);
+    position:relative;cursor:pointer;flex:0 0 auto;transition:background .15s ease}
+  .switch::after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;
+    background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.35);transition:left .15s ease}
+  .switch[aria-checked="true"]{background:var(--accent)}
+  .switch[aria-checked="true"]::after{left:23px}
+  .switch:disabled{opacity:.55;cursor:not-allowed}
+  .segmented{display:flex;background:var(--bg-card);border:1px solid var(--border-subtle);
+    border-radius:10px;padding:3px;gap:2px;flex:0 0 auto}
+  .segmented button{border:0;background:none;color:var(--ink-muted);font:inherit;font-size:13.5px;
+    font-weight:560;padding:6px 14px;border-radius:7px;cursor:pointer}
+  .segmented button[aria-pressed="true"]{background:var(--wash-match);color:var(--ink-primary)}
+  .swatches{display:flex;gap:9px;flex:0 0 auto}
+  .swatch{width:26px;height:26px;border-radius:50%;border:2px solid transparent;cursor:pointer;padding:0}
+  .swatch[aria-pressed="true"]{border-color:var(--ink-primary)}
+  .stepper{display:flex;align-items:center;gap:12px;font-variant-numeric:tabular-nums}
+  .stepper button{width:30px;height:30px;border-radius:8px;border:1px solid var(--border-subtle);
+    background:var(--bg-card);color:inherit;font:inherit;font-size:16px;cursor:pointer}
+  .info-value{font-family:var(--mono);font-size:14px;color:var(--ink-muted);font-variant-numeric:tabular-nums}
+  .row:has(.checklist){align-items:flex-start;padding-top:18px}
+  .checklist{display:flex;flex-direction:column;gap:2px;flex:0 0 auto}
+  .check{display:flex;gap:9px;align-items:center;font-size:13.5px;color:var(--ink-muted);cursor:pointer;padding:3px 0}
+  .check input{accent-color:var(--accent);width:16px;height:16px}
+  .check code{font-family:var(--mono);font-size:12.5px}
+  :focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+  /* previews */
+  .preview{margin-top:18px;border:1px solid var(--border-subtle);border-radius:var(--radius);overflow:hidden}
+  .preview .wall{height:190px;position:relative;
+    background:linear-gradient(140deg,#23351f,#3d5a34 40%,#7d9b5e 65%,#2b3a4a)}
+  body[data-wallpaper="bright"] .preview .wall{background:linear-gradient(140deg,#f4ecd8,#e8d9a8 45%,#cfe0ef)}
+  body[data-wallpaper="busy"] .preview .wall{background:
+    repeating-linear-gradient(35deg,#8a4b2a 0 26px,#d9c27a 26px 52px,#3f5a3a 52px 78px,#7a3a4a 78px 104px)}
+  .menu-strip{height:30px;display:flex;align-items:center;gap:16px;padding:0 14px;font-size:12.5px;
+    color:#f5f3ee;text-shadow:0 1px 3px rgba(0,0,0,.45)}
+  .menu-strip.frosted{background:rgba(30,30,34,.88);backdrop-filter:blur(14px)}
+  .menu-strip.solid{background:#1e1e22;text-shadow:none}
+  .menu-strip .right{margin-left:auto;font-variant-numeric:tabular-nums}
+  .surface-card{position:absolute;left:22px;right:22px;bottom:20px;border-radius:12px;padding:16px 18px;
+    background:rgba(30,30,34,.88);backdrop-filter:blur(16px);color:#f5f3ee;border:1px solid rgba(255,255,255,.12)}
+  .surface-card.solid{background:#1e1e22;backdrop-filter:none}
+  .surface-card .big{font-size:16px;font-weight:640}
+  .surface-card .small{font-size:13px;color:#c2beb4;margin-top:3px}
+  .fixture-row{display:flex;gap:8px;align-items:center;padding:10px 14px;background:var(--bg-card);
+    font-size:13px;color:var(--ink-muted)}
+  .fixture-row button{border:1px solid var(--border-subtle);background:none;color:inherit;font:inherit;
+    font-size:12.5px;padding:5px 11px;border-radius:999px;cursor:pointer}
+  .fixture-row button[aria-pressed="true"]{background:var(--wash-match);color:var(--ink-primary)}
+  .density-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:18px}
+  .density-card{border:1px solid var(--border-subtle);border-radius:var(--radius);padding:14px;background:var(--bg-card)}
+  .density-card.active{border-color:var(--accent)}
+  .density-card h3{margin:0 0 10px;font-size:14px}
+  .density-card h3 span{color:var(--ink-faint);font-weight:500}
+  .sample{height:242px;display:flex;flex-direction:column}
+  .sample .fav{display:flex;gap:6px;flex-wrap:nowrap;overflow:hidden;margin-bottom:10px;height:24px}
+  .sample .fav span{font-size:12px;padding:4px 10px;border-radius:999px;background:var(--wash-match)}
+  .srow{flex:0 0 auto;padding:0 10px;border-radius:8px;display:flex;flex-direction:column;justify-content:center;overflow:hidden}
+  .srow:first-of-type{background:var(--wash-match)}
+  .srow .n{font-size:14px;font-weight:560;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .srow .d{font-size:12px;color:var(--ink-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .airy .srow{height:52px}
+  .dense .srow{height:35px}
+  .dense .srow .d{display:none}
+  .template-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;margin-top:18px}
+  .template-card{border:1px solid var(--border-subtle);border-radius:12px;padding:14px;background:var(--bg-card)}
+  .template-card .swatch-block{height:44px;border-radius:8px;margin-bottom:10px;background:#3a3a40}
+  .template-card.tinted .swatch-block{background:linear-gradient(135deg,var(--accent),#3d5a34)}
+  .template-card .name{font-size:14px;font-weight:600;text-transform:capitalize}
+  .template-card .status{font-size:12px;color:var(--ink-muted);margin-top:2px}
+  .toml{margin-top:30px}
+  .toml summary{cursor:pointer;font-size:13.5px;color:var(--ink-muted)}
+  .toml pre{background:rgba(0,0,0,.28);border:1px solid var(--border-subtle);border-radius:12px;
+    padding:16px;font-family:var(--mono);font-size:12.5px;line-height:1.55;overflow:auto;color:var(--ink-muted)}
+  html[data-theme="light"] .toml pre{background:rgba(255,255,255,.55)}
+  @media (prefers-reduced-motion: reduce){
+    *{transition:none !important;scroll-behavior:auto !important}
+  }
+</style>
+</head>
+<body>
+<div class="window" id="window">
+  <nav class="sidebar" aria-label="Settings">
+    <div class="brand"><svg viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg"><defs><filter id="brand-sh" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="3" stdDeviation="3.2" flood-color="#000" flood-opacity="0.34"/></filter><filter id="brand-shs" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="1.5" dy="2.5" stdDeviation="2" flood-color="#10131a" flood-opacity="0.28"/></filter><linearGradient id="brand-g178" x1="0" y1="0" x2="0.3" y2="1"><stop offset="0" stop-color="#bcc3cd"/><stop offset="1" stop-color="#78818d"/></linearGradient><radialGradient id="brand-g179" cx="0.38" cy="0.32" r=".85"><stop offset="0" stop-color="#343a44"/><stop offset="1" stop-color="#22262e"/></radialGradient></defs>
+    <path d="M104.0,64.0 Q104.0,64.0 103.8,66.5 Q103.7,69.0 108.2,72.3 Q112.6,75.7 111.3,79.8 Q109.9,83.9 104.3,83.8 Q98.7,83.8 95.5,88.1 Q92.3,92.3 92.3,92.3 Q92.3,92.3 90.4,93.9 Q88.5,95.6 89.3,101.1 Q90.1,106.6 86.3,108.6 Q82.4,110.5 78.5,106.5 Q74.6,102.6 69.3,103.3 Q64.0,104.0 64.0,104.0 Q64.0,104.0 61.5,103.8 Q59.0,103.7 55.7,108.2 Q52.3,112.6 48.2,111.3 Q44.1,109.9 44.2,104.3 Q44.2,98.7 39.9,95.5 Q35.7,92.3 35.7,92.3 Q35.7,92.3 34.1,90.4 Q32.4,88.5 26.9,89.3 Q21.4,90.1 19.4,86.3 Q17.5,82.4 21.5,78.5 Q25.4,74.6 24.7,69.3 Q24.0,64.0 24.0,64.0 Q24.0,64.0 24.2,61.5 Q24.3,59.0 19.8,55.7 Q15.4,52.3 16.7,48.2 Q18.1,44.1 23.7,44.2 Q29.3,44.2 32.5,39.9 Q35.7,35.7 35.7,35.7 Q35.7,35.7 37.6,34.1 Q39.5,32.4 38.7,26.9 Q37.9,21.4 41.7,19.4 Q45.6,17.5 49.5,21.5 Q53.4,25.4 58.7,24.7 Q64.0,24.0 64.0,24.0 Q64.0,24.0 66.5,24.2 Q69.0,24.3 72.3,19.8 Q75.7,15.4 79.8,16.7 Q83.9,18.1 83.8,23.7 Q83.8,29.3 88.1,32.5 Q92.3,35.7 92.3,35.7 Q92.3,35.7 93.9,37.6 Q95.6,39.5 101.1,38.7 Q106.6,37.9 108.6,41.7 Q110.5,45.6 106.5,49.5 Q102.6,53.4 103.3,58.7 Q104.0,64.0 104.0,64.0 Z" fill="url(#brand-g178)" filter="url(#brand-sh)"/>
+    <path d="M102.8,64.0 Q102.8,64.0 102.6,66.4 Q102.5,68.9 106.9,72.1 Q111.3,75.3 109.9,79.3 Q108.6,83.3 103.2,83.3 Q97.7,83.2 94.6,87.3 Q91.4,91.4 91.4,91.4 Q91.4,91.4 89.6,93.0 Q87.8,94.7 88.6,100.0 Q89.4,105.4 85.6,107.3 Q81.9,109.2 78.1,105.3 Q74.2,101.4 69.1,102.1 Q64.0,102.8 64.0,102.8 Q64.0,102.8 61.6,102.6 Q59.1,102.5 55.9,106.9 Q52.7,111.3 48.7,109.9 Q44.7,108.6 44.7,103.2 Q44.8,97.7 40.7,94.6 Q36.6,91.4 36.6,91.4 Q36.6,91.4 35.0,89.6 Q33.3,87.8 28.0,88.6 Q22.6,89.4 20.7,85.6 Q18.8,81.9 22.7,78.1 Q26.6,74.2 25.9,69.1 Q25.2,64.0 25.2,64.0 Q25.2,64.0 25.4,61.6 Q25.5,59.1 21.1,55.9 Q16.7,52.7 18.1,48.7 Q19.4,44.7 24.8,44.7 Q30.3,44.8 33.4,40.7 Q36.6,36.6 36.6,36.6 Q36.6,36.6 38.4,35.0 Q40.2,33.3 39.4,28.0 Q38.6,22.6 42.4,20.7 Q46.1,18.8 49.9,22.7 Q53.8,26.6 58.9,25.9 Q64.0,25.2 64.0,25.2 Q64.0,25.2 66.4,25.4 Q68.9,25.5 72.1,21.1 Q75.3,16.7 79.3,18.1 Q83.3,19.4 83.3,24.8 Q83.2,30.3 87.3,33.4 Q91.4,36.6 91.4,36.6 Q91.4,36.6 93.0,38.4 Q94.7,40.2 100.0,39.4 Q105.4,38.6 107.3,42.4 Q109.2,46.1 105.3,49.9 Q101.4,53.8 102.1,58.9 Q102.8,64.0 102.8,64.0 Z" fill="none" stroke="#fff" stroke-opacity=".28" stroke-width="1"/>
+    <circle cx="64" cy="64" r="31" fill="url(#brand-g179)"/>
+    <circle cx="64" cy="64" r="31" fill="none" stroke="#000" stroke-opacity=".4" stroke-width="1.3"/>
+    <circle cx="64" cy="64" r="29.6" fill="none" stroke="#fff" stroke-opacity=".13"/>
+    <rect x="44" y="52" width="40" height="9" rx="4.5" fill="#171a20"/>
+    <rect x="44" y="52" width="17" height="9" rx="4.5" fill="#6fa876"/>
+    <circle cx="61" cy="56.5" r="7.5" fill="#f4f5f6" filter="url(#brand-shs)"/>
+    <rect x="44" y="68" width="40" height="9" rx="4.5" fill="#171a20"/>
+    <rect x="44" y="68" width="27" height="9" rx="4.5" fill="#5b94cc"/>
+    <circle cx="71" cy="72.5" r="7.5" fill="#f4f5f6" filter="url(#brand-shs)"/></svg><span>Settings</span></div>
+    <div class="search-wrap">
+      <svg class="search-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="5" stroke="currentColor" stroke-width="1.8"/><path d="M11 11l3.5 3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      <input class="search" id="search" type="search" placeholder="Search" aria-label="Search settings"
+             role="combobox" aria-expanded="false" aria-controls="results" autocomplete="off">
+      <div class="results" id="results" role="listbox" aria-label="Search results"></div>
+    </div>
+    <div id="nav"></div>
+    <div class="spacer"></div>
+    <button class="collapse-btn" id="collapse" aria-expanded="true">
+      <span aria-hidden="true">&#8676;</span><span class="label">Collapse sidebar</span>
+    </button>
+  </nav>
+  <main class="main" id="main" tabindex="-1"></main>
+</div>
+<script>
+const REGISTRY = {"pages":[{"id":"appearance","title":"Appearance","group":"personal","groupTitle":"Personal","icon":"\u003csvg viewBox=\"0 0 32 32\" xmlns=\"http://www.w3.org/2000/svg\">\u003cdefs>\u003clinearGradient id=\"nav-appearance-g200\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">\u003cstop offset=\"0\" stop-color=\"#5b975f\"/>\u003cstop offset=\"1\" stop-color=\"#3e7045\"/>\u003c/linearGradient>\u003c/defs>\u003cpath d=\"M31.4,16.0 L31.4,20.8 L31.3,22.7 L31.1,24.1 L31.0,25.2 L30.7,26.2 L30.4,27.1 L30.0,27.8 L29.6,28.5 L29.1,29.1 L28.5,29.6 L27.8,30.0 L27.1,30.4 L26.2,30.7 L25.2,31.0 L24.1,31.1 L22.7,31.3 L20.8,31.4 L16.0,31.4 L11.2,31.4 L9.3,31.3 L7.9,31.1 L6.8,31.0 L5.8,30.7 L4.9,30.4 L4.2,30.0 L3.5,29.6 L2.9,29.1 L2.4,28.5 L2.0,27.8 L1.6,27.1 L1.3,26.2 L1.0,25.2 L0.9,24.1 L0.7,22.7 L0.6,20.8 L0.6,16.0 L0.6,11.2 L0.7,9.3 L0.9,7.9 L1.0,6.8 L1.3,5.8 L1.6,4.9 L2.0,4.2 L2.4,3.5 L2.9,2.9 L3.5,2.4 L4.2,2.0 L4.9,1.6 L5.8,1.3 L6.8,1.0 L7.9,0.9 L9.3,0.7 L11.2,0.6 L16.0,0.6 L20.8,0.6 L22.7,0.7 L24.1,0.9 L25.2,1.0 L26.2,1.3 L27.1,1.6 L27.8,2.0 L28.5,2.4 L29.1,2.9 L29.6,3.5 L30.0,4.2 L30.4,4.9 L30.7,5.8 L31.0,6.8 L31.1,7.9 L31.3,9.3 L31.4,11.2 Z\" fill=\"url(#nav-appearance-g200)\"/>\u003cpath d=\"M30.9,15.7 L30.9,20.4 L30.8,22.2 L30.7,23.5 L30.5,24.6 L30.2,25.6 L29.9,26.4 L29.5,27.1 L29.1,27.8 L28.6,28.3 L28.1,28.8 L27.4,29.2 L26.7,29.6 L25.9,29.9 L24.9,30.2 L23.8,30.4 L22.5,30.5 L20.7,30.6 L16.0,30.6 L11.3,30.6 L9.5,30.5 L8.2,30.4 L7.1,30.2 L6.1,29.9 L5.3,29.6 L4.6,29.2 L3.9,28.8 L3.4,28.3 L2.9,27.8 L2.5,27.1 L2.1,26.4 L1.8,25.6 L1.5,24.6 L1.3,23.5 L1.2,22.2 L1.1,20.4 L1.1,15.7 L1.1,11.0 L1.2,9.2 L1.3,7.9 L1.5,6.8 L1.8,5.8 L2.1,5.0 L2.5,4.3 L2.9,3.6 L3.4,3.1 L3.9,2.6 L4.6,2.2 L5.3,1.8 L6.1,1.5 L7.1,1.2 L8.2,1.0 L9.5,0.9 L11.3,0.8 L16.0,0.8 L20.7,0.8 L22.5,0.9 L23.8,1.0 L24.9,1.2 L25.9,1.5 L26.7,1.8 L27.4,2.2 L28.1,2.6 L28.6,3.1 L29.1,3.6 L29.5,4.3 L29.9,5.0 L30.2,5.8 L30.5,6.8 L30.7,7.9 L30.8,9.2 L30.9,11.0 Z\" fill=\"none\" stroke=\"#fff\" stroke-opacity=\".16\" stroke-width=\".7\"/>\u003cg fill=\"#f7f6f2\">\u003ccircle cx=\"16\" cy=\"16\" r=\"9.5\" fill=\"#f7f6f2\"/>\u003cpath d=\"M16 6.5a9.5 9.5 0 0 1 0 19Z\" fill=\"#2e3a30\"/>\u003c/g>\u003c/svg>"},{"id":"wallpaper","title":"Wallpaper","group":"personal","groupTitle":"Personal","icon":"\u003csvg viewBox=\"0 0 32 32\" xmlns=\"http://www.w3.org/2000/svg\">\u003cdefs>\u003clinearGradient id=\"nav-wallpaper-g201\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">\u003cstop offset=\"0\" stop-color=\"#5282c2\"/>\u003cstop offset=\"1\" stop-color=\"#35598f\"/>\u003c/linearGradient>\u003c/defs>\u003cpath d=\"M31.4,16.0 L31.4,20.8 L31.3,22.7 L31.1,24.1 L31.0,25.2 L30.7,26.2 L30.4,27.1 L30.0,27.8 L29.6,28.5 L29.1,29.1 L28.5,29.6 L27.8,30.0 L27.1,30.4 L26.2,30.7 L25.2,31.0 L24.1,31.1 L22.7,31.3 L20.8,31.4 L16.0,31.4 L11.2,31.4 L9.3,31.3 L7.9,31.1 L6.8,31.0 L5.8,30.7 L4.9,30.4 L4.2,30.0 L3.5,29.6 L2.9,29.1 L2.4,28.5 L2.0,27.8 L1.6,27.1 L1.3,26.2 L1.0,25.2 L0.9,24.1 L0.7,22.7 L0.6,20.8 L0.6,16.0 L0.6,11.2 L0.7,9.3 L0.9,7.9 L1.0,6.8 L1.3,5.8 L1.6,4.9 L2.0,4.2 L2.4,3.5 L2.9,2.9 L3.5,2.4 L4.2,2.0 L4.9,1.6 L5.8,1.3 L6.8,1.0 L7.9,0.9 L9.3,0.7 L11.2,0.6 L16.0,0.6 L20.8,0.6 L22.7,0.7 L24.1,0.9 L25.2,1.0 L26.2,1.3 L27.1,1.6 L27.8,2.0 L28.5,2.4 L29.1,2.9 L29.6,3.5 L30.0,4.2 L30.4,4.9 L30.7,5.8 L31.0,6.8 L31.1,7.9 L31.3,9.3 L31.4,11.2 Z\" fill=\"url(#nav-wallpaper-g201)\"/>\u003cpath d=\"M30.9,15.7 L30.9,20.4 L30.8,22.2 L30.7,23.5 L30.5,24.6 L30.2,25.6 L29.9,26.4 L29.5,27.1 L29.1,27.8 L28.6,28.3 L28.1,28.8 L27.4,29.2 L26.7,29.6 L25.9,29.9 L24.9,30.2 L23.8,30.4 L22.5,30.5 L20.7,30.6 L16.0,30.6 L11.3,30.6 L9.5,30.5 L8.2,30.4 L7.1,30.2 L6.1,29.9 L5.3,29.6 L4.6,29.2 L3.9,28.8 L3.4,28.3 L2.9,27.8 L2.5,27.1 L2.1,26.4 L1.8,25.6 L1.5,24.6 L1.3,23.5 L1.2,22.2 L1.1,20.4 L1.1,15.7 L1.1,11.0 L1.2,9.2 L1.3,7.9 L1.5,6.8 L1.8,5.8 L2.1,5.0 L2.5,4.3 L2.9,3.6 L3.4,3.1 L3.9,2.6 L4.6,2.2 L5.3,1.8 L6.1,1.5 L7.1,1.2 L8.2,1.0 L9.5,0.9 L11.3,0.8 L16.0,0.8 L20.7,0.8 L22.5,0.9 L23.8,1.0 L24.9,1.2 L25.9,1.5 L26.7,1.8 L27.4,2.2 L28.1,2.6 L28.6,3.1 L29.1,3.6 L29.5,4.3 L29.9,5.0 L30.2,5.8 L30.5,6.8 L30.7,7.9 L30.8,9.2 L30.9,11.0 Z\" fill=\"none\" stroke=\"#fff\" stroke-opacity=\".16\" stroke-width=\".7\"/>\u003cg fill=\"#f7f6f2\">\u003crect x=\"5.5\" y=\"7\" width=\"21\" height=\"14.5\" rx=\"2.4\"/>\u003crect x=\"8\" y=\"9.5\" width=\"16\" height=\"9.5\" rx=\"1.2\" fill=\"#33507c\"/>\u003cpath d=\"M13.4 21.5h5.2l1 3h-7.2Z\"/>\u003crect x=\"9.5\" y=\"24.6\" width=\"13\" height=\"2\" rx=\"1\"/>\u003c/g>\u003c/svg>"},{"id":"launcher","title":"Launcher","group":"shell","groupTitle":"Shell","icon":"\u003csvg viewBox=\"0 0 32 32\" xmlns=\"http://www.w3.org/2000/svg\">\u003cdefs>\u003clinearGradient id=\"nav-launcher-g205\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">\u003cstop offset=\"0\" stop-color=\"#6373cc\"/>\u003cstop offset=\"1\" stop-color=\"#43529f\"/>\u003c/linearGradient>\u003c/defs>\u003cpath d=\"M31.4,16.0 L31.4,20.8 L31.3,22.7 L31.1,24.1 L31.0,25.2 L30.7,26.2 L30.4,27.1 L30.0,27.8 L29.6,28.5 L29.1,29.1 L28.5,29.6 L27.8,30.0 L27.1,30.4 L26.2,30.7 L25.2,31.0 L24.1,31.1 L22.7,31.3 L20.8,31.4 L16.0,31.4 L11.2,31.4 L9.3,31.3 L7.9,31.1 L6.8,31.0 L5.8,30.7 L4.9,30.4 L4.2,30.0 L3.5,29.6 L2.9,29.1 L2.4,28.5 L2.0,27.8 L1.6,27.1 L1.3,26.2 L1.0,25.2 L0.9,24.1 L0.7,22.7 L0.6,20.8 L0.6,16.0 L0.6,11.2 L0.7,9.3 L0.9,7.9 L1.0,6.8 L1.3,5.8 L1.6,4.9 L2.0,4.2 L2.4,3.5 L2.9,2.9 L3.5,2.4 L4.2,2.0 L4.9,1.6 L5.8,1.3 L6.8,1.0 L7.9,0.9 L9.3,0.7 L11.2,0.6 L16.0,0.6 L20.8,0.6 L22.7,0.7 L24.1,0.9 L25.2,1.0 L26.2,1.3 L27.1,1.6 L27.8,2.0 L28.5,2.4 L29.1,2.9 L29.6,3.5 L30.0,4.2 L30.4,4.9 L30.7,5.8 L31.0,6.8 L31.1,7.9 L31.3,9.3 L31.4,11.2 Z\" fill=\"url(#nav-launcher-g205)\"/>\u003cpath d=\"M30.9,15.7 L30.9,20.4 L30.8,22.2 L30.7,23.5 L30.5,24.6 L30.2,25.6 L29.9,26.4 L29.5,27.1 L29.1,27.8 L28.6,28.3 L28.1,28.8 L27.4,29.2 L26.7,29.6 L25.9,29.9 L24.9,30.2 L23.8,30.4 L22.5,30.5 L20.7,30.6 L16.0,30.6 L11.3,30.6 L9.5,30.5 L8.2,30.4 L7.1,30.2 L6.1,29.9 L5.3,29.6 L4.6,29.2 L3.9,28.8 L3.4,28.3 L2.9,27.8 L2.5,27.1 L2.1,26.4 L1.8,25.6 L1.5,24.6 L1.3,23.5 L1.2,22.2 L1.1,20.4 L1.1,15.7 L1.1,11.0 L1.2,9.2 L1.3,7.9 L1.5,6.8 L1.8,5.8 L2.1,5.0 L2.5,4.3 L2.9,3.6 L3.4,3.1 L3.9,2.6 L4.6,2.2 L5.3,1.8 L6.1,1.5 L7.1,1.2 L8.2,1.0 L9.5,0.9 L11.3,0.8 L16.0,0.8 L20.7,0.8 L22.5,0.9 L23.8,1.0 L24.9,1.2 L25.9,1.5 L26.7,1.8 L27.4,2.2 L28.1,2.6 L28.6,3.1 L29.1,3.6 L29.5,4.3 L29.9,5.0 L30.2,5.8 L30.5,6.8 L30.7,7.9 L30.8,9.2 L30.9,11.0 Z\" fill=\"none\" stroke=\"#fff\" stroke-opacity=\".16\" stroke-width=\".7\"/>\u003cg fill=\"#f7f6f2\">\u003crect x=\"5\" y=\"6\" width=\"22\" height=\"20\" rx=\"3\" fill=\"none\" stroke=\"#f7f6f2\" stroke-width=\"2.4\"/>\u003crect x=\"9\" y=\"19.5\" width=\"14\" height=\"4\" rx=\"2\"/>\u003ccircle cx=\"13\" cy=\"21.5\" r=\"1.15\" fill=\"#4a5aa8\"/>\u003ccircle cx=\"16.5\" cy=\"21.5\" r=\"1.15\" fill=\"#4a5aa8\"/>\u003ccircle cx=\"20\" cy=\"21.5\" r=\"1.15\" fill=\"#4a5aa8\"/>\u003c/g>\u003c/svg>"},{"id":"plugins","title":"Plugins","group":"extensions","groupTitle":"Extensions","icon":"\u003csvg viewBox=\"0 0 32 32\" xmlns=\"http://www.w3.org/2000/svg\">\u003cdefs>\u003clinearGradient id=\"nav-plugins-g211\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">\u003cstop offset=\"0\" stop-color=\"#d16c4b\"/>\u003cstop offset=\"1\" stop-color=\"#9e482e\"/>\u003c/linearGradient>\u003c/defs>\u003cpath d=\"M31.4,16.0 L31.4,20.8 L31.3,22.7 L31.1,24.1 L31.0,25.2 L30.7,26.2 L30.4,27.1 L30.0,27.8 L29.6,28.5 L29.1,29.1 L28.5,29.6 L27.8,30.0 L27.1,30.4 L26.2,30.7 L25.2,31.0 L24.1,31.1 L22.7,31.3 L20.8,31.4 L16.0,31.4 L11.2,31.4 L9.3,31.3 L7.9,31.1 L6.8,31.0 L5.8,30.7 L4.9,30.4 L4.2,30.0 L3.5,29.6 L2.9,29.1 L2.4,28.5 L2.0,27.8 L1.6,27.1 L1.3,26.2 L1.0,25.2 L0.9,24.1 L0.7,22.7 L0.6,20.8 L0.6,16.0 L0.6,11.2 L0.7,9.3 L0.9,7.9 L1.0,6.8 L1.3,5.8 L1.6,4.9 L2.0,4.2 L2.4,3.5 L2.9,2.9 L3.5,2.4 L4.2,2.0 L4.9,1.6 L5.8,1.3 L6.8,1.0 L7.9,0.9 L9.3,0.7 L11.2,0.6 L16.0,0.6 L20.8,0.6 L22.7,0.7 L24.1,0.9 L25.2,1.0 L26.2,1.3 L27.1,1.6 L27.8,2.0 L28.5,2.4 L29.1,2.9 L29.6,3.5 L30.0,4.2 L30.4,4.9 L30.7,5.8 L31.0,6.8 L31.1,7.9 L31.3,9.3 L31.4,11.2 Z\" fill=\"url(#nav-plugins-g211)\"/>\u003cpath d=\"M30.9,15.7 L30.9,20.4 L30.8,22.2 L30.7,23.5 L30.5,24.6 L30.2,25.6 L29.9,26.4 L29.5,27.1 L29.1,27.8 L28.6,28.3 L28.1,28.8 L27.4,29.2 L26.7,29.6 L25.9,29.9 L24.9,30.2 L23.8,30.4 L22.5,30.5 L20.7,30.6 L16.0,30.6 L11.3,30.6 L9.5,30.5 L8.2,30.4 L7.1,30.2 L6.1,29.9 L5.3,29.6 L4.6,29.2 L3.9,28.8 L3.4,28.3 L2.9,27.8 L2.5,27.1 L2.1,26.4 L1.8,25.6 L1.5,24.6 L1.3,23.5 L1.2,22.2 L1.1,20.4 L1.1,15.7 L1.1,11.0 L1.2,9.2 L1.3,7.9 L1.5,6.8 L1.8,5.8 L2.1,5.0 L2.5,4.3 L2.9,3.6 L3.4,3.1 L3.9,2.6 L4.6,2.2 L5.3,1.8 L6.1,1.5 L7.1,1.2 L8.2,1.0 L9.5,0.9 L11.3,0.8 L16.0,0.8 L20.7,0.8 L22.5,0.9 L23.8,1.0 L24.9,1.2 L25.9,1.5 L26.7,1.8 L27.4,2.2 L28.1,2.6 L28.6,3.1 L29.1,3.6 L29.5,4.3 L29.9,5.0 L30.2,5.8 L30.5,6.8 L30.7,7.9 L30.8,9.2 L30.9,11.0 Z\" fill=\"none\" stroke=\"#fff\" stroke-opacity=\".16\" stroke-width=\".7\"/>\u003cg fill=\"#f7f6f2\">\u003crect x=\"6\" y=\"8\" width=\"8.6\" height=\"8.6\" rx=\"2.4\"/>\u003crect x=\"6\" y=\"18\" width=\"8.6\" height=\"8.6\" rx=\"2.4\" opacity=\".8\"/>\u003crect x=\"16.4\" y=\"18\" width=\"8.6\" height=\"8.6\" rx=\"2.4\" opacity=\".8\"/>\u003cpath d=\"M21 5.6 26.4 11 21 16.4 15.6 11Z\"/>\u003c/g>\u003c/svg>"}],"controls":[{"id":"appearance.mode","page":"appearance","section":"Theme","title":"Mode","subtitle":"Dark first; light follows once dark is stable","keywords":["dark","light","theme","night"],"kind":"segmented","configKey":"appearance.mode","more":false,"destructive":false,"disabledReason":""},{"id":"appearance.accent","page":"appearance","section":"Theme","title":"Accent color","subtitle":"Used for selection, toggles, and focus","keywords":["color","highlight","tint"],"kind":"select","configKey":"appearance.accent","more":false,"destructive":false,"disabledReason":""},{"id":"appearance.solid_background","page":"appearance","section":"Surface","title":"Solid background","subtitle":"Opaque surfaces instead of frosted glass","keywords":["opacity","transparent","transparency","blur","frosted","glass","opaque"],"kind":"toggle","configKey":"appearance.solid_background","more":false,"destructive":false,"disabledReason":""},{"id":"appearance.frosted_opacity","page":"appearance","section":"Surface","title":"Frosted opacity","subtitle":"How much wallpaper shows through shell surfaces","keywords":["opacity","transparent","transparency","blur","88","glass"],"kind":"info","configKey":"appearance.frosted_opacity","more":false,"destructive":false,"disabledReason":"Fixed at 88%. Turn on Solid background for opaque surfaces."},{"id":"appearance.menu_bar","page":"appearance","section":"Surface","title":"Menu bar","subtitle":"Clear shows the wallpaper through the top bar","keywords":["top bar","transparent","panel","header"],"kind":"segmented","configKey":"appearance.menu_bar","more":false,"destructive":false,"disabledReason":""},{"id":"appearance.reset","page":"appearance","section":"More","title":"Reset Appearance…","subtitle":"Back to dark, frosted 88%, clear menu bar, matcha accent","keywords":["default","restore","undo"],"kind":"action","configKey":"","more":true,"destructive":true,"disabledReason":""},{"id":"appearance.export","page":"appearance","section":"More","title":"Export settings…","subtitle":"Save the current settings.toml to a file","keywords":["backup","save","share"],"kind":"action","configKey":"","more":true,"destructive":false,"disabledReason":""},{"id":"wallpaper.tint_shell_first","page":"wallpaper","section":"Tint","title":"Tint shell from wallpaper","subtitle":"Shell surfaces take their color from the wallpaper first","keywords":["color","theme","accent","match"],"kind":"toggle","configKey":"wallpaper.tint_shell_first","more":false,"destructive":false,"disabledReason":""},{"id":"wallpaper.auto_apply_templates","page":"wallpaper","section":"App templates","title":"Apply templates automatically","subtitle":"Per-app templates below re-apply when the wallpaper changes","keywords":["auto","theme","apps"],"kind":"toggle","configKey":"wallpaper.auto_apply_templates","more":false,"destructive":false,"disabledReason":""},{"id":"wallpaper.template.files","page":"wallpaper","section":"App templates","title":"Files template","subtitle":"Tint Files from the wallpaper","keywords":["files","finder","hermes"],"kind":"toggle","configKey":"wallpaper.templates.files","more":false,"destructive":false,"disabledReason":""},{"id":"wallpaper.template.settings","page":"wallpaper","section":"App templates","title":"Settings template","subtitle":"Tint Settings from the wallpaper","keywords":["settings"],"kind":"toggle","configKey":"wallpaper.templates.settings","more":false,"destructive":false,"disabledReason":""},{"id":"wallpaper.template.launcher","page":"wallpaper","section":"App templates","title":"Launcher template","subtitle":"Tint the launcher from the wallpaper","keywords":["launcher"],"kind":"toggle","configKey":"wallpaper.templates.launcher","more":false,"destructive":false,"disabledReason":""},{"id":"wallpaper.template.control_center","page":"wallpaper","section":"App templates","title":"Control Center template","subtitle":"Tint Control Center from the wallpaper","keywords":["control center","toggles"],"kind":"toggle","configKey":"wallpaper.templates.control-center","more":false,"destructive":false,"disabledReason":""},{"id":"wallpaper.template.artcraft","page":"wallpaper","section":"App templates","title":"ArtCraft template","subtitle":"Tint ArtCraft apps from the wallpaper","keywords":["artcraft","wordcraft","pdfcraft"],"kind":"toggle","configKey":"wallpaper.templates.artcraft","more":false,"destructive":false,"disabledReason":""},{"id":"wallpaper.reset","page":"wallpaper","section":"More","title":"Reset Wallpaper…","subtitle":"Shell tint on, templates back to defaults","keywords":["default","restore"],"kind":"action","configKey":"","more":true,"destructive":true,"disabledReason":""},{"id":"launcher.density","page":"launcher","section":"Layout","title":"Density","subtitle":"Airy shows two lines per result; Dense fits more on screen","keywords":["airy","dense","compact","comfortable","rows","spacing"],"kind":"segmented","configKey":"launcher.density","more":false,"destructive":false,"disabledReason":""},{"id":"launcher.favorites","page":"launcher","section":"Layout","title":"Show favorites","subtitle":"Pinned apps at the top of the launcher","keywords":["pinned","pins","favorite apps"],"kind":"toggle","configKey":"launcher.favorites","more":false,"destructive":false,"disabledReason":""},{"id":"launcher.favorites_limit","page":"launcher","section":"Layout","title":"Favorites shown","subtitle":"How many pinned apps fit in the row","keywords":["pinned","count","limit"],"kind":"stepper","configKey":"launcher.favorites_limit","more":false,"destructive":false,"disabledReason":""},{"id":"launcher.shortcut","page":"launcher","section":"Keyboard","title":"Open launcher","subtitle":"Mod is the Super key","keywords":["shortcut","hotkey","mod+k","keybind","super"],"kind":"info","configKey":"launcher.shortcut","more":false,"destructive":false,"disabledReason":""},{"id":"launcher.shortcut_hint","page":"launcher","section":"Keyboard","title":"Shortcut hint","subtitle":"Quiet Mod+K hint on the launcher first screen only","keywords":["hint","ctrl+k","footer"],"kind":"toggle","configKey":"launcher.shortcut_hint","more":false,"destructive":false,"disabledReason":""},{"id":"launcher.reorder_providers","page":"launcher","section":"More","title":"Reorder result providers…","subtitle":"Apps, files, calculator, translate, plugins","keywords":["order","providers","results"],"kind":"action","configKey":"","more":true,"destructive":false,"disabledReason":""},{"id":"launcher.clear_recents","page":"launcher","section":"More","title":"Clear recents…","subtitle":"Forget recently opened apps and files","keywords":["history","recent","forget"],"kind":"action","configKey":"","more":true,"destructive":false,"disabledReason":""},{"id":"launcher.reset","page":"launcher","section":"More","title":"Reset Launcher…","subtitle":"Airy density, favorites on, Mod+K","keywords":["default","restore"],"kind":"action","configKey":"","more":true,"destructive":true,"disabledReason":""},{"id":"plugins.local_only","page":"plugins","section":"Safety","title":"Local only","subtitle":"No plugin can reach the network, files, or a shell","keywords":["network","sandbox","permissions","safety","offline"],"kind":"toggle","configKey":"plugins.local_only","more":false,"destructive":false,"disabledReason":"Locked on. Plugins run on this machine only."},{"id":"plugins.clipboard_history.enabled","page":"plugins","section":"Installed","title":"Clipboard History","subtitle":"Search past copies from the launcher","keywords":["clipboard","history","paste"],"kind":"toggle","configKey":"plugins.clipboard-history.enabled","more":false,"destructive":false,"disabledReason":""},{"id":"plugins.clipboard_history.permissions","page":"plugins","section":"Installed","title":"Clipboard History permissions","subtitle":"What this plugin is allowed to touch","keywords":["clipboard","permissions","allow","access"],"kind":"checklist","configKey":"plugins.clipboard-history.permissions","more":false,"destructive":false,"disabledReason":""},{"id":"plugins.open_folder","page":"plugins","section":"More","title":"Open plugins folder…","subtitle":"Local plugin packages live here","keywords":["folder","install","files"],"kind":"action","configKey":"","more":true,"destructive":false,"disabledReason":""},{"id":"plugins.reset","page":"plugins","section":"More","title":"Reset Plugins…","subtitle":"Disable every plugin and clear granted permissions","keywords":["default","restore","disable all"],"kind":"action","configKey":"","more":true,"destructive":true,"disabledReason":""}]};
+const state = {"version":1,"appearance":{"mode":"dark","solid_background":false,"frosted_opacity":0.88,"menu_bar":"clear","accent":"matcha","accentHex":"#7fb069"},"launcher":{"density":"airy","favorites":true,"favorites_limit":6,"shortcut":"mod+k","shortcut_hint":true},"wallpaper":{"tint_shell_first":true,"auto_apply_templates":true,"templates":{"artcraft":false,"control-center":true,"files":true,"launcher":true,"settings":true}},"plugins":{"local_only":true,"installed":{"clipboard-history":{"enabled":false,"permissions":["clipboard.read","launcher.results"]}}},"ui":{"sidebar_collapsed":false,"collapsed_groups":[],"last_page":"appearance"}};
+const ACCENTS = {matcha:"#7fb069",blue:"#5b8def",purple:"#9b7ede",orange:"#e08a4c",pink:"#e07a9b",graphite:"#9a9a9a"};
+const PERMISSIONS = [
+  ["launcher.results","Show results in the launcher"],
+  ["clipboard.read","Read clipboard history"],
+  ["clipboard.write","Write to the clipboard"],
+  ["notifications.send","Send notifications"],
+  ["menu-bar.extra","Add a menu bar extra"],
+  ["control-center.tile","Add a Control Center tile"],
+];
+const SAMPLE = [
+  ["Ardia","Browser"],["Ghostty","Terminal"],["Obsidian","Notes"],
+  ["Files","/home/bry/Documents"],["Calculator","2 x 2 = 4"],
+  ["A very long result title that must truncate cleanly in both densities","~/workspace/swarm2-settings/src/proof.html"],
+];
+let currentPage = state.ui.last_page || "appearance";
+let activeResult = 0, lastResults = [], priorFocus = null;
+
+const $ = (s, el=document) => el.querySelector(s);
+const esc = s => s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+/* ---- config access by registry configKey ---- */
+function getVal(key){
+  if(key.startsWith("wallpaper.templates.")) return !!state.wallpaper.templates[key.slice(20)];
+  if(key.startsWith("plugins.clipboard-history.")){
+    const p = state.plugins.installed["clipboard-history"] || {enabled:false,permissions:[]};
+    return key.endsWith("enabled") ? p.enabled : p.permissions;
+  }
+  const [a,b] = key.split(".");
+  return state[a] ? state[a][b] : undefined;
+}
+function setVal(key, value){
+  if(key.startsWith("wallpaper.templates.")){ state.wallpaper.templates[key.slice(20)] = value; return; }
+  if(key.startsWith("plugins.clipboard-history.")){
+    const p = state.plugins.installed["clipboard-history"] ||= {enabled:false,permissions:[]};
+    if(key.endsWith("enabled")) p.enabled = value; else p.permissions = value;
+    return;
+  }
+  const [a,b] = key.split(".");
+  if(state[a]) state[a][b] = value;
+}
+
+/* ---- search: mirrors src/search.rs scoring ---- */
+function normalize(s){ return s.toLowerCase().replace(/[^a-z0-9+]+/g," ").trim().replace(/\s+/g," "); }
+function searchControls(query){
+  const q = normalize(query);
+  if(!q) return [];
+  const tokens = q.split(" ");
+  const hits = [];
+  for(const c of REGISTRY.controls){
+    const page = REGISTRY.pages.find(p => p.id === c.page);
+    const title = normalize(c.title), sub = normalize(c.subtitle);
+    const kws = c.keywords.map(normalize);
+    const hay = `${title} ${sub} ${normalize(page.title)} ${kws.join(" ")}`;
+    if(!tokens.every(t => hay.split(" ").some(w => w.startsWith(t)) || hay.includes(t))) continue;
+    let s = 0;
+    if(title === q) s += 1000; else if(title.startsWith(q)) s += 600; else if(title.includes(q)) s += 400;
+    if(kws.includes(q)) s += 300;
+    for(const t of tokens){
+      if(title.split(" ").includes(t)) s += 120;
+      else if(title.split(" ").some(w => w.startsWith(t))) s += 80;
+      else if(kws.some(k => k.split(" ").some(w => w.startsWith(t)))) s += 50;
+      else if(sub.includes(t)) s += 20;
+      else s += 10;
+    }
+    if(c.more) s -= 15;
+    if(c.disabledReason) s -= 5;
+    hits.push({control:c, score:s, path:`${page.title} \u203a ${c.more ? "More" : c.section}`,
+               expandGroup:page.group, openMore:c.more});
+  }
+  return hits.sort((a,b) => b.score - a.score);
+}
+
+/* ---- landing: expand group -> open page -> open More -> highlight -> focus ---- */
+function land(hit){
+  state.ui.collapsed_groups = state.ui.collapsed_groups.filter(g => g !== hit.expandGroup);
+  currentPage = hit.control.page;
+  state.ui.last_page = currentPage;
+  renderNav(); renderPage();
+  if(hit.openMore) openMoreMenu();
+  const row = document.getElementById("row-" + hit.control.id);
+  const item = document.getElementById("more-" + hit.control.id);
+  const target = hit.openMore ? item : row;
+  if(target){
+    target.classList.add("highlight");
+    target.scrollIntoView({block:"nearest"});
+    const focusable = target.querySelector("button,input,[tabindex]") || target;
+    if(focusable === target) target.setAttribute("tabindex","-1");
+    focusable.focus({preventScroll:true});
+  }
+  closeResults();
+}
+
+/* ---- sidebar ---- */
+function renderNav(){
+  const nav = $("#nav");
+  nav.innerHTML = "";
+  const groups = [];
+  for(const p of REGISTRY.pages) if(!groups.find(g => g.id === p.group))
+    groups.push({id:p.group, title:p.groupTitle});
+  for(const g of groups){
+    const collapsed = state.ui.collapsed_groups.includes(g.id);
+    const wrap = document.createElement("div");
+    wrap.className = "group" + (collapsed ? " collapsed" : "");
+    wrap.innerHTML = `<button class="group-title" aria-expanded="${!collapsed}" data-group="${g.id}">
+      <span>${esc(g.title)}</span><span class="chev" aria-hidden="true">&#9662;</span></button>`;
+    for(const p of REGISTRY.pages.filter(p => p.group === g.id)){
+      const b = document.createElement("button");
+      b.className = "nav-item";
+      b.setAttribute("aria-label", p.title);
+      b.title = p.title;
+      if(p.id === currentPage) b.setAttribute("aria-current","page");
+      b.innerHTML = `${p.icon}<span>${esc(p.title)}</span>`;
+      b.onclick = () => { currentPage = p.id; state.ui.last_page = p.id; renderNav(); renderPage(); };
+      wrap.appendChild(b);
+    }
+    wrap.querySelector(".group-title").onclick = () => {
+      const i = state.ui.collapsed_groups.indexOf(g.id);
+      if(i >= 0) state.ui.collapsed_groups.splice(i,1); else state.ui.collapsed_groups.push(g.id);
+      renderNav(); renderToml();
+    };
+    nav.appendChild(wrap);
+  }
+  $("#window").classList.toggle("rail", state.ui.sidebar_collapsed);
+  $("#collapse").setAttribute("aria-expanded", String(!state.ui.sidebar_collapsed));
+}
+
+/* ---- control rows ---- */
+function controlWidget(c){
+  const v = getVal(c.configKey);
+  const dis = c.disabledReason ? "disabled" : "";
+  switch(c.kind){
+    case "toggle":
+      return `<button class="switch" role="switch" aria-checked="${!!v}" aria-label="${esc(c.title)}" ${dis}
+        data-control="${c.id}"></button>`;
+    case "segmented": {
+      const opts = c.id === "appearance.mode" ? ["dark","light"]
+        : c.id === "appearance.menu_bar" ? ["clear","frosted","solid"] : ["airy","dense"];
+      return `<div class="segmented" role="group" aria-label="${esc(c.title)}">` + opts.map(o =>
+        `<button aria-pressed="${v === o}" data-control="${c.id}" data-value="${o}">${o[0].toUpperCase()+o.slice(1)}</button>`
+      ).join("") + `</div>`;
+    }
+    case "select":
+      return `<div class="swatches" role="group" aria-label="${esc(c.title)}">` +
+        Object.entries(ACCENTS).map(([name,hex]) =>
+          `<button class="swatch" style="background:${hex}" aria-pressed="${v === name}"
+             aria-label="${name}" title="${name}" data-control="${c.id}" data-value="${name}"></button>`).join("") + `</div>`;
+    case "stepper":
+      return `<div class="stepper"><button aria-label="Fewer favorites" data-control="${c.id}" data-delta="-1">&minus;</button>
+        <span aria-live="polite">${v}</span>
+        <button aria-label="More favorites" data-control="${c.id}" data-delta="1">+</button></div>`;
+    case "checklist": {
+      const granted = new Set(v || []);
+      return `<div class="checklist">` + PERMISSIONS.map(([perm,label]) =>
+        `<label class="check"><input type="checkbox" data-control="${c.id}" data-perm="${perm}"
+           ${granted.has(perm) ? "checked" : ""}> <span>${label} <code>${perm}</code></span></label>`).join("") + `</div>`;
+    }
+    case "info":
+      return `<span class="info-value" tabindex="0" data-control="${c.id}">${
+        c.id === "appearance.frosted_opacity" ? "88%" : "Mod+K"}</span>`;
+    default: return "";
+  }
+}
+
+function rowHtml(c){
+  return `<div class="row" id="row-${c.id}">
+    <div class="text"><div class="title">${esc(c.title)}</div>
+    <div class="sub">${esc(c.subtitle)}</div>
+    ${c.disabledReason ? `<div class="reason">${esc(c.disabledReason)}</div>` : ""}</div>
+    ${controlWidget(c)}</div>`;
+}
+
+/* ---- previews ---- */
+function appearancePreview(){
+  const solid = state.appearance.solid_background;
+  const mb = state.appearance.menu_bar;
+  return `<div class="preview" aria-label="Surface preview"><div class="wall">
+    <div class="menu-strip ${mb === "clear" ? "" : mb}"><span>Matcha</span><span>File</span><span>Window</span>
+      <span class="right">Wed 10:24 PM</span></div>
+    <div class="surface-card ${solid ? "solid" : ""}">
+      <div class="big">${solid ? "Solid surface" : "Frosted surface, 88%"}</div>
+      <div class="small">Menu bar: ${mb}. Accent: ${state.appearance.accent}.</div>
+    </div></div>
+    <div class="fixture-row"><span>Wallpaper:</span>
+      ${["dark","bright","busy"].map(f =>
+        `<button data-fixture="${f}" aria-pressed="${(document.body.dataset.wallpaper||"dark") === f}">${f[0].toUpperCase()+f.slice(1)}</button>`).join("")}
+    </div></div>`;
+}
+function densityPreview(){
+  const fav = state.launcher.favorites
+    ? `<div class="fav">${SAMPLE.slice(0, Math.min(5, state.launcher.favorites_limit)).map(([n]) => `<span>${esc(n.split(" ")[0])}</span>`).join("")}</div>` : "";
+  const card = (density, rows) => `<div class="density-card ${state.launcher.density === density ? "active" : ""}">
+    <h3>${density[0].toUpperCase()+density.slice(1)} <span>${density === "airy" ? "two-line, default" : "single-line"}</span></h3>
+    <div class="sample ${density}">${fav}${SAMPLE.slice(0, rows).map(([n,d]) =>
+      `<div class="srow"><div class="n">${esc(n)}</div><div class="d">${esc(d)}</div></div>`).join("")}</div></div>`;
+  return `<div class="density-grid">${card("airy",4)}${card("dense",6)}</div>`;
+}
+function wallpaperPreview(){
+  const apps = ["files","settings","launcher","control-center","artcraft"].filter(a => a in state.wallpaper.templates);
+  return `<div class="template-grid">${apps.map(app => {
+    const on = state.wallpaper.templates[app] && state.wallpaper.tint_shell_first;
+    const status = !state.wallpaper.tint_shell_first ? "Shell tint off"
+      : !state.wallpaper.templates[app] ? "Template off"
+      : state.wallpaper.auto_apply_templates ? "Applied" : "Applies on next change";
+    return `<div class="template-card ${on ? "tinted" : ""}"><div class="swatch-block"></div>
+      <div class="name">${esc(app.replace("-"," "))}</div><div class="status">${status}</div></div>`;
+  }).join("")}</div>`;
+}
+
+/* ---- page ---- */
+function renderPage(){
+  const page = REGISTRY.pages.find(p => p.id === currentPage);
+  const controls = REGISTRY.controls.filter(c => c.page === currentPage);
+  const main = $("#main");
+  let html = `<div class="page-head"><h1>${esc(page.title)}</h1>
+    <div class="more-wrap"><button class="more-btn" id="more-btn" aria-haspopup="menu" aria-expanded="false">More</button>
+    <div class="more-menu" id="more-menu" role="menu">` +
+    controls.filter(c => c.more).map(c =>
+      `<button class="more-item ${c.destructive ? "destructive" : ""}" role="menuitem" id="more-${c.id}">
+         <div class="t">${esc(c.title)}</div><div class="p">${esc(c.subtitle)}</div></button>`).join("") +
+    `</div></div></div>`;
+  if(currentPage === "appearance") html += appearancePreview();
+  if(currentPage === "launcher") html += densityPreview();
+  if(currentPage === "wallpaper") html += wallpaperPreview();
+  const sections = [];
+  for(const c of controls.filter(c => !c.more))
+    if(!sections.includes(c.section)) sections.push(c.section);
+  for(const section of sections){
+    html += `<h2>${esc(section)}</h2><div class="card">` +
+      controls.filter(c => !c.more && c.section === section).map(rowHtml).join("") + `</div>`;
+  }
+  html += `<details class="toml"><summary>settings.toml (live)</summary><pre id="toml"></pre></details>`;
+  main.innerHTML = html;
+  applyTheme();
+  wireControls();
+  renderToml();
+}
+
+function applyTheme(){
+  document.documentElement.dataset.theme = state.appearance.mode;
+  document.documentElement.style.setProperty("--accent", ACCENTS[state.appearance.accent]);
+  $("#window").classList.toggle("solid", state.appearance.solid_background);
+}
+
+function openMoreMenu(){
+  const menu = $("#more-menu"), btn = $("#more-btn");
+  if(menu){ menu.classList.add("open"); btn.setAttribute("aria-expanded","true"); }
+}
+function closeMoreMenu(){
+  const menu = $("#more-menu"), btn = $("#more-btn");
+  if(menu){ menu.classList.remove("open"); btn.setAttribute("aria-expanded","false"); }
+}
+
+function wireControls(){
+  $("#more-btn").onclick = e => {
+    e.stopPropagation();
+    $("#more-menu").classList.contains("open") ? closeMoreMenu() : openMoreMenu();
+  };
+  document.querySelectorAll(".more-item").forEach(item => {
+    item.onclick = () => { closeMoreMenu(); };
+  });
+  document.querySelectorAll("[data-fixture]").forEach(b => {
+    b.onclick = () => { document.body.dataset.wallpaper = b.dataset.fixture; renderPage(); };
+  });
+  document.querySelectorAll("[data-control]").forEach(el => {
+    const c = REGISTRY.controls.find(x => x.id === el.dataset.control);
+    if(c.kind === "toggle"){
+      el.onclick = () => { setVal(c.configKey, !getVal(c.configKey)); renderPage(); };
+    } else if(c.kind === "segmented" || c.kind === "select"){
+      el.onclick = () => { setVal(c.configKey, el.dataset.value); renderPage(); };
+    } else if(c.kind === "stepper"){
+      el.onclick = () => {
+        const next = Math.min(12, Math.max(1, getVal(c.configKey) + Number(el.dataset.delta)));
+        setVal(c.configKey, next); renderPage();
+      };
+    } else if(c.kind === "checklist"){
+      el.onchange = () => {
+        const granted = new Set(getVal(c.configKey) || []);
+        el.checked ? granted.add(el.dataset.perm) : granted.delete(el.dataset.perm);
+        setVal(c.configKey, PERMISSIONS.map(([p]) => p).filter(p => granted.has(p)));
+        renderToml();
+      };
+    }
+  });
+}
+
+/* ---- live TOML (mirrors Config::to_toml) ---- */
+function tomlText(){
+  const a = state.appearance, l = state.launcher, w = state.wallpaper, u = state.ui;
+  const q = s => JSON.stringify(s);
+  let s = `# Matcha Settings. Hand-edits are validated; invalid values are rejected.\nversion = 1\n\n`;
+  s += `[appearance]\nmode = ${q(a.mode)}\nsolid_background = ${a.solid_background}\n`;
+  s += `frosted_opacity = 0.88 # fixed; use solid_background for opaque\nmenu_bar = ${q(a.menu_bar)}\naccent = ${q(a.accent)}\n\n`;
+  s += `[launcher]\ndensity = ${q(l.density)}\nfavorites = ${l.favorites}\nfavorites_limit = ${l.favorites_limit}\nshortcut = ${q(l.shortcut)}\nshortcut_hint = ${l.shortcut_hint}\n\n`;
+  s += `[wallpaper]\ntint_shell_first = ${w.tint_shell_first}\nauto_apply_templates = ${w.auto_apply_templates}\n\n[wallpaper.templates]\n`;
+  for(const [app,on] of Object.entries(w.templates)) s += `${app} = ${on}\n`;
+  s += `\n[plugins]\nlocal_only = true # locked on\n`;
+  for(const [name,p] of Object.entries(state.plugins.installed))
+    s += `\n[plugins.${name}]\nenabled = ${p.enabled}\npermissions = [${p.permissions.map(q).join(", ")}]\n`;
+  s += `\n[ui]\nsidebar_collapsed = ${u.sidebar_collapsed}\ncollapsed_groups = [${u.collapsed_groups.map(q).join(", ")}]\nlast_page = ${q(u.last_page)}\n`;
+  return s;
+}
+function renderToml(){ const el = $("#toml"); if(el) el.textContent = tomlText(); }
+
+/* ---- search UI ---- */
+const searchInput = $("#search"), resultsEl = $("#results");
+function closeResults(){
+  resultsEl.classList.remove("open");
+  searchInput.setAttribute("aria-expanded","false");
+}
+function showResults(){
+  lastResults = searchControls(searchInput.value);
+  activeResult = 0;
+  if(!searchInput.value.trim()){ closeResults(); return; }
+  resultsEl.innerHTML = lastResults.length
+    ? lastResults.map((h,i) => `<button class="result ${i === activeResult ? "active" : ""}" role="option"
+         aria-selected="${i === activeResult}" data-i="${i}">
+         <div class="t">${esc(h.control.title)}</div><div class="p">${esc(h.path)}</div></button>`).join("")
+    : `<div class="result"><div class="t">No results</div><div class="p">Try "opacity" or "density"</div></div>`;
+  resultsEl.classList.add("open");
+  searchInput.setAttribute("aria-expanded","true");
+  resultsEl.querySelectorAll(".result[data-i]").forEach(el => {
+    el.onclick = () => land(lastResults[Number(el.dataset.i)]);
+  });
+}
+searchInput.addEventListener("input", showResults);
+searchInput.addEventListener("focus", () => { priorFocus = document.activeElement; });
+searchInput.addEventListener("keydown", e => {
+  if(e.key === "ArrowDown" || e.key === "ArrowUp"){
+    e.preventDefault();
+    if(!lastResults.length) return;
+    activeResult = (activeResult + (e.key === "ArrowDown" ? 1 : -1) + lastResults.length) % lastResults.length;
+    resultsEl.querySelectorAll(".result").forEach((el,i) => {
+      el.classList.toggle("active", i === activeResult);
+      el.setAttribute("aria-selected", String(i === activeResult));
+    });
+  } else if(e.key === "Enter" && lastResults.length){
+    e.preventDefault();
+    land(lastResults[activeResult]);
+  } else if(e.key === "Escape"){
+    closeResults();
+    searchInput.value = "";
+    if(priorFocus && priorFocus !== searchInput) priorFocus.focus();
+  }
+});
+document.addEventListener("keydown", e => {
+  // Proof binds Ctrl/Cmd+K; the shell binds Mod+K (Super, compositor-owned).
+  if((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k"){
+    e.preventDefault();
+    if(state.ui.sidebar_collapsed){ state.ui.sidebar_collapsed = false; renderNav(); }
+    searchInput.focus(); searchInput.select();
+  }
+  if(e.key === "Escape") closeMoreMenu();
+});
+document.addEventListener("click", e => {
+  if(!e.target.closest(".more-wrap")) closeMoreMenu();
+  if(!e.target.closest(".search-wrap")) closeResults();
+});
+$("#collapse").onclick = () => {
+  state.ui.sidebar_collapsed = !state.ui.sidebar_collapsed;
+  renderNav(); renderToml();
+};
+
+/* ---- boot + screenshot params (?q=, ?collapse=, ?rail=1, ?page=, ?wallpaper=) ---- */
+const params = new URLSearchParams(location.search);
+if(params.get("collapse")) state.ui.collapsed_groups = params.get("collapse").split(",");
+if(params.get("rail") === "1") state.ui.sidebar_collapsed = true;
+if(params.get("page")) currentPage = params.get("page");
+if(params.get("wallpaper")) document.body.dataset.wallpaper = params.get("wallpaper");
+renderNav();
+renderPage();
+if(params.get("q")){
+  searchInput.value = params.get("q");
+  const hits = searchControls(params.get("q"));
+  if(hits.length) land(hits[0]);
+  if(params.get("keepResults") === "1") showResults();
+}
+</script>
+</body>
+</html>

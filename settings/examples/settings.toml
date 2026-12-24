@@ -1,0 +1,39 @@
+# Matcha Settings. Hand-edits are validated; invalid values are rejected.
+version = 1
+
+[appearance]
+mode = "dark"
+solid_background = false
+frosted_opacity = 0.88 # fixed; use solid_background for opaque
+menu_bar = "clear"
+accent = "matcha"
+
+[launcher]
+density = "airy"
+favorites = true
+favorites_limit = 6
+shortcut = "mod+k"
+shortcut_hint = true
+
+[wallpaper]
+tint_shell_first = true
+auto_apply_templates = true
+
+[wallpaper.templates]
+files = true
+settings = true
+launcher = true
+control-center = true
+artcraft = false
+
+[plugins]
+local_only = true # locked on
+
+[plugins.clipboard-history]
+enabled = false
+permissions = ["clipboard.read", "launcher.results"]
+
+[ui]
+sidebar_collapsed = false
+collapsed_groups = []
+last_page = "appearance"

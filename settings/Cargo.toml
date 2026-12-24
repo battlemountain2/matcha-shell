@@ -1,0 +1,14 @@
+[package]
+name = "matcha-settings"
+version = "0.1.0"
+edition = "2021"
+description = "Matcha Settings config core, control registry, search, and interactive proof renderer"
+license = "MIT"
+
+# Std-only on purpose: the VM has no GTK4 dev libs and no serde/toml crates
+# cached, so the core must build offline with zero dependencies. The TOML
+# subset parser in src/toml.rs is strict (unknown keys, duplicates, and bad
+# types are errors) which is what a settings file wants anyway.
+
+[profile.release]
+opt-level = 2
