@@ -503,25 +503,57 @@ pub fn launcher_live(
     }
     s.quads.push(Quad::new(Rect::new(0.0, 76.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
     let mut y = 88.0;
-    // Widget cards only on root screen, optional/configurable in Settings
+    // Widget cards only on root screen, optional/configurable in Settings.
+    // Raycast grammar (Brayan ref 2026-12-24): near-transparent glass wash,
+    // no colored slabs, no icon plates. Data is the identity: ring gauge,
+    // event rows, H/L, real cover art. Overflow dots top-right per card.
     if query.is_empty() {
-        // Strong Matcha artwork per card (owned SVG), text on left rail.
-        let widgets = [("51%", "CPU load", "widget-cpu.svg", 0x2e4234u32),
-                       ("Christmas Eve", "Today · All day", "widget-calendar.svg", 0x3d332a),
-                       ("16°", "ABQ · Clear", "widget-weather.svg", 0x2c4148),
-                       ("reziee", "Now playing", "widget-media.svg", 0x352f42)];
-        for (i, (big, small, art, tint)) in widgets.iter().enumerate() {
-            let x = 24.0 + i as f32 * 212.0;
-            let card = Rect::new(x, y, 196.0, 72.0);
-            s.quads.push(Quad::new(card, 16.0, Color::hex(*tint, 0.88), QuadKind::Solid));
-            s.icons.push(IconItem::new(Rect::new(x + 128.0, y + 8.0, 56.0, 56.0),
-                                       owned_icon(art)).headroom(2.0));
-            let big_size = if big.chars().count() > 10 { 15.0 } else { 19.0 };
-            s.texts.push(TextItem::new(x + 16.0, y + 13.0, 112.0, big, big_size, primary()).weight(600));
-            s.texts.push(TextItem::new(x + 16.0, y + 42.0, 112.0, small, 12.0,
-                                       Color::hex(0xf2efe9, 0.78)));
+        let (cw, ch, gap) = (205.0f32, 76.0f32, 12.0f32);
+        let card_x = |i: usize| 12.0 + i as f32 * (cw + gap); // flush with selection column
+        for i in 0..4 {
+            let x = card_x(i);
+            s.quads.push(Quad::new(Rect::new(x, y, cw, ch), 16.0,
+                                   Color::hex(0xffffff, 0.045), QuadKind::Solid));
+            // overflow dots: CPU + calendar only (Raycast ref)
+            for d in 0..if i < 2 { 3 } else { 0 } {
+                s.quads.push(Quad::new(Rect::new(x + cw - 13.0, y + 30.0 + d as f32 * 8.0, 3.0, 3.0),
+                                       1.5, secondary().with_alpha(0.55), QuadKind::Dot));
+            }
         }
-        y += 84.0;
+        // CPU: value + label left, ring gauge right
+        let x = card_x(0);
+        s.texts.push(TextItem::new(x + 14.0, y + 12.0, 90.0, "51%", 24.0, primary()).weight(600));
+        s.texts.push(TextItem::new(x + 14.0, y + 46.0, 90.0, "CPU", 12.0, secondary()).weight(500));
+        s.icons.push(IconItem::new(Rect::new(x + cw - 76.0, y + 14.0, 48.0, 48.0),
+                                   owned_icon("widget-cpu-ring.svg")).headroom(2.0));
+        // Calendar: Today header, two event rows, All day right
+        let x = card_x(1);
+        s.texts.push(TextItem::new(x + 14.0, y + 10.0, 60.0, "Today", 13.0, primary()).weight(600));
+        s.texts.push(TextItem::new(x + 62.0, y + 10.0, 70.0, "24 Dec", 13.0, secondary()));
+        for (r, mark) in ["widget-cal-ring.svg", "widget-cal-check.svg"].iter().enumerate() {
+            let ry = y + 32.0 + r as f32 * 21.0;
+            s.icons.push(IconItem::new(Rect::new(x + 14.0, ry + 1.0, 14.0, 14.0),
+                                       owned_icon(mark)).headroom(2.0));
+            s.texts.push(TextItem::new(x + 34.0, ry, 104.0, "Christmas Eve", 13.0, primary()).weight(500));
+            s.texts.push(TextItem::new(x + cw - 66.0, ry + 1.0, 48.0, "All day", 12.0, secondary()).right());
+        }
+        // Weather: temp + city left, condition + H/L right
+        let x = card_x(2);
+        s.texts.push(TextItem::new(x + 14.0, y + 10.0, 90.0, "16°", 26.0, primary()).weight(600));
+        s.texts.push(TextItem::new(x + 14.0, y + 48.0, 110.0, "Albuquerque", 13.0, primary()).weight(500));
+        s.icons.push(IconItem::new(Rect::new(x + cw - 32.0, y + 10.0, 18.0, 18.0),
+                                   owned_icon("widget-moon.svg")).headroom(2.0));
+        s.texts.push(TextItem::new(x + cw - 86.0, y + 32.0, 68.0, "Clear", 13.0, primary()).weight(500).right());
+        s.texts.push(TextItem::new(x + cw - 98.0, y + 50.0, 80.0, "H:38° L:13°", 12.0, secondary()).right());
+        // Media: play + artist/title left, cover art right (real art in prod)
+        let x = card_x(3);
+        s.icons.push(IconItem::new(Rect::new(x + 14.0, y + 12.0, 20.0, 20.0),
+                                   owned_icon("widget-play.svg")).headroom(2.0));
+        s.texts.push(TextItem::new(x + 14.0, y + 36.0, 108.0, "reziee", 12.0, secondary()).weight(500));
+        s.texts.push(TextItem::new(x + 14.0, y + 52.0, 104.0, "This Open-Sour…", 13.0, primary()).weight(500));
+        s.icons.push(IconItem::new(Rect::new(x + cw - 68.0, y + 12.0, 56.0, 56.0),
+                                   owned_icon("widget-media.svg")).headroom(2.0));
+        y += ch + 16.0;
     }
     // Favorites as Raycast rows (icon, title, subtitle, type right)
     let row_h = 44.0;

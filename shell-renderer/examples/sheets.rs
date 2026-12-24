@@ -78,4 +78,13 @@ fn main() {
         s.texts.push(TextItem::new(x + 164.0, y + 122.0, 220.0, "Add", 24.0, Color::hex(0x9db89a, 1.0)));
     }
     write("proof-edit-controls.png", &s, &mut icons, &mut text);
+
+    // Launcher root with widget cards (Raycast grammar)
+    let mut s = Surface { logical_size: (1040.0, 720.0), ..Default::default() };
+    bg(&mut s, 1040.0, 720.0);
+    let mut l = matcha_render::scene::launcher(&matcha_render::scene::proof_launcher_rows(), 0,
+        &matcha_render::scene::proof_favorites(), true, false);
+    l.offset(80.0, 80.0);
+    s.quads.extend(l.quads); s.texts.extend(l.texts); s.icons.extend(l.icons);
+    write("proof-launcher-widgets.png", &s, &mut icons, &mut text);
 }
