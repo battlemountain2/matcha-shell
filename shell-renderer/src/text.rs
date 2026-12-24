@@ -19,6 +19,30 @@ pub struct TextEngine {
     pub swash: SwashCache,
     geist_present: bool,
     maple_present: bool,
+    /// Shaped+rasterized text sprites: hover frames blit, never reshape.
+    sprites: std::collections::HashMap<SpriteKey, std::sync::Arc<Sprite>>,
+    pub sprite_hits: u64,
+    pub sprite_misses: u64,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct SpriteKey {
+    text: String,
+    w_bits: u32,
+    size_bits: u32,
+    weight: u16,
+    mono: bool,
+    color: [u32; 4],
+    align: u8,
+    scale_bits: u32,
+}
+struct Sprite {
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+    /// Padding around the item origin inside the sprite, physical px.
+    pad: i32,
+    pad_y: i32,
 }
 
 impl Default for TextEngine {
@@ -32,7 +56,8 @@ impl TextEngine {
             .any(|f| f.families.iter().any(|(fam, _)| fam.eq_ignore_ascii_case(name)));
         let (geist_present, maple_present) =
             (has(matcha_theme::FONT_UI), has(matcha_theme::FONT_MONO));
-        Self { font_system, swash: SwashCache::new(), geist_present, maple_present }
+        Self { font_system, swash: SwashCache::new(), geist_present, maple_present,
+               sprites: std::collections::HashMap::new(), sprite_hits: 0, sprite_misses: 0 }
     }
 
     fn family(&self, mono: bool) -> Family<'_> {
@@ -104,10 +129,109 @@ impl TextEngine {
         }
     }
 
-    /// CPU glyph-atlas draw: rasterize each shaped glyph via swash and
-    /// alpha-composite into `img` (RGBA8) at physical coordinates.
-    /// This is the reference path glyphon mirrors on GPU.
+    /// CPU glyph-atlas draw, sprite-cached: first draw shapes and
+    /// rasterizes into a sprite, later frames blit it (integer blend,
+    /// transparent pixels skipped). Menu bar / tooltip / launcher rows
+    /// are static per state, so hover magnification never reshapes.
     pub fn draw_cpu(
+        &mut self,
+        item: &TextItem,
+        scale: f32,
+        img_w: u32,
+        img_h: u32,
+        rgba: &mut [u8],
+    ) {
+        if item.text.is_empty() { return; }
+        let key = SpriteKey {
+            text: item.text.clone(),
+            w_bits: item.w.to_bits(),
+            size_bits: item.size.to_bits(),
+            weight: item.weight,
+            mono: item.mono,
+            color: [item.color.0.to_bits(), item.color.1.to_bits(),
+                    item.color.2.to_bits(), item.color.3.to_bits()],
+            align: if item.align_right { 2 } else if item.align_center { 1 } else { 0 },
+            scale_bits: scale.to_bits(),
+        };
+        let sprite = match self.sprites.get(&key) {
+            Some(s) => { self.sprite_hits += 1; s.clone() }
+            None => {
+                self.sprite_misses += 1;
+                // Render at a padded origin so glyph overhang is kept,
+                // then record the blit offset back to item origin.
+                let pad = (item.size * scale).ceil() as i32 + 4;
+                let sw = ((item.w * scale).ceil() as i32 + 2 * pad).max(1) as u32;
+                let sh = ((item.size * 1.9 * scale).ceil() as i32 + 2 * pad).max(1) as u32;
+                let mut buf = vec![0u8; (sw * sh * 4) as usize];
+                let shifted = TextItem {
+                    x: pad as f32 / scale, y: pad as f32 / scale, ..item.clone()
+                };
+                self.draw_cpu_uncached(&shifted, scale, sw, sh, &mut buf);
+                // Crop to alpha bbox: blit scans glyph pixels, not the
+                // whole 600px-wide text box of transparency.
+                let (mut bx0, mut by0, mut bx1, mut by1) =
+                    (sw as i32, sh as i32, 0i32, 0i32);
+                for row in 0..sh as i32 {
+                    for col in 0..sw as i32 {
+                        if buf[((row as u32 * sw + col as u32) * 4 + 3) as usize] > 0 {
+                            bx0 = bx0.min(col); by0 = by0.min(row);
+                            bx1 = bx1.max(col + 1); by1 = by1.max(row + 1);
+                        }
+                    }
+                }
+                let sprite = if bx1 > bx0 && by1 > by0 {
+                    let (cw, ch) = ((bx1 - bx0) as u32, (by1 - by0) as u32);
+                    let mut cropped = vec![0u8; (cw * ch * 4) as usize];
+                    for row in 0..ch {
+                        let src = (((by0 as u32 + row) * sw + bx0 as u32) * 4) as usize;
+                        let dst = (row * cw * 4) as usize;
+                        cropped[dst..dst + (cw * 4) as usize]
+                            .copy_from_slice(&buf[src..src + (cw * 4) as usize]);
+                    }
+                    std::sync::Arc::new(Sprite {
+                        w: cw, h: ch, rgba: cropped,
+                        pad: pad - bx0, pad_y: pad - by0,
+                    })
+                } else {
+                    std::sync::Arc::new(Sprite { w: 1, h: 1, rgba: vec![0; 4], pad, pad_y: pad })
+                };
+                if self.sprites.len() >= 512 { self.sprites.clear(); }
+                self.sprites.insert(key, sprite.clone());
+                sprite
+            }
+        };
+        // Blit: straight-alpha sprite over destination, integer math.
+        let dx = (item.x * scale).round() as i32 - sprite.pad;
+        let dy = (item.y * scale).round() as i32 - sprite.pad_y;
+        for row in 0..sprite.h as i32 {
+            let y = dy + row;
+            if y < 0 || y >= img_h as i32 { continue; }
+            for col in 0..sprite.w as i32 {
+                let x = dx + col;
+                if x < 0 || x >= img_w as i32 { continue; }
+                let si = ((row as u32 * sprite.w + col as u32) * 4) as usize;
+                let sa = sprite.rgba[si + 3] as u32;
+                if sa == 0 { continue; }
+                let di = ((y as u32 * img_w + x as u32) * 4) as usize;
+                let da = rgba[di + 3] as u32;
+                if da == 0 {
+                    rgba[di..di + 4].copy_from_slice(&sprite.rgba[si..si + 4]);
+                    continue;
+                }
+                let out_a = sa + da * (255 - sa) / 255;
+                if out_a == 0 { continue; }
+                let dst_w = da * (255 - sa) / 255;
+                for ch in 0..3 {
+                    let s = sprite.rgba[si + ch] as u32;
+                    let d = rgba[di + ch] as u32;
+                    rgba[di + ch] = ((s * sa + d * dst_w) / out_a).min(255) as u8;
+                }
+                rgba[di + 3] = out_a.min(255) as u8;
+            }
+        }
+    }
+
+    fn draw_cpu_uncached(
         &mut self,
         item: &TextItem,
         scale: f32,
@@ -159,11 +283,11 @@ impl TextEngine {
                         }
                     }
                     cosmic_text::SwashContent::SubpixelMask => {
-                        // Treat as mask at 1/3 width resolution fallback:
-                        // data is RGB triplets; use max channel as alpha.
+                        let iw3 = iw / 3;
                         for row in 0..ih {
-                            for col in 0..iw {
-                                let i = ((row * iw + col) * 3) as usize;
+                            for col in 0..iw3 {
+                                let i = ((row * iw + col * 3) as usize).min(image.data.len().saturating_sub(3));
+                                if i + 2 >= image.data.len() { break; }
                                 let m = image.data[i].max(image.data[i + 1]).max(image.data[i + 2]);
                                 let a = m as f32 / 255.0 * color.3;
                                 blend(rgba, img_w, img_h, gx + col, gy + row,
@@ -250,6 +374,24 @@ mod tests {
         let mut blank = vec![30u8; (w * h * 4) as usize];
         e.draw_cpu(&item("", 16.0), 1.0, w, h, &mut blank);
         assert!(blank.chunks_exact(4).all(|p| p[0] == 30));
+    }
+
+    #[test]
+    fn sprite_cache_hits_and_position_independent() {
+        let mut e = TextEngine::new();
+        let (w, h) = (300u32, 80u32);
+        let mut a = vec![0u8; (w * h * 4) as usize];
+        e.draw_cpu(&item("Matcha", 16.0), 1.0, w, h, &mut a);
+        assert_eq!(e.sprite_misses, 1);
+        let mut b = vec![0u8; (w * h * 4) as usize];
+        let mut moved = item("Matcha", 16.0);
+        moved.x = 100.0; moved.y = 30.0;
+        e.draw_cpu(&moved, 1.0, w, h, &mut b);
+        assert_eq!(e.sprite_hits, 1, "same text, new position: cache hit");
+        let lit_a = a.chunks_exact(4).filter(|p| p[3] > 0).count();
+        let lit_b = b.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert_eq!(lit_a, lit_b, "same glyphs at new position");
+        assert!(lit_a > 50);
     }
 
     #[test]

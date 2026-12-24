@@ -58,6 +58,13 @@ struct Surf {
     configured: bool,
     dirty: bool,
     scale: i32,
+    /// wl frame callback pacing: false while a frame is in flight.
+    frame_ready: bool,
+    last_draw: Instant,
+    /// Last input regions sent (quantized), resent only on change.
+    input_sent: Vec<(i32, i32, i32, i32)>,
+    /// Reused render buffer, no per-frame allocation.
+    img: cpu::Image,
 }
 
 struct App {
@@ -82,7 +89,12 @@ struct App {
     icons: IconCache,
     last_poll: Instant,
     last_dock: Instant,
+    last_clock_check: Instant,
     dock_hide_at: Option<Instant>,
+    /// Icon paths resolved once at startup (stat storm was per rebuild).
+    icon_paths: HashMap<String, PathBuf>,
+    /// Launcher rows/favorites cache keyed by query.
+    rows_cache: Option<(String, Vec<LauncherRow>, Vec<(String, PathBuf)>)>,
 }
 
 fn icon_path(icon: &IconRef, name: &str) -> PathBuf {
@@ -130,18 +142,75 @@ fn app_dirs() -> Vec<PathBuf> {
          PathBuf::from("/usr/local/share/applications")]
 }
 
-fn running_comms() -> HashMap<String, u32> {
-    let mut map: HashMap<String, u32> = HashMap::new();
+/// Running processes by comm, with whether every instance looks like a
+/// background/tray helper (cmdline flags). Dock shows pinned + real
+/// window apps only (Brayan 2026-12-24: menu-bar/status items were
+/// cluttering the dock); tray helpers stay in the menu bar.
+struct RunningInfo {
+    count: u32,
+    /// True when all instances carry background/tray flags.
+    background_only: bool,
+}
+fn running_comms() -> HashMap<String, RunningInfo> {
+    let mut map: HashMap<String, RunningInfo> = HashMap::new();
     if let Ok(rd) = std::fs::read_dir("/proc") {
         for e in rd.flatten() {
-            if e.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
-                if let Ok(comm) = std::fs::read_to_string(e.path().join("comm")) {
-                    *map.entry(comm.trim().to_lowercase()).or_default() += 1;
-                }
+            if !e.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
+                continue;
             }
+            let Ok(comm) = std::fs::read_to_string(e.path().join("comm")) else { continue };
+            let cmdline = std::fs::read(e.path().join("cmdline"))
+                .map(|b| String::from_utf8_lossy(&b).replace('\0', " ").to_lowercase())
+                .unwrap_or_default();
+            let background = ["--tray", "--background", "--daemon", "--hidden",
+                              "--minimized", "--service", "--indicator",
+                              "--applet", "--headless", "--no-window",
+                              "tray", "applet", "indicator"]
+                .iter().any(|f| cmdline.contains(f));
+            let info = map.entry(comm.trim().to_lowercase())
+                .or_insert(RunningInfo { count: 0, background_only: true });
+            info.count += 1;
+            if !background { info.background_only = false; }
         }
     }
     map
+}
+
+/// Tray/menu-bar/background helpers never enter the dock as running
+/// apps, even when their process matches a .desktop entry.
+const DOCK_EXCLUDE_EXEC: &[&str] = &[
+    "gpu-screen-recorder", "easyeffects", "pavucontrol", "voxtype",
+    "openpods", "surfshark", "noctalia", "nm-applet", "blueman-applet",
+    "blueman-tray", "pasystray", "volumeicon", "udiskie", "flameshot",
+    "kdeconnect-indicator", "solaar", "mullvad-gui", "protonvpn-app",
+    "syncthingtray", "nextcloud", "dropbox", "megasync", "fcitx5",
+    "ibus-daemon", "xdg-desktop-portal", "polkit-gnome-authentication-agent-1",
+    "gnome-keyring-daemon", "kwalletd6", "playerctld", "input-remapper-gtk",
+    "tailscale", "keyd-application-mapper", "wl-paste", "cliphist",
+];
+fn is_dock_background(app: &DesktopApp, info: Option<&RunningInfo>) -> bool {
+    let base = exec_base(&app.exec);
+    if DOCK_EXCLUDE_EXEC.contains(&base.as_str())
+        || base.starts_with("matcha-") || base.starts_with("xdg-desktop-portal")
+        || base.ends_with("-applet") || base.ends_with("-tray")
+        || base.ends_with("-indicator") || base.ends_with("-daemon")
+    {
+        return true;
+    }
+    let name = app.name.to_lowercase();
+    if ["tray", "applet", "indicator", "screen recorder", "background"]
+        .iter().any(|w| name.contains(w))
+    {
+        return true;
+    }
+    // Exec itself asks for tray/background mode.
+    let exec = app.exec.to_lowercase();
+    if ["--tray", "--background", "--daemon", "--hidden", "--minimized"]
+        .iter().any(|f| exec.contains(f))
+    {
+        return true;
+    }
+    info.map(|i| i.background_only).unwrap_or(false)
 }
 
 fn exec_base(exec: &str) -> String {
@@ -176,17 +245,35 @@ fn trash_status() -> (u64, u64) {
     (items, bytes)
 }
 
-/// Pinned always + running appended + minimized separator + Trash last.
-fn build_dock(apps: &[DesktopApp]) -> Vec<DockApp> {
+/// Local clock "Thu Dec 24  1:46 AM" via libc, no process spawn.
+fn clock_string() -> String {
+    unsafe {
+        let mut t: libc::time_t = 0;
+        libc::time(&mut t);
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        let mut buf = [0u8; 64];
+        let fmt = b"%a %b %-d  %-I:%M %p\0";
+        let n = libc::strftime(buf.as_mut_ptr() as *mut libc::c_char,
+                               buf.len(), fmt.as_ptr() as *const libc::c_char, &tm);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+}
+
+/// Pinned always + running window apps appended + minimized separator
+/// + Trash last. Background/tray helpers filtered (menu bar owns them).
+fn build_dock(apps: &[DesktopApp], icon_paths: &HashMap<String, PathBuf>) -> Vec<DockApp> {
     let comms = running_comms();
     let by_id: HashMap<&str, &DesktopApp> = apps.iter().map(|a| (a.id.as_str(), a)).collect();
+    let icon_of = |app: &DesktopApp| icon_paths.get(&app.id).cloned()
+        .unwrap_or_else(|| icon_path(&app.icon, &app.name));
     let mut pinned = Vec::new();
     for id in PINNED_DESKTOP_IDS {
         if let Some(app) = by_id.get(id) {
             let base = exec_base(&app.exec);
-            let wins = comms.get(&base).copied().unwrap_or(0)
-                .max(comms.get(&app.name.to_lowercase()).copied().unwrap_or(0));
-            let mut d = DockApp::new(&app.name, icon_path(&app.icon, &app.name), wins > 0);
+            let wins = comms.get(&base).map(|i| i.count).unwrap_or(0)
+                .max(comms.get(&app.name.to_lowercase()).map(|i| i.count).unwrap_or(0));
+            let mut d = DockApp::new(&app.name, icon_of(app), wins > 0);
             d.action = app.id.clone();
             d.windows = if wins > 0 { 1 } else { 0 };
             d.tooltip = Some(app.name.clone());
@@ -199,16 +286,16 @@ fn build_dock(apps: &[DesktopApp]) -> Vec<DockApp> {
     for app in apps {
         if pinned_ids.contains(app.id.as_str()) { continue; }
         let base = exec_base(&app.exec);
-        if base.len() < 3 || base == "noctalia" || base.starts_with("matcha-") { continue; }
+        if base.len() < 3 { continue; }
         if !seen_base.insert(base.clone()) { continue; }
-        if let Some(&wins) = comms.get(&base) {
-            let mut d = DockApp::new(&app.name, icon_path(&app.icon, &app.name), true);
-            d.action = app.id.clone();
-            d.windows = 1;
-            d.tooltip = Some(app.name.clone());
-            running.push(d);
-            if running.len() >= 6 { break; }
-        }
+        let Some(info) = comms.get(&base) else { continue };
+        if is_dock_background(app, Some(info)) { continue; }
+        let mut d = DockApp::new(&app.name, icon_of(app), true);
+        d.action = app.id.clone();
+        d.windows = 1;
+        d.tooltip = Some(app.name.clone());
+        running.push(d);
+        if running.len() >= 6 { break; }
     }
     let mut dock = merge_dock(pinned, running);
     let (items, bytes) = trash_status();
@@ -220,7 +307,7 @@ fn build_dock(apps: &[DesktopApp]) -> Vec<DockApp> {
     dock
 }
 
-fn launcher_rows(apps: &[DesktopApp], query: &str) -> Vec<LauncherRow> {
+fn launcher_rows(apps: &[DesktopApp], query: &str, icon_paths: &HashMap<String, PathBuf>) -> Vec<LauncherRow> {
     let q = query.trim();
     let mut scored: Vec<(i32, &DesktopApp)> = apps.iter()
         .filter_map(|a| {
@@ -239,34 +326,61 @@ fn launcher_rows(apps: &[DesktopApp], query: &str) -> Vec<LauncherRow> {
     scored.into_iter().take(7).map(|(_, a)| {
         let mut r = LauncherRow::new(&a.name,
             if a.comment.is_empty() { a.generic_name.clone() } else { a.comment.clone() },
-            icon_path(&a.icon, &a.name));
+            icon_paths.get(&a.id).cloned().unwrap_or_else(|| icon_path(&a.icon, &a.name)));
         r.action = a.id.clone();
         r
     }).collect()
 }
 
-fn favorites(apps: &[DesktopApp]) -> Vec<(String, PathBuf)> {
+fn favorites(apps: &[DesktopApp], icon_paths: &HashMap<String, PathBuf>) -> Vec<(String, PathBuf)> {
     let by_id: HashMap<&str, &DesktopApp> = apps.iter().map(|a| (a.id.as_str(), a)).collect();
     PINNED_DESKTOP_IDS.iter().filter_map(|id| by_id.get(id))
-        .take(6).map(|a| (a.name.clone(), icon_path(&a.icon, &a.name))).collect()
+        .take(6).map(|a| (a.name.clone(), icon_paths.get(&a.id).cloned().unwrap_or_else(|| icon_path(&a.icon, &a.name)))).collect()
 }
 
 impl App {
-    fn scene_for(&self, kind: Kind, width: u32) -> Surface {
+    fn scene_for(&mut self, kind: Kind, width: u32) -> Surface {
         match kind {
             Kind::Bar => menu_bar_live(width as f32, false, self.solid, "Files", &self.clock),
             Kind::Dock => dock(&self.dock_apps, self.state.dock_pointer,
                                self.state.dock_visible, false, self.solid),
             Kind::Launcher => {
-                let rows = launcher_rows(&self.apps, &self.state.query);
-                let favs = if self.state.query.is_empty() {
-                    favorites(&self.apps)
-                } else { Vec::new() };
-                launcher_live(&rows, self.state.selected, &favs,
+                // Rows/favorites cached per query: sorting 163 apps and
+                // resolving icons is not per-frame work.
+                let stale = self.rows_cache.as_ref()
+                    .map(|(q, _, _)| q != &self.state.query).unwrap_or(true);
+                if stale {
+                    let rows = launcher_rows(&self.apps, &self.state.query, &self.icon_paths);
+                    let favs = if self.state.query.is_empty() {
+                        favorites(&self.apps, &self.icon_paths)
+                    } else { Vec::new() };
+                    self.rows_cache = Some((self.state.query.clone(), rows, favs));
+                }
+                let (_, rows, favs) = self.rows_cache.as_ref().unwrap();
+                launcher_live(rows, self.state.selected, favs,
                               self.state.query.is_empty(), self.solid, &self.state.query,
                               "Open", self.state.modk_label())
             }
             Kind::Clipboard => clipboard(&self.clipboard, self.state.selected, self.solid),
+        }
+    }
+
+    fn mark_dirty(&mut self, kind: Kind) {
+        for s in &mut self.surfaces { if s.kind == kind { s.dirty = true; } }
+    }
+    fn mark_panel_dirty(&mut self) {
+        for s in &mut self.surfaces {
+            if matches!(s.kind, Kind::Launcher | Kind::Clipboard) { s.dirty = true; }
+        }
+    }
+    /// Prewarm icons for a surface kind once (show/start/dock change),
+    /// never per frame.
+    fn prewarm(&mut self, kind: Kind) {
+        let width = self.surfaces.iter().find(|s| s.kind == kind)
+            .map(|s| s.width).unwrap_or(1920);
+        let scene = self.scene_for(kind, width);
+        for e in cpu::prewarm_surface(&scene, 1.0, &mut self.icons) {
+            eprintln!("icon: {e}");
         }
     }
 
@@ -304,9 +418,15 @@ impl App {
         };
         ls.set_size(w, h);
         ls.commit();
-        let pool = SlotPool::new(1920 * 600 * 4, &self.shm).expect("shm pool");
+        // Pool sized to this surface (was 4.6MB for every surface).
+        let pool_w = if w == 0 { 2560 } else { w };
+        let pool = SlotPool::new((pool_w * h * 4 * 2) as usize, &self.shm).expect("shm pool");
         self.surfaces.push(Surf { kind, layer: ls, pool, width: w.max(1), height: h,
-                                  configured: false, dirty: true, scale: 1 });
+                                  configured: false, dirty: true, scale: 1,
+                                  frame_ready: true, last_draw: Instant::now(),
+                                  input_sent: Vec::new(),
+                                  img: cpu::Image { w: 0, h: 0, rgba: Vec::new() } });
+        self.prewarm(kind);
     }
 
     fn drop_surface(&mut self, kind: Kind) {
@@ -319,7 +439,7 @@ impl App {
             Panel::Clipboard => { self.drop_surface(Kind::Launcher); self.make_surface(qh, Kind::Clipboard); }
             Panel::None => { self.drop_surface(Kind::Launcher); self.drop_surface(Kind::Clipboard); }
         }
-        for s in &mut self.surfaces { s.dirty = true; }
+        self.mark_panel_dirty();
     }
 
     fn daemon(&self, args: &[&str]) -> Option<Vec<String>> {
@@ -328,7 +448,7 @@ impl App {
     }
 
     fn poll_daemon(&mut self, qh: &QueueHandle<Self>) {
-        if self.last_poll.elapsed() < Duration::from_millis(250) { return; }
+        if self.last_poll.elapsed() < Duration::from_millis(100) { return; }
         self.last_poll = Instant::now();
         if let Some(fields) = self.daemon(&["status"]) {
             let get = |k: &str| fields.iter().find(|f| f.starts_with(k))
@@ -342,19 +462,24 @@ impl App {
                 self.sync_panels(qh);
             }
         }
-        if let Ok(out) = Command::new("date").arg("+%a %b %-d  %-I:%M %p").output() {
-            let c = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        // Clock: libc localtime once a second, no `date` process spawn
+        // (was 4 spawns/sec in the poll loop).
+        if self.last_clock_check.elapsed() >= Duration::from_secs(1) {
+            self.last_clock_check = Instant::now();
+            let c = clock_string();
             if c != self.clock {
                 self.clock = c;
-                for s in &mut self.surfaces { if s.kind == Kind::Bar { s.dirty = true; } }
+                self.mark_dirty(Kind::Bar);
             }
         }
-        if self.last_dock.elapsed() > Duration::from_secs(3) {
+        // Running-app scan debounced: /proc + trash walk every 5s.
+        if self.last_dock.elapsed() > Duration::from_secs(5) {
             self.last_dock = Instant::now();
-            let fresh = build_dock(&self.apps);
+            let fresh = build_dock(&self.apps, &self.icon_paths);
             let sig = |d: &[DockApp]| d.iter().map(|a| format!("{}:{}:{}:{:?}", a.action, a.running, a.windows, a.tooltip)).collect::<Vec<_>>();
             if sig(&fresh) != sig(&self.dock_apps) {
                 self.dock_apps = fresh;
+                self.prewarm(Kind::Dock);
                 self.resize_dock();
             }
         }
@@ -399,40 +524,79 @@ impl App {
             (s.kind, s.width, s.scale.max(1) as f32)
         };
         let scene = self.scene_for(kind, width);
-        for e in cpu::prewarm_surface(&scene, scale, &mut self.icons) {
-            eprintln!("icon: {e}");
-        }
-        let img = cpu::render_transparent(&scene, scale, &mut self.icons, &mut self.text);
+        // Take the reuse buffer out so scene/icon borrows stay simple.
+        let mut img = std::mem::replace(
+            &mut self.surfaces[idx].img,
+            cpu::Image { w: 0, h: 0, rgba: Vec::new() });
+        cpu::render_transparent_into(&scene, scale, &mut self.icons, &mut self.text, &mut img);
         let surf = &mut self.surfaces[idx];
         let (bw, bh) = (img.w as i32, img.h as i32);
         let Ok((buffer, canvas)) = surf.pool.create_buffer(bw, bh, bw * 4, wl_shm::Format::Argb8888)
-        else { return };
+        else { surf.img = img; return };
+        // Premultiply BGRA, skipping transparent pixels (most headroom).
         for (dst, src) in canvas.chunks_exact_mut(4).zip(img.rgba.chunks_exact(4)) {
             let a = src[3] as u32;
-            dst[0] = (src[2] as u32 * a / 255) as u8;
-            dst[1] = (src[1] as u32 * a / 255) as u8;
-            dst[2] = (src[0] as u32 * a / 255) as u8;
-            dst[3] = src[3];
-        }
-        let wl = surf.layer.wl_surface();
-        if let Ok(region) = Region::new(&self.compositor) {
-            for r in &scene.input_regions {
-                region.add(r.x as i32, r.y as i32, r.w as i32, r.h as i32);
+            if a == 0 {
+                dst.copy_from_slice(&[0, 0, 0, 0]);
+            } else if a == 255 {
+                dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = 255;
+            } else {
+                dst[0] = (src[2] as u32 * a / 255) as u8;
+                dst[1] = (src[1] as u32 * a / 255) as u8;
+                dst[2] = (src[0] as u32 * a / 255) as u8;
+                dst[3] = src[3];
             }
-            wl.set_input_region(Some(region.wl_region()));
+        }
+        surf.img = img;
+        let wl = surf.layer.wl_surface().clone();
+        // Input region resent only when it actually changes (quantized).
+        let regions: Vec<(i32, i32, i32, i32)> = scene.input_regions.iter()
+            .map(|r| (r.x.round() as i32, r.y.round() as i32,
+                      r.w.round() as i32, r.h.round() as i32)).collect();
+        if regions != surf.input_sent {
+            if let Ok(region) = Region::new(&self.compositor) {
+                for r in &regions { region.add(r.0, r.1, r.2, r.3); }
+                wl.set_input_region(Some(region.wl_region()));
+            }
+            surf.input_sent = regions;
         }
         let _ = surf.layer.set_buffer_scale(scale as u32);
-        wl.damage_buffer(0, 0, bw, bh);
+        // Damage = bounding box of drawn content, not always full buffer.
+        let (mut dx0, mut dy0, mut dx1, mut dy1) = (bw, bh, 0i32, 0i32);
+        let mut grow = |x: f32, y: f32, w: f32, h: f32| {
+            dx0 = dx0.min((x * scale).floor() as i32);
+            dy0 = dy0.min((y * scale).floor() as i32);
+            dx1 = dx1.max(((x + w) * scale).ceil() as i32);
+            dy1 = dy1.max(((y + h) * scale).ceil() as i32);
+        };
+        for q in &scene.quads { grow(q.rect.x, q.rect.y, q.rect.w, q.rect.h); }
+        for i in &scene.icons { grow(i.rect.x, i.rect.y, i.rect.w, i.rect.h); }
+        for tx in &scene.texts { grow(tx.x, tx.y, tx.w, tx.size * 1.6); }
+        if dx1 > dx0 && dy1 > dy0 {
+            wl.damage_buffer(dx0.max(0), dy0.max(0),
+                             (dx1 - dx0).min(bw), (dy1 - dy0).min(bh));
+        } else {
+            wl.damage_buffer(0, 0, bw, bh);
+        }
         wl.frame(qh, wl.clone());
-        if buffer.attach_to(wl).is_ok() {
+        if buffer.attach_to(&wl).is_ok() {
             surf.layer.commit();
         }
         surf.dirty = false;
+        surf.frame_ready = false;
+        surf.last_draw = Instant::now();
     }
 
+    /// Frame-callback pacing: a surface redraws at most once per
+    /// compositor frame; pointer motion between frames only marks
+    /// dirty and coalesces. 100ms fallback if no frame arrives
+    /// (occluded surface). Idle = zero redraws.
     fn draw_dirty(&mut self, qh: &QueueHandle<Self>) {
         for i in 0..self.surfaces.len() {
-            if self.surfaces[i].configured && self.surfaces[i].dirty {
+            let s = &self.surfaces[i];
+            if s.configured && s.dirty
+                && (s.frame_ready || s.last_draw.elapsed() > Duration::from_millis(100))
+            {
                 self.draw(i, qh);
             }
         }
@@ -441,7 +605,7 @@ impl App {
     fn activate_selected(&mut self, qh: &QueueHandle<Self>) {
         match self.state.panel {
             Panel::Launcher => {
-                let rows = launcher_rows(&self.apps, &self.state.query);
+                let rows = launcher_rows(&self.apps, &self.state.query, &self.icon_paths);
                 if let Some(row) = rows.get(self.state.selected) {
                     if let Some(app) = self.apps.iter().find(|a| a.id == row.action) {
                         let mut parts = app.exec.split_whitespace();
@@ -474,7 +638,10 @@ impl CompositorHandler for App {
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>,
                          _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>,
-             _: &wl_surface::WlSurface, _: u32) {
+             surface: &wl_surface::WlSurface, _: u32) {
+        for s in &mut self.surfaces {
+            if s.layer.wl_surface() == surface { s.frame_ready = true; }
+        }
         self.draw_dirty(qh);
     }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>,
@@ -540,14 +707,13 @@ impl KeyboardHandler for App {
     fn press_key(&mut self, _: &Connection, qh: &QueueHandle<Self>,
                  _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
         let len = match self.state.panel {
-            Panel::Launcher => launcher_rows(&self.apps, &self.state.query).len(),
+            Panel::Launcher => self.rows_cache.as_ref().map(|(_, r, _)| r.len()).unwrap_or(7),
             Panel::Clipboard => self.clipboard.len(),
             Panel::None => 0,
         };
         if self.mods.logo && event.keysym == Keysym::k {
             self.state.modk_used = true;
-            for s in &mut self.surfaces { s.dirty = true; }
-            self.draw_dirty(qh);
+            self.mark_panel_dirty();
             return;
         }
         match event.keysym {
@@ -574,8 +740,8 @@ impl KeyboardHandler for App {
                 }
             }
         }
-        for s in &mut self.surfaces { s.dirty = true; }
-        self.draw_dirty(qh);
+        self.mark_panel_dirty();
+        let _ = qh;
     }
     fn repeat_key(&mut self, c: &Connection, qh: &QueueHandle<Self>,
                   k: &wl_keyboard::WlKeyboard, serial: u32, event: KeyEvent) {
@@ -637,7 +803,7 @@ impl PointerHandler for App {
                         let top = if self.state.query.is_empty() { 212.0 } else { 110.0 };
                         if y >= top {
                             let idx = ((y - top) / 54.0) as usize;
-                            if idx < launcher_rows(&self.apps, &self.state.query).len() {
+                            if idx < self.rows_cache.as_ref().map(|(_, r, _)| r.len()).unwrap_or(0) {
                                 self.state.selected = idx;
                                 self.activate_selected(qh);
                                 return;
@@ -648,7 +814,7 @@ impl PointerHandler for App {
                 _ => {}
             }
         }
-        self.draw_dirty(qh);
+        let _ = qh; // main loop draws, frame-paced; motion coalesces
     }
 }
 
@@ -675,6 +841,10 @@ fn main() {
         proof();
         return;
     }
+    if args.iter().any(|a| a == "--bench") {
+        bench();
+        return;
+    }
     let conn = Connection::connect_to_env().expect("wayland connect");
     let (globals, mut event_queue) = registry_queue_init(&conn).expect("registry");
     let qh = event_queue.handle();
@@ -682,10 +852,12 @@ fn main() {
     let layer_shell = LayerShell::bind(&globals, &qh).expect("zwlr_layer_shell_v1");
     let shm = Shm::bind(&globals, &qh).expect("wl_shm");
     let apps = scan_apps(&app_dirs());
+    let icon_paths: HashMap<String, PathBuf> = apps.iter()
+        .map(|a| (a.id.clone(), icon_path(&a.icon, &a.name))).collect();
     let solid = matcha_settings::config::Config::load(
         &matcha_settings::config::default_path())
         .map(|c| c.solid_background).unwrap_or(false);
-    let dock_apps = build_dock(&apps);
+    let dock_apps = build_dock(&apps, &icon_paths);
     let mut app = App {
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
@@ -698,7 +870,10 @@ fn main() {
         text: TextEngine::new(), icons: IconCache::default(),
         last_poll: Instant::now() - Duration::from_secs(1),
         last_dock: Instant::now(),
+        last_clock_check: Instant::now() - Duration::from_secs(2),
         dock_hide_at: None,
+        icon_paths,
+        rows_cache: None,
     };
     println!("matcha-shell-ui: {} apps, dock {} items, fonts {}",
              app.apps.len(), app.dock_apps.len(), app.text.font_report().summary());
@@ -710,7 +885,8 @@ fn main() {
             use std::os::fd::AsRawFd;
             let fd = guard.connection_fd().as_raw_fd();
             let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-            let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
+            let timeout = if app.surfaces.iter().any(|s| s.dirty) { 4 } else { 100 };
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
             if rc > 0 && pfd.revents & libc::POLLIN != 0 {
                 let _ = guard.read();
             } else {
@@ -728,7 +904,9 @@ fn main() {
 /// pinned/running/badge/trash, plus clipboard. No wayland needed.
 fn proof() {
     let apps = scan_apps(&app_dirs());
-    let mut dock_apps = build_dock(&apps);
+    let icon_paths: HashMap<String, PathBuf> = apps.iter()
+        .map(|a| (a.id.clone(), icon_path(&a.icon, &a.name))).collect();
+    let mut dock_apps = build_dock(&apps, &icon_paths);
     if let Some(d) = dock_apps.iter_mut().find(|d| d.name == "Ardia") {
         d.badge = Some(2); d.running = true; d.windows = 2;
     }
@@ -745,8 +923,8 @@ fn proof() {
         matcha_render::Color::hex(0x2e3b33, 1.0), matcha_render::QuadKind::Solid));
     let bar = menu_bar_live(w, false, false, "Files", "Thu Dec 24  1:15 AM");
     s.quads.extend(bar.quads); s.texts.extend(bar.texts); s.icons.extend(bar.icons);
-    let rows = launcher_rows(&apps, "");
-    let favs = favorites(&apps);
+    let rows = launcher_rows(&apps, "", &icon_paths);
+    let favs = favorites(&apps, &icon_paths);
     let mut l = launcher_live(&rows, 0, &favs, true, false, "", "Open", Some("Mod+K"));
     l.offset((w - LAUNCHER_W) / 2.0, 90.0);
     s.quads.extend(l.quads); s.texts.extend(l.texts); s.icons.extend(l.icons);
@@ -761,5 +939,103 @@ fn proof() {
     for e in cpu::prewarm_surface(&c, 1.5, &mut icons) { eprintln!("icon: {e}"); }
     let img = cpu::render(&c, 1.5, &mut icons, &mut text);
     img.write_png(std::path::Path::new("proof-clipboard.png")).expect("write clipboard");
-    println!("proof written proof-layer-ui.png proof-clipboard.png");
+    // Dock closeup: full proof set, pointer at center icon, 2x.
+    let mut apps2 = proof_dock_apps();
+    if let Some(d) = apps2.iter_mut().find(|d| d.name == "Photos") {
+        d.badge = Some(2); d.running = true; d.windows = 2;
+    }
+    let dw = dock_width(&apps2);
+    let mut d = dock(&apps2, Some(dw / 2.0), true, false, false);
+    let mut bg = Surface { logical_size: (dw + 80.0, d.logical_size.1 + 80.0), ..Default::default() };
+    bg.quads.push(matcha_render::Quad::new(
+        matcha_render::Rect::new(0.0, 0.0, dw + 80.0, d.logical_size.1 + 80.0), 0.0,
+        matcha_render::Color::hex(0x3a4034, 1.0), matcha_render::QuadKind::Solid));
+    d.offset(40.0, 40.0);
+    bg.quads.extend(d.quads); bg.texts.extend(d.texts); bg.icons.extend(d.icons);
+    for e in cpu::prewarm_surface(&bg, 2.0, &mut icons) { eprintln!("icon: {e}"); }
+    let img = cpu::render_transparent(&bg, 2.0, &mut icons, &mut text);
+    img.write_png(std::path::Path::new("proof-dock.png")).expect("write dock proof");
+    println!("proof written proof-layer-ui.png proof-clipboard.png proof-dock.png");
+}
+
+/// CPU frame-cost bench: scene build + transparent render, icons/text
+/// prewarmed once (steady state, like hover magnification). Pointer
+/// sweeps the dock so magnification layout runs every frame.
+fn bench() {
+    let mut text = TextEngine::new();
+    let mut icons = IconCache::default();
+    let dock_apps = proof_dock_apps();
+    let rows = proof_launcher_rows();
+    let favs = proof_favorites();
+    let run = |name: &str, iters: u32, text: &mut TextEngine,
+               icons: &mut IconCache, mut make: Box<dyn FnMut(u32) -> Surface>| {
+        let first = make(0);
+        for e in cpu::prewarm_surface(&first, 1.0, icons) { eprintln!("icon: {e}"); }
+        let _ = cpu::render_transparent(&first, 1.0, icons, text);
+        let t0 = Instant::now();
+        let mut bytes = 0usize;
+        for i in 0..iters {
+            let scene = make(i);
+            let img = cpu::render_transparent(&scene, 1.0, icons, text);
+            bytes += img.rgba.len();
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        println!("bench {name}: {ms:.3} ms/frame ({iters} iters, {}x{})",
+                 first.logical_size.0 as u32, first.logical_size.1 as u32);
+        std::hint::black_box(bytes);
+    };
+    let dw = dock_width(&dock_apps);
+    run("dock", 300, &mut text, &mut icons, Box::new(move |i| {
+        let px = (i % 100) as f32 / 100.0 * dw;
+        dock(&dock_apps, Some(px), true, false, false)
+    }));
+    run("launcher", 100, &mut text, &mut icons, Box::new(move |_| {
+        launcher_live(&rows, 0, &favs, true, false, "", "Open", Some("Mod+K"))
+    }));
+    run("bar", 300, &mut text, &mut icons, Box::new(|_| {
+        menu_bar_live(2560.0, false, false, "Files", "Thu Dec 24  1:46 AM")
+    }));
+}
+
+#[cfg(test)]
+mod dock_filter_tests {
+    use super::*;
+    fn app(id: &str, name: &str, exec: &str) -> DesktopApp {
+        DesktopApp {
+            id: id.into(), name: name.into(), generic_name: String::new(),
+            comment: String::new(), exec: exec.into(),
+            icon: IconRef::Generic, keywords: Vec::new(),
+            categories: Vec::new(), path: PathBuf::new(), terminal: false,
+        }
+    }
+    #[test]
+    fn tray_and_background_helpers_excluded_from_dock() {
+        // Brayan screenshot clutter: recorder, audio, mic, vpn helpers.
+        for (id, name, exec) in [
+            ("gpu-screen-recorder", "GPU Screen Recorder", "gpu-screen-recorder"),
+            ("easyeffects", "Easy Effects", "easyeffects"),
+            ("voxtype", "Voxtype", "voxtype"),
+            ("surfshark", "Surfshark", "surfshark"),
+            ("nm-applet", "Network", "nm-applet"),
+            ("x", "Thing Tray", "thing"),
+            ("y", "Thing", "thing --tray"),
+        ] {
+            assert!(is_dock_background(&app(id, name, exec), None), "{name}");
+        }
+        let bg = RunningInfo { count: 1, background_only: true };
+        assert!(is_dock_background(&app("z", "Zed", "zed"), Some(&bg)),
+                "all instances background-flagged");
+    }
+    #[test]
+    fn real_window_apps_stay_in_dock() {
+        let fg = RunningInfo { count: 1, background_only: false };
+        for (id, name, exec) in [
+            ("steam", "Steam", "steam"),
+            ("bloons", "Bloons TD 6", "bloons"),
+            ("ardia", "Ardia", "ardia"),
+            ("org.gnome.Settings", "Settings", "gnome-control-center"),
+        ] {
+            assert!(!is_dock_background(&app(id, name, exec), Some(&fg)), "{name}");
+        }
+    }
 }

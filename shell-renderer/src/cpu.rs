@@ -35,8 +35,13 @@ impl Image {
 fn sd_round_box(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
     let qx = (px - cx).abs() - hw + r;
     let qy = (py - cy).abs() - hh + r;
-    let ax = qx.max(0.0); let ay = qy.max(0.0);
-    (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - r
+    // sqrt only in the corner quadrant; interior/edges are exact
+    // without it (most slab pixels, was the per-pixel hot spot).
+    if qx > 0.0 && qy > 0.0 {
+        (qx * qx + qy * qy).sqrt() - r
+    } else {
+        qx.max(qy) - r
+    }
 }
 
 /// Deterministic wallpaper stand-in: diagonal gradient + soft bands.
@@ -59,7 +64,7 @@ pub fn render(
     scale: f32,
     cache: &mut IconCache,
     text: &mut TextEngine,
-) -> Image { render_inner(surface, scale, cache, text, true) }
+) -> Image { render_inner(surface, scale, cache, text, true, None) }
 
 /// Layer-shell presentation: transparent clear, straight alpha out.
 /// Umbriel composites + blurs behind glass; headroom stays clear.
@@ -68,7 +73,16 @@ pub fn render_transparent(
     scale: f32,
     cache: &mut IconCache,
     text: &mut TextEngine,
-) -> Image { render_inner(surface, scale, cache, text, false) }
+) -> Image { render_inner(surface, scale, cache, text, false, None) }
+
+/// Render into a reused buffer (shell frame loop: no per-frame alloc).
+pub fn render_transparent_into(
+    surface: &Surface,
+    scale: f32,
+    cache: &mut IconCache,
+    text: &mut TextEngine,
+    img: &mut Image,
+) { render_inner(surface, scale, cache, text, false, Some(img)); }
 
 fn render_inner(
     surface: &Surface,
@@ -76,9 +90,20 @@ fn render_inner(
     cache: &mut IconCache,
     text: &mut TextEngine,
     wallpaper_bg: bool,
+    reuse: Option<&mut Image>,
 ) -> Image {
     let (w, h) = surface.buffer_size(scale);
-    let mut img = Image { w, h, rgba: vec![0; (w * h * 4) as usize] };
+    let reused = reuse.is_some();
+    let mut owned;
+    let img = match reuse {
+        Some(img) => {
+            img.w = w; img.h = h;
+            img.rgba.clear();
+            img.rgba.resize((w * h * 4) as usize, 0);
+            img
+        }
+        None => { owned = Image { w, h, rgba: vec![0; (w * h * 4) as usize] }; &mut owned }
+    };
     if wallpaper_bg {
         for y in 0..h { for x in 0..w {
             let i = ((y * w + x) * 4) as usize;
@@ -94,11 +119,19 @@ fn render_inner(
                         ((q.rect.bottom() * scale).ceil() as u32).min(h));
         let (cx, cy) = ((q.rect.x + q.rect.w / 2.0) * scale, (q.rect.y + q.rect.h / 2.0) * scale);
         let (hw, hh, r) = (q.rect.w / 2.0 * scale, q.rect.h / 2.0 * scale, q.radius * scale);
+        // Interior fast path: pixels inside the corner-inset rect are
+        // fully covered, no SDF (most of a big glass panel).
+        let (ix0, iy0) = (cx - hw + r, cy - hh + r);
+        let (ix1, iy1) = (cx + hw - r, cy + hh - r);
         for y in y0..y1 { for x in x0..x1 {
-            let d = sd_round_box(x as f32 + 0.5, y as f32 + 0.5, cx, cy, hw, hh, r);
-            let cover = (0.5 - d).clamp(0.0, 1.0);
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let cover = if px >= ix0 && px <= ix1 && py >= iy0 && py <= iy1 {
+                1.0
+            } else {
+                (0.5 - sd_round_box(px, py, cx, cy, hw, hh, r)).clamp(0.0, 1.0)
+            };
             if cover <= 0.0 { continue; }
-            blend(&mut img, x, y, q.color.0, q.color.1, q.color.2, q.color.3 * cover);
+            blend(img, x, y, q.color.0, q.color.1, q.color.2, q.color.3 * cover);
         }}
     }
     // 2. Icons, smallest first so the magnified dock icon wins overlaps.
@@ -109,14 +142,14 @@ fn render_inner(
         let item = &surface.icons[idx];
         let key = IconKey::new(item.path.clone(), item.raster_px(scale));
         match cache.get(&key) {
-            Some(icon) => draw_icon(&mut img, item, &icon, scale),
+            Some(icon) => draw_icon(img, item, &icon, scale),
             None => {
                 // Visible placeholder tile: prewarm was skipped or failed.
                 let (x0, y0) = ((item.rect.x * scale) as u32, (item.rect.y * scale) as u32);
                 let (x1, y1) = (((item.rect.right() * scale) as u32).min(w),
                                 ((item.rect.bottom() * scale) as u32).min(h));
                 for y in y0..y1 { for x in x0..x1 {
-                    blend(&mut img, x, y, 0.55, 0.35, 0.35, 0.9);
+                    blend(img, x, y, 0.55, 0.35, 0.35, 0.9);
                 }}
             }
         }
@@ -125,7 +158,8 @@ fn render_inner(
     for item in &surface.texts {
         text.draw_cpu(item, scale, w, h, &mut img.rgba);
     }
-    img
+    // Reuse path returns a cheap empty image; caller uses its buffer.
+    Image { w, h, rgba: if reused { Vec::new() } else { std::mem::take(&mut img.rgba) } }
 }
 
 fn draw_icon(img: &mut Image, item: &IconItem, icon: &crate::icons::RgbaImage, scale: f32) {
@@ -133,44 +167,76 @@ fn draw_icon(img: &mut Image, item: &IconItem, icon: &crate::icons::RgbaImage, s
     let (dw, dh) = (item.rect.w * scale, item.rect.h * scale);
     let (x0, y0) = (dx.floor().max(0.0) as u32, dy.floor().max(0.0) as u32);
     let (x1, y1) = (((dx + dw).ceil() as u32).min(img.w), ((dy + dh).ceil() as u32).min(img.h));
-    for y in y0..y1 { for x in x0..x1 {
-        // Bilinear sample, alpha-weighted (raster is >= display size).
-        let sx = (x as f32 + 0.5 - dx) / dw * icon.w as f32 - 0.5;
-        let sy = (y as f32 + 0.5 - dy) / dh * icon.h as f32 - 0.5;
-        let (ix, iy) = (sx.floor() as i32, sy.floor() as i32);
-        let (fx, fy) = (sx - ix as f32, sy - iy as f32);
-        let mut acc = [0f32; 4];
-        for (ox, oy, wgt) in [
-            (0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)),
-            (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy),
-        ] {
-            let cx = (ix + ox).clamp(0, icon.w as i32 - 1) as u32;
-            let cy = (iy + oy).clamp(0, icon.h as i32 - 1) as u32;
-            let i = ((cy * icon.w + cx) * 4) as usize;
-            let a = icon.rgba[i + 3] as f32 / 255.0;
-            for c in 0..3 { acc[c] += icon.rgba[i + c] as f32 / 255.0 * a * wgt; }
-            acc[3] += a * wgt;
+    if x1 <= x0 || y1 <= y0 { return; }
+    // Column sample positions once per icon, not per pixel.
+    let step_x = icon.w as f32 / dw;
+    let cols: Vec<(i32, f32)> = (x0..x1).map(|x| {
+        let sx = (x as f32 + 0.5 - dx) * step_x - 0.5;
+        (sx.floor() as i32, sx - sx.floor())
+    }).collect();
+    let step_y = icon.h as f32 / dh;
+    let iw = icon.w as i32;
+    let ih = icon.h as i32;
+    for y in y0..y1 {
+        let sy = (y as f32 + 0.5 - dy) * step_y - 0.5;
+        let iy = sy.floor() as i32;
+        let fy = sy - iy as f32;
+        let row0 = iy.clamp(0, ih - 1) as u32;
+        let row1 = (iy + 1).clamp(0, ih - 1) as u32;
+        for (ci, x) in (x0..x1).enumerate() {
+            let (ix, fx) = cols[ci];
+            let mut acc = [0f32; 4];
+            for (row, wy) in [(row0, 1.0 - fy), (row1, fy)] {
+                for (ox, wx) in [(0i32, 1.0 - fx), (1i32, fx)] {
+                    let wgt = wx * wy;
+                    if wgt <= 0.0 { continue; }
+                    let cx = (ix + ox).clamp(0, iw - 1) as u32;
+                    let i = ((row * icon.w + cx) * 4) as usize;
+                    let a = icon.rgba[i + 3] as f32 * (1.0 / 255.0);
+                    let aw = a * wgt;
+                    acc[0] += icon.rgba[i] as f32 * (1.0 / 255.0) * aw;
+                    acc[1] += icon.rgba[i + 1] as f32 * (1.0 / 255.0) * aw;
+                    acc[2] += icon.rgba[i + 2] as f32 * (1.0 / 255.0) * aw;
+                    acc[3] += aw;
+                }
+            }
+            if acc[3] <= 0.001 { continue; }
+            let (r, g, b) = match item.tint {
+                Some(t) => (t.0, t.1, t.2),
+                None => {
+                    let inv = 1.0 / acc[3];
+                    (acc[0] * inv, acc[1] * inv, acc[2] * inv)
+                }
+            };
+            blend(img, x, y, r, g, b, acc[3]);
         }
-        if acc[3] <= 0.001 { continue; }
-        let (r, g, b) = match item.tint {
-            Some(t) => (t.0, t.1, t.2),
-            None => (acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3]),
-        };
-        blend(img, x, y, r, g, b, acc[3]);
-    }}
+    }
 }
 
+/// Straight-alpha source-over, integer math (was 3 float divisions
+/// per pixel). src rgb/a are 0..1 floats from scene colors.
 fn blend(img: &mut Image, x: u32, y: u32, r: f32, g: f32, b: f32, a: f32) {
     if a <= 0.0 || x >= img.w || y >= img.h { return; }
     let i = ((y * img.w + x) * 4) as usize;
-    let da = img.rgba[i + 3] as f32 / 255.0;
-    let out_a = a + da * (1.0 - a);
-    if out_a <= 0.0 { return; }
-    for (ch, src) in [r, g, b].iter().enumerate() {
-        let dst = img.rgba[i + ch] as f32 / 255.0;
-        img.rgba[i + ch] = (((src * a + dst * da * (1.0 - a)) / out_a) * 255.0).round() as u8;
+    let sa = (a * 255.0 + 0.5) as u32;
+    if sa == 0 { return; }
+    let da = img.rgba[i + 3] as u32;
+    if da == 0 {
+        img.rgba[i] = (r * 255.0 + 0.5) as u8;
+        img.rgba[i + 1] = (g * 255.0 + 0.5) as u8;
+        img.rgba[i + 2] = (b * 255.0 + 0.5) as u8;
+        img.rgba[i + 3] = sa as u8;
+        return;
     }
-    img.rgba[i + 3] = (out_a * 255.0).round() as u8;
+    let out_a = sa + da * (255 - sa) / 255;
+    if out_a == 0 { return; }
+    let dst_w = da * (255 - sa) / 255;
+    for (ch, src) in [r, g, b].iter().enumerate() {
+        let s = (*src * 255.0 + 0.5) as u32;
+        let d = img.rgba[i + ch] as u32;
+        img.rgba[i + ch] = ((s * sa + d * dst_w) / out_a).min(255) as u8;
+    }
+    img.rgba[i + 3] = out_a.min(255) as u8;
 }
 
 /// Prewarm every icon a surface needs at `scale` (no pop-in first frame).
@@ -225,13 +291,13 @@ mod tests {
     #[test]
     fn dock_peak_icon_present_headroom_clear() {
         let apps = proof_dock_apps();
-        let cx = DOCK_PAD + DOCK_ICON / 2.0 + 3.0 * (DOCK_ICON + DOCK_GAP);
+        let cx = DOCK_GROWTH_RESERVE / 2.0 + DOCK_PAD + DOCK_ICON / 2.0 + 3.0 * (DOCK_ICON + DOCK_GAP);
         let s = dock(&apps, Some(cx), true, false, false);
         let (mut cache, mut text) = engines();
         assert!(prewarm_surface(&s, 1.0, &mut cache).is_empty());
         let img = render(&s, 1.0, &mut cache, &mut text);
         // Peak icon (Terminal) center: dark terminal body, not wallpaper.
-        let cy = (DOCK_HEADROOM + DOCK_PAD + DOCK_ICON - 33.0) as u32;
+        let cy = (DOCK_HEADROOM + DOCK_PAD_TOP + DOCK_ICON - 33.0) as u32;
         let p = img.pixel(cx as u32, cy);
         assert!(p[0] < 110 && p[1] < 120, "peak icon pixel {p:?}");
         let c = img.pixel(4, 4);
