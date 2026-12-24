@@ -282,10 +282,11 @@ mod tests {
         let lit = (30..60).flat_map(|y| (44..320).map(move |x| (x, y)))
             .filter(|&(x, y)| img.pixel(x, y)[0] > 130).count();
         assert!(lit > 150, "search text glyphs lit={lit}");
-        // First favorite icon (Files) region: saturated/colored, not glass.
-        let colored = (214..248).flat_map(|y| (24..58).map(move |x| (x, y)))
-            .filter(|&(x, y)| { let p = img.pixel(x, y); p[0].abs_diff(p[2]) > 25 }).count();
-        assert!(colored > 100, "favorite icon colored px={colored}");
+        // Grey monochrome icon system: plate+glyph contrast, low saturation.
+        let plate = (190..260).flat_map(|y| (24..58).map(move |x| (x, y)))
+            .filter(|&(x, y)| { let p = img.pixel(x, y);
+                p[0] > 45 && p[0].abs_diff(p[2]) < 18 }).count();
+        assert!(plate > 200, "grey icon plate px={plate}");
         assert_eq!(cache.misses, 0, "prewarmed: zero misses in frame");
     }
     #[test]

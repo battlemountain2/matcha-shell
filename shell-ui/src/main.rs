@@ -2125,6 +2125,9 @@ fn proof(dir: &std::path::Path) {
     let c = clipboard(&[("hello from clipboard".into(), true),
                         ("2 x 2 = 4".into(), false)], 0, false);
     write("proof-clipboard.png", &c, 1.0, &mut icons, &mut text);
+    let fs = file_search("matcha", &[("matcha-shell.rs", "word"), ("matcha-notes.md", "pdf"),
+        ("matcha-dusk.heic", "photos"), ("matcha-assets", "files"), ("matcha-backup.zip", "archive")], 0, false);
+    write("proof-file-search.png", &fs, 1.0, &mut icons, &mut text);
     // Dock closeup at 2x.
     let mut apps2 = proof_dock_apps();
     if let Some(d) = apps2.iter_mut().find(|d| d.name == "Photos") {

@@ -412,32 +412,43 @@ pub struct LauncherRow {
     pub subtitle: String,
     pub icon: PathBuf,
     pub action: String,
+    pub alias: Option<String>,
+    pub kind: String,
 }
 impl LauncherRow {
     pub fn new(title: impl Into<String>, subtitle: impl Into<String>, icon: PathBuf) -> Self {
         let title = title.into();
-        Self { action: title.clone(), title, subtitle: subtitle.into(), icon }
+        Self { action: title.clone(), title, subtitle: subtitle.into(), icon,
+               alias: None, kind: "Command".into() }
     }
+    pub fn alias(mut self, a: &str) -> Self { self.alias = Some(a.into()); self }
+    pub fn kind(mut self, k: &str) -> Self { self.kind = k.into(); self }
 }
+
+/// Grey monochrome launcher icon system: owned SVG, neutral plate,
+/// recognizable silhouette even desaturated (Raycast principle).
+/// Existing apps keep real icons in production; these cover commands,
+/// fallbacks, and proof rows.
+pub fn launcher_icon(name: &str) -> PathBuf { owned_icon(&format!("launcher-{name}.svg")) }
 
 pub fn proof_launcher_rows() -> Vec<LauncherRow> {
     vec![
-        LauncherRow::new("Files", "Home folder", breeze_icon("apps/48/system-file-manager.svg")),
-        LauncherRow::new("Terminal", "Ghostty", breeze_icon("apps/48/utilities-terminal.svg")),
-        LauncherRow::new("Settings", "Appearance, displays, sound", owned_icon("settings.svg")),
-        LauncherRow::new("Clipboard", "Recent copies", owned_icon("clipboard.svg")),
-        LauncherRow::new("PdfCraft", "Open a PDF", owned_icon("pdfcraft.svg")),
+        LauncherRow::new("Files", "Home folder", launcher_icon("files")).kind("Application"),
+        LauncherRow::new("Terminal", "Ghostty", launcher_icon("terminal")).alias("term").kind("Application"),
+        LauncherRow::new("Search Clipboard", "Clipboard History", launcher_icon("clipboard")).alias("clip"),
+        LauncherRow::new("Translate", "Spanish / English", launcher_icon("translate")).alias("trans"),
+        LauncherRow::new("Emoji & Symbols", "Search emoji", launcher_icon("emoji")).alias("emoji"),
     ]
 }
 
 pub fn proof_favorites() -> Vec<(String, PathBuf)> {
     vec![
-        ("Files".into(), breeze_icon("apps/48/system-file-manager.svg")),
-        ("Browser".into(), breeze_icon("apps/48/internet-web-browser.svg")),
-        ("Terminal".into(), breeze_icon("apps/48/utilities-terminal.svg")),
-        ("Music".into(), breeze_icon("apps/48/amarok.svg")),
-        ("Photos".into(), breeze_icon("apps/48/gwenview.svg")),
-        ("Settings".into(), owned_icon("settings.svg")),
+        ("Files".into(), launcher_icon("files")),
+        ("Browser".into(), launcher_icon("browser")),
+        ("Terminal".into(), launcher_icon("terminal")),
+        ("Music".into(), launcher_icon("music")),
+        ("Photos".into(), launcher_icon("photos")),
+        ("Settings".into(), launcher_icon("settings")),
     ]
 }
 
@@ -476,12 +487,12 @@ pub fn launcher_live(
     if !solid { s.blur_regions.push(panel.inset(3.0)); }
     s.quads.push(Quad::new(panel, 26.0, glass_color(solid), QuadKind::Glass));
     // Search header directly on glass, Raycast rhythm, Matcha mark left
-    s.icons.push(IconItem::new(Rect::new(24.0, 24.0, 28.0, 28.0), owned_icon("launcher.svg")).headroom(2.0));
+    s.icons.push(IconItem::new(Rect::new(24.0, 25.0, 26.0, 26.0), owned_icon("launcher.svg")).headroom(2.0));
     if query.is_empty() {
-        s.quads.push(Quad::new(Rect::new(68.0, 22.0, 2.0, 32.0), 1.0, accent(), QuadKind::Solid));
-        s.texts.push(TextItem::new(78.0, 24.0, 700.0, "Search for apps or commands...", 24.0, secondary().with_alpha(0.8)));
+        s.quads.push(Quad::new(Rect::new(66.0, 26.0, 2.0, 24.0), 1.0, accent(), QuadKind::Solid));
+        s.texts.push(TextItem::new(76.0, 26.0, 700.0, "Search for apps or commands...", 20.0, secondary().with_alpha(0.8)));
     } else {
-        s.texts.push(TextItem::new(68.0, 24.0, 760.0, query, 24.0, primary()).weight(500));
+        s.texts.push(TextItem::new(66.0, 26.0, 760.0, query, 20.0, primary()).weight(500));
     }
     s.quads.push(Quad::new(Rect::new(0.0, 76.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
     let mut y = 88.0;
@@ -492,7 +503,7 @@ pub fn launcher_live(
         for (i, (big, small)) in widgets.iter().enumerate() {
             let x = 16.0 + i as f32 * 216.0;
             let card = Rect::new(x, y, 204.0, 68.0);
-            s.quads.push(Quad::new(card, 16.0, Color::hex(0xffffff, 0.055), QuadKind::Solid));
+            s.quads.push(Quad::new(card, 16.0, Color::hex(0xffffff, 0.04), QuadKind::Solid));
             s.texts.push(TextItem::new(x + 16.0, y + 12.0, 172.0, big, if i == 1 { 14.0 } else { 22.0 }, primary()).weight(600));
             s.texts.push(TextItem::new(x + 16.0, y + 46.0, 172.0, small, 12.0, secondary()));
             if i == 0 {
@@ -503,19 +514,19 @@ pub fn launcher_live(
         y += 80.0;
     }
     // Favorites as Raycast rows (icon, title, subtitle, type right)
-    let row_h = 46.0;
+    let row_h = 44.0;
     let mut idx = 0usize;
     if !favorites.is_empty() && query.is_empty() {
-        s.texts.push(TextItem::new(24.0, y, 200.0, "Favorites", 12.5, secondary()).weight(500));
+        s.texts.push(TextItem::new(24.0, y, 200.0, "Favorites", 12.0, secondary()).weight(600));
         y += 26.0;
         for (name, icon) in favorites.iter().take(3) {
             let r = Rect::new(12.0, y, LAUNCHER_W - 24.0, row_h);
             if idx == selected {
-                s.quads.push(Quad::new(r, 12.0, Color::hex(0xffffff, 0.09), QuadKind::Selection));
+                s.quads.push(Quad::new(r, 12.0, Color::hex(0xffffff, 0.11), QuadKind::Selection));
             }
-            s.icons.push(IconItem::new(Rect::new(24.0, y + 8.0, 34.0, 34.0), icon.clone()).headroom(2.0));
-            s.texts.push(TextItem::new(70.0, y + 14.0, 300.0, name, 15.0, primary()).weight(500));
-            s.texts.push(TextItem::new(LAUNCHER_W - 180.0, y + 15.0, 156.0, "Application", 13.0, secondary()).right());
+            s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 32.0, 32.0), icon.clone()).headroom(2.0));
+            s.texts.push(TextItem::new(68.0, y + 13.0, 300.0, name, 14.0, primary()).weight(500));
+            s.texts.push(TextItem::new(LAUNCHER_W - 180.0, y + 14.0, 156.0, "Application", 12.0, secondary()).right());
             y += row_h + 2.0; idx += 1;
             if y > LAUNCHER_H - 170.0 { break; }
         }
@@ -527,17 +538,26 @@ pub fn launcher_live(
         let rw = if row.action == "matcha-extra-row" { 528.0 } else { LAUNCHER_W - 24.0 };
         let r = Rect::new(12.0, y, rw, row_h);
         if idx == selected {
-            s.quads.push(Quad::new(r, 12.0, Color::hex(0xffffff, 0.09), QuadKind::Selection));
+            s.quads.push(Quad::new(r, 12.0, Color::hex(0xffffff, 0.11), QuadKind::Selection));
         }
-        s.icons.push(IconItem::new(Rect::new(24.0, y + 8.0, 34.0, 34.0), row.icon.clone()).headroom(2.0));
-        s.texts.push(TextItem::new(70.0, y + 8.0, 420.0, &row.title, 15.0, primary()).weight(500));
+        s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 32.0, 32.0), row.icon.clone()).headroom(2.0));
+        // Raycast single-line rhythm: title 14.5/500, subtitle 13/400
+        // inline muted, alias pill, type 12.5 right. One baseline y+13.
+        let title_w = row.title.chars().count() as f32 * 7.6 + 12.0;
+        s.texts.push(TextItem::new(68.0, y + 13.0, 420.0, &row.title, 14.0, primary()).weight(500));
+        let mut tx = 68.0 + title_w;
         if !row.subtitle.is_empty() {
-            s.texts.push(TextItem::new(70.0, y + 29.0, 500.0, &row.subtitle, 12.0, secondary()));
+            s.texts.push(TextItem::new(tx, y + 14.0, 300.0, &row.subtitle, 13.0, secondary()));
+            tx += row.subtitle.chars().count() as f32 * 6.8 + 14.0;
         }
-        // Extra row kind lives in the preview card pill; a right type
-        // label here would collide with the card edge.
+        if let Some(alias) = &row.alias {
+            let pw = alias.chars().count() as f32 * 6.4 + 16.0;
+            s.quads.push(Quad::new(Rect::new(tx, y + 11.0, pw, 22.0), 7.0,
+                                   Color::hex(0xffffff, 0.08), QuadKind::Solid));
+            s.texts.push(TextItem::new(tx, y + 15.5, pw, alias, 11.0, secondary()).weight(500).center());
+        }
         if row.action != "matcha-extra-row" {
-            s.texts.push(TextItem::new(LAUNCHER_W - 180.0, y + 15.0, 156.0, "Command", 13.0, secondary()).right());
+            s.texts.push(TextItem::new(LAUNCHER_W - 180.0, y + 14.0, 156.0, &row.kind, 12.0, secondary()).right());
         }
         y += row_h + 2.0; idx += 1;
     }
@@ -545,8 +565,9 @@ pub fn launcher_live(
         if row.action == "matcha-extra-row" {
             // Raycast split card: expression | result, one baseline,
             // label pills on one y. Card sized to content, no void.
+            // No card slab: preview sits directly on panel glass
+            // (Brayan: weird background). Hairline divider only.
             let card = Rect::new(560.0, 120.0, 292.0, 168.0);
-            s.quads.push(Quad::new(card, 20.0, Color::hex(0xffffff, 0.05), QuadKind::Solid));
             let half = card.w / 2.0;
             s.quads.push(Quad::new(Rect::new(card.x + half, card.y + 20.0, 1.0, card.h - 40.0), 0.0,
                                    edge_color().with_alpha(0.35), QuadKind::Hairline));
@@ -562,8 +583,7 @@ pub fn launcher_live(
                                        secondary().with_alpha(0.7)).center());
             for (lx, label) in [(card.x, "Expression"), (card.x + half, "Calculator")] {
                 let pill = Rect::new(lx + half / 2.0 - 44.0, card.y + 112.0, 88.0, 22.0);
-                s.quads.push(Quad::new(pill, 7.0, Color::hex(0xffffff, 0.07), QuadKind::Solid));
-                s.texts.push(TextItem::new(pill.x, pill.y + 4.5, pill.w, label, 11.0, secondary()).weight(500).center());
+                s.texts.push(TextItem::new(pill.x, pill.y + 4.5, pill.w, label, 11.0, secondary().with_alpha(0.75)).weight(500).center());
             }
         }
     }
@@ -588,6 +608,51 @@ pub fn launcher_live(
     s
 }
 
+/// File search (Raycast ref): list left, metadata preview right on
+/// plain glass (no card slab), footer Open + Actions Mod+K.
+pub fn file_search(query: &str, files: &[(&str, &str)], selected: usize, solid: bool) -> Surface {
+    let panel = Rect::new(0.0, 0.0, LAUNCHER_W, LAUNCHER_H);
+    let mut s = Surface { logical_size: (LAUNCHER_W, LAUNCHER_H), exclusive_zone: -1,
+        input_regions: vec![panel], ..Default::default() };
+    if !solid { s.blur_regions.push(panel.inset(3.0)); }
+    s.quads.push(Quad::new(panel, 26.0, glass_color(solid), QuadKind::Glass));
+    s.texts.push(TextItem::new(24.0, 24.0, 30.0, "\u{2190}", 18.0, secondary()).center());
+    s.texts.push(TextItem::new(60.0, 26.0, 500.0, query, 20.0, primary()).weight(500));
+    s.quads.push(Quad::new(Rect::new(0.0, 76.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
+    let list_w = 360.0;
+    s.quads.push(Quad::new(Rect::new(list_w, 76.0, 1.0, LAUNCHER_H - 128.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
+    s.texts.push(TextItem::new(24.0, 92.0, 200.0, "Files", 12.0, secondary()).weight(600));
+    let mut y = 118.0;
+    for (i, (name, icon)) in files.iter().enumerate() {
+        if i == selected {
+            s.quads.push(Quad::new(Rect::new(12.0, y, list_w - 24.0, 40.0), 10.0,
+                                   Color::hex(0xffffff, 0.11), QuadKind::Selection));
+        }
+        s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 28.0, 28.0), launcher_icon(icon)).headroom(2.0));
+        s.texts.push(TextItem::new(64.0, y + 12.0, 280.0, name, 14.0, primary()).weight(500));
+        y += 44.0;
+    }
+    if let Some((name, icon)) = files.get(selected) {
+        s.icons.push(IconItem::new(Rect::new(560.0, 110.0, 120.0, 120.0), launcher_icon(icon)).headroom(2.0));
+        s.texts.push(TextItem::new(396.0, 262.0, 200.0, "Metadata", 12.0, secondary()).weight(600));
+        let meta = [("Name", *name), ("Where", "~/Documents/Matcha"), ("Type", "Document"),
+                    ("Size", "910 bytes"), ("Modified", "Today at 08.56")];
+        let mut my = 292.0;
+        for (k, v) in meta {
+            s.texts.push(TextItem::new(396.0, my, 120.0, k, 13.0, secondary()));
+            s.texts.push(TextItem::new(556.0, my, 300.0, v, 13.0, primary()).right());
+            s.quads.push(Quad::new(Rect::new(396.0, my + 24.0, 460.0, 1.0), 0.0, edge_color().with_alpha(0.22), QuadKind::Hairline));
+            my += 36.0;
+        }
+    }
+    let fy = LAUNCHER_H - 48.0;
+    s.quads.push(Quad::new(Rect::new(0.0, fy - 4.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
+    s.icons.push(IconItem::new(Rect::new(20.0, fy + 6.0, 22.0, 22.0), launcher_icon("search")).headroom(2.0));
+    s.texts.push(TextItem::new(50.0, fy + 9.0, 200.0, "Search Files", 13.0, secondary()));
+    s.texts.push(TextItem::new(LAUNCHER_W - 300.0, fy + 9.0, 276.0, "Open  \u{21b5}    Actions  Mod+K", 13.0, primary()).weight(500).right());
+    s
+}
+
 /// Clipboard panel (Mod+V): entries left, preview right, Raycast shape.
 /// Frosted 0.88, Mod+K per-page actions label in footer.
 pub fn clipboard(entries: &[(String, bool)], selected: usize, solid: bool) -> Surface {
@@ -601,8 +666,10 @@ pub fn clipboard(entries: &[(String, bool)], selected: usize, solid: bool) -> Su
     if !solid { s.blur_regions.push(panel.inset(3.0)); }
     s.quads.push(Quad::new(panel, DARK.radius_launcher, glass_color(solid), QuadKind::Glass));
     s.texts.push(TextItem::new(24.0, 22.0, 300.0, "Clipboard", 17.0, primary()).weight(600));
-    s.icons.push(IconItem::new(Rect::new(LAUNCHER_W - 52.0, 18.0, 28.0, 28.0),
-                               owned_icon("clipboard.svg")).headroom(1.4));
+    // Type filter chip (Raycast: All Types / Text / Images / Files / Links)
+    let chip = Rect::new(LAUNCHER_W - 150.0, 16.0, 126.0, 30.0);
+    s.quads.push(Quad::new(chip, 9.0, Color::hex(0xffffff, 0.07), QuadKind::Solid));
+    s.texts.push(TextItem::new(chip.x, chip.y + 7.0, chip.w, "All Types  \u{2304}", 12.5, primary()).weight(500).center());
     let list_w = 420.0;
     s.quads.push(Quad::new(Rect::new(list_w + 24.0, 64.0, 1.0, LAUNCHER_H - 128.0), 0.0,
                            edge_color().with_alpha(0.35), QuadKind::Hairline));
@@ -615,10 +682,10 @@ pub fn clipboard(entries: &[(String, bool)], selected: usize, solid: bool) -> Su
         if y + 52.0 > LAUNCHER_H - 56.0 { break; }
         if i == selected {
             s.quads.push(Quad::new(Rect::new(12.0, y, list_w, 52.0), 12.0,
-                                   Color::hex(0xffffff, 0.09), QuadKind::Selection));
+                                   Color::hex(0xffffff, 0.11), QuadKind::Selection));
         }
         let title: String = text.chars().take(42).collect();
-        s.texts.push(TextItem::new(24.0, y + 7.0, 390.0, &title, 14.5, primary()).weight(500));
+        s.texts.push(TextItem::new(24.0, y + 7.0, 390.0, &title, 14.0, primary()).weight(500));
         s.texts.push(TextItem::new(24.0, y + 28.0, 390.0,
                                    if *pinned { "Pinned" } else { "Text" }, 12.0, secondary()));
         y += 54.0;
@@ -627,7 +694,7 @@ pub fn clipboard(entries: &[(String, bool)], selected: usize, solid: bool) -> Su
         let preview: String = text.chars().take(220).collect();
         // Preview pane: solid-ish card, content hero.
         s.quads.push(Quad::new(Rect::new(list_w + 48.0, 64.0, LAUNCHER_W - list_w - 72.0, 300.0),
-                               16.0, Color::hex(0xffffff, 0.05), QuadKind::Solid));
+                               16.0, Color::hex(0xffffff, 0.03), QuadKind::Solid));
         for (i, chunk) in preview.as_bytes().chunks(46).take(12).enumerate() {
             let line = String::from_utf8_lossy(chunk);
             s.texts.push(TextItem::new(list_w + 68.0, 84.0 + i as f32 * 22.0, 360.0,
