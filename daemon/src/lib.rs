@@ -252,19 +252,59 @@ pub fn serve(listener: UnixListener) -> io::Result<()> {
     Ok(())
 }
 
-pub fn client(path: &Path, args: &[&str]) -> io::Result<Vec<String>> {
-    let mut stream = UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+/// Outcome class for daemon IPC requests. Distinguishes pre-delivery
+/// connect failure (safe to fall back locally) from protocol refusals and
+/// indeterminate post-delivery failures (MUST NOT retry mutating verbs).
+#[derive(Debug)]
+pub enum ClientError {
+    Connect(io::Error),
+    Protocol { code: String, message: String },
+    Indeterminate(io::Error),
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connect(e) => write!(f, "connect failed: {e}"),
+            Self::Protocol { code, message } => write!(f, "{code} {message}"),
+            Self::Indeterminate(e) => write!(f, "indeterminate after send: {e}"),
+        }
+    }
+}
+impl std::error::Error for ClientError {}
+
+pub fn client_checked_with_timeout(
+    path: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<String>, ClientError> {
+    let mut stream = UnixStream::connect(path).map_err(ClientError::Connect)?;
+    stream.set_read_timeout(Some(timeout)).map_err(ClientError::Connect)?;
+    stream.set_write_timeout(Some(timeout)).map_err(ClientError::Connect)?;
     let mut req = vec!["1", "1"];
     req.extend_from_slice(args);
-    write_frame(&mut stream, &req)?;
-    let reply = read_frame(stream)?.ok_or_else(|| invalid("missing reply"))?;
+    write_frame(&mut stream, &req).map_err(ClientError::Indeterminate)?;
+    let reply = read_frame(stream)
+        .map_err(ClientError::Indeterminate)?
+        .ok_or_else(|| ClientError::Indeterminate(invalid("missing reply")))?;
     match reply.as_slice() {
         [v, id, status, fields @ ..] if v == "1" && id == "1" && status == "ok" => Ok(fields.to_vec()),
-        [v, id, status, code, msg] if v == "1" && (id == "1" || id == "0") && status == "err" => Err(io::Error::other(format!("{code} {msg}"))),
-        _ => Err(invalid("invalid reply"))
+        [v, id, status, code, msg] if v == "1" && (id == "1" || id == "0") && status == "err" => {
+            Err(ClientError::Protocol { code: code.clone(), message: msg.clone() })
+        }
+        _ => Err(ClientError::Indeterminate(invalid("invalid reply"))),
     }
+}
+
+pub fn client_checked(path: &Path, args: &[&str]) -> Result<Vec<String>, ClientError> {
+    client_checked_with_timeout(path, args, Duration::from_secs(5))
+}
+
+pub fn client(path: &Path, args: &[&str]) -> io::Result<Vec<String>> {
+    client_checked(path, args).map_err(|e| match e {
+        ClientError::Connect(err) | ClientError::Indeterminate(err) => err,
+        ClientError::Protocol { code, message } => io::Error::other(format!("{code} {message}")),
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -436,6 +476,8 @@ mod tests {
     fn real_controls_execute_through_mock_and_fail_honestly() {
         use surfaces_core::system_controls::{Controls, MockRunner};
         let mock = MockRunner::new().available("localsend")
+            .on("brightnessctl -c backlight --list -m",
+                "intel_backlight,backlight,720,72%,1000\n")
             .on("brightnessctl --list -m",
                 "tpacpi::kbd_backlight,leds,0,0%,2\n")
             .on("brightnessctl -d tpacpi::kbd_backlight -m info",
@@ -451,7 +493,8 @@ mod tests {
         assert_eq!(&send(&mut s, "control-center keyboard cycle")[3..],
                    ["keyboard=50", "executed=true"]);
         let rev_before = s.revision();
-        assert_eq!(send(&mut s, "control-center localsend status")[3], "localsend=1");
+        assert_eq!(&send(&mut s, "control-center localsend status")[3..],
+                   ["localsend=1", "localsend_known=1"]);
         assert!(s.revision() > rev_before, "localsend availability change must bump revision");
         assert_eq!(&send(&mut s, "control-center localsend launch")[3..],
                    ["localsend=launch", "executed=true"]);
@@ -462,8 +505,10 @@ mod tests {
         assert_eq!(&send(&mut s, "control-center volume 40")[3..],
                    ["volume=40", "muted=0", "executed=true"]);
         let status = send(&mut s, "status");
-        for f in ["brightness=72", "volume=40", "keyboard=50",
-                  "localsend=1", "controls_live=1"] {
+        for f in ["brightness=72", "brightness_known=1", "volume=40", "volume_known=1",
+                  "muted_known=1", "wifi_known=1", "keyboard=50", "keyboard_known=1",
+                  "keyboard_state=known", "localsend=1", "localsend_known=1",
+                  "controls_live=1"] {
             assert!(status.iter().any(|x| x == f), "{f} in {status:?}");
         }
         assert_eq!(send(&mut s, "control-center brightness 101")[3], "E_BAD_ARGS");
@@ -478,6 +523,202 @@ mod tests {
         assert_eq!(&reply[2..4], ["err", "E_CONTROL"]);
         assert!(reply[4].contains("boom"), "{reply:?}");
         assert!(send(&mut s, "status").iter().any(|x| x == "tile_wifi=1"));
+    }
+
+    #[test]
+    fn client_checked_distinguishes_connect_protocol_and_indeterminate() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let base = env::temp_dir().join(format!("matcha-m1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Missing socket -> Connect (pre-delivery, local fallback allowed).
+        let missing = base.join("missing.sock");
+        assert!(matches!(
+            client_checked_with_timeout(&missing, &["ping"], Duration::from_millis(100)),
+            Err(ClientError::Connect(_))
+        ));
+
+        // Fake daemon accepts request, records execution, then drops stream -> Indeterminate.
+        let drop_sock = base.join("drop.sock");
+        let listener = UnixListener::bind(&drop_sock).unwrap();
+        let executed = Arc::new(AtomicUsize::new(0));
+        let ex_bg = executed.clone();
+        let t = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = read_frame(&stream);
+            ex_bg.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        });
+        assert!(matches!(
+            client_checked_with_timeout(&drop_sock, &["control-center", "keyboard", "cycle"], Duration::from_millis(200)),
+            Err(ClientError::Indeterminate(_))
+        ));
+        t.join().unwrap();
+        assert_eq!(executed.load(Ordering::SeqCst), 1);
+
+        // Fake daemon accepts request, delays past client timeout -> Indeterminate.
+        let slow_sock = base.join("slow.sock");
+        let listener = UnixListener::bind(&slow_sock).unwrap();
+        let executed = Arc::new(AtomicUsize::new(0));
+        let ex_bg = executed.clone();
+        let t = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = read_frame(&stream);
+            ex_bg.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(250));
+            drop(stream);
+        });
+        assert!(matches!(
+            client_checked_with_timeout(&slow_sock, &["control-center", "localsend", "launch"], Duration::from_millis(80)),
+            Err(ClientError::Indeterminate(_))
+        ));
+        t.join().unwrap();
+        assert_eq!(executed.load(Ordering::SeqCst), 1);
+
+        // Fake daemon returns explicit E_* error -> Protocol.
+        let err_sock = base.join("err.sock");
+        let listener = UnixListener::bind(&err_sock).unwrap();
+        let t = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_frame(&stream);
+            write_frame(&mut stream, &["1", "1", "err", "E_CONTROL", "denied"]).unwrap();
+        });
+        match client_checked_with_timeout(&err_sock, &["control-center", "mute", "on"], Duration::from_millis(200)) {
+            Err(ClientError::Protocol { code, message }) => {
+                assert_eq!(code, "E_CONTROL");
+                assert_eq!(message, "denied");
+            }
+            other => panic!("expected Protocol error, got {other:?}"),
+        }
+        t.join().unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn live_tiles_and_mute_ignore_stale_defaults_without_snapshot() {
+        use surfaces_core::system_controls::{Controls, MockRunner};
+        // Hardware is opposite State::default() (wifi=off, bt=off, dark=off, muted=yes).
+        // NO prior snapshot issued.
+        let mock = MockRunner::new()
+            .available("gsettings")
+            .on("nmcli radio wifi", "disabled\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: no\n")
+            .on("gsettings get org.gnome.desktop.interface color-scheme", "'default'\n")
+            .on("pactl get-sink-mute @DEFAULT_SINK@", "Mute: yes\n");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock.clone()), true));
+
+        // Explicit `wifi on` executes even though cached model default is already on.
+        assert_eq!(&send(&mut s, "control-center tile wifi on")[3..],
+                   ["tile=wifi", "state=on", "executed=true"]);
+        assert!(mock.calls().contains(&"nmcli radio wifi on".to_string()));
+
+        // Toggle bluetooth reads fresh `Powered: no` and turns it ON (not off).
+        assert_eq!(&send(&mut s, "control-center tile bluetooth toggle")[3..],
+                   ["tile=bluetooth", "state=on", "executed=true"]);
+        assert!(mock.calls().contains(&"bluetoothctl power on".to_string()));
+
+        // Toggle dark reads fresh `'default'` and sets `prefer-dark`.
+        assert_eq!(&send(&mut s, "control-center tile dark toggle")[3..],
+                   ["tile=dark", "state=on", "executed=true"]);
+        assert!(mock.calls().contains(
+            &"gsettings set org.gnome.desktop.interface color-scheme prefer-dark".to_string()));
+
+        // Mute toggle reads fresh `Mute: yes` and unmutes.
+        assert_eq!(&send(&mut s, "control-center mute toggle")[3..],
+                   ["muted=0", "executed=true"]);
+        assert!(mock.calls().contains(
+            &"pactl set-sink-mute @DEFAULT_SINK@ 0".to_string()));
+
+        // Focus remains model-internal (no external command).
+        let calls_before = mock.calls().len();
+        assert_eq!(&send(&mut s, "control-center tile focus toggle")[3..],
+                   ["tile=focus", "state=on", "executed=true"]);
+        assert_eq!(mock.calls().len(), calls_before);
+
+        // Unreadable live toggle returns E_CONTROL without mutating model.
+        let mock = MockRunner::new()
+            .on_fail("bluetoothctl show", "no controller");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock), true));
+        let reply = send(&mut s, "control-center tile bluetooth toggle");
+        assert_eq!(&reply[2..4], ["err", "E_CONTROL"]);
+        assert!(send(&mut s, "status").iter().any(|x| x == "tile_bluetooth=1"));
+        assert!(send(&mut s, "status").iter().any(|x| x == "bluetooth_known=0"));
+    }
+
+    #[test]
+    fn daemon_airplane_and_volume_unmute_failures() {
+        use surfaces_core::system_controls::{Controls, MockRunner};
+        // Enter airplane with wifi=off, bt=on; exit restores wifi=off, bt=on.
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "disabled\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: yes\n");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock.clone()), true));
+        assert_eq!(&send(&mut s, "control-center tile airplane on")[3..],
+                   ["tile=airplane", "state=on", "executed=true"]);
+        assert_eq!(&send(&mut s, "control-center tile airplane off")[3..],
+                   ["tile=airplane", "state=off", "executed=true"]);
+        assert!(mock.calls().contains(&"nmcli radio wifi off".to_string()));
+        assert!(mock.calls().contains(&"bluetoothctl power on".to_string()));
+        let status = send(&mut s, "status");
+        assert!(status.iter().any(|x| x == "tile_wifi=0"), "{status:?}");
+        assert!(status.iter().any(|x| x == "tile_bluetooth=1"), "{status:?}");
+
+        // Volume ok + unmute denied -> E_CONTROL, reconciles real muted=1.
+        let mock = MockRunner::new()
+            .on_fail("pactl set-sink-mute @DEFAULT_SINK@ 0", "denied")
+            .on("pactl get-sink-volume @DEFAULT_SINK@",
+                "Volume: front-left: 1 / 40% / -1 dB\n")
+            .on("pactl get-sink-mute @DEFAULT_SINK@", "Mute: yes\n");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock), true));
+        let reply = send(&mut s, "control-center volume 40");
+        assert_eq!(&reply[2..4], ["err", "E_CONTROL"]);
+        let status = send(&mut s, "status");
+        assert!(status.iter().any(|x| x == "volume=40"), "{status:?}");
+        assert!(status.iter().any(|x| x == "muted=1"), "{status:?}");
+    }
+
+    #[test]
+    fn daemon_tracks_known_flags_and_keyboard_absent_vs_unknown() {
+        use surfaces_core::system_controls::{Controls, MockRunner};
+        let s0 = State::default();
+        let st = s0.status_fields();
+        for f in ["brightness_known=0", "volume_known=0", "muted_known=0",
+                  "wifi_known=0", "bluetooth_known=0", "dark_known=0",
+                  "keyboard_known=0", "keyboard_state=unknown", "localsend_known=0"] {
+            assert!(st.iter().any(|x| x == f), "{f} in {st:?}");
+        }
+        // Snapshot with failing probes keeps unknown flags = 0 and keyboard_state=unknown.
+        let mock = MockRunner::new()
+            .on_fail("brightnessctl --list -m", "io err")
+            .on_fail("brightnessctl -c backlight -m info", "err")
+            .on_fail("pactl get-sink-volume @DEFAULT_SINK@", "err")
+            .on_fail("nmcli radio wifi", "err")
+            .on_fail("rfkill list wlan", "err")
+            .on_fail("bluetoothctl show", "err")
+            .on_fail("busctl --user call org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop org.freedesktop.portal.Settings ReadOne ss org.freedesktop.appearance color-scheme", "err")
+            .on_fail("flatpak list --app --columns=application", "err");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock), true));
+        send(&mut s, "control-center snapshot");
+        let st = send(&mut s, "status");
+        assert!(st.iter().any(|x| x == "keyboard_state=unknown"), "{st:?}");
+        assert!(st.iter().any(|x| x == "keyboard_known=0"), "{st:?}");
+        assert!(st.iter().any(|x| x == "bluetooth_known=0"), "{st:?}");
+
+        // Snapshot where backlight listing succeeded with no kbd LED -> absent + known=1.
+        let mock = MockRunner::new()
+            .on("brightnessctl --list -m", "intel_backlight,backlight,720,72%,1000\n");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock), true));
+        send(&mut s, "control-center snapshot");
+        let st = send(&mut s, "status");
+        assert!(st.iter().any(|x| x == "keyboard_state=absent"), "{st:?}");
+        assert!(st.iter().any(|x| x == "keyboard_known=1"), "{st:?}");
     }
 
     #[test]

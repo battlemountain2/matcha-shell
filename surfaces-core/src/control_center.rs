@@ -110,10 +110,21 @@ pub struct ControlCenter {
     pub volume: f32,     // 0..=1
     pub muted: bool,
     pub sound_output_name: String,
-    /// Keyboard backlight 0..=1; None = no such hardware (pill says so).
+    /// Keyboard backlight 0..=1; None = unknown or absent (check `keyboard_state`).
     pub keyboard_backlight: Option<f32>,
+    pub keyboard_state: KeyboardState,
     pub localsend_available: bool,
     pub surface: Surface,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum KeyboardState {
+    #[default]
+    Unknown,
+    /// Probe succeeded and confirmed no `*kbd*` LED exists.
+    Absent,
+    /// Probe or setter confirmed a keyboard backlight level.
+    Known,
 }
 
 impl Default for ControlCenter {
@@ -131,6 +142,7 @@ impl Default for ControlCenter {
             muted: false,
             sound_output_name: "Built-in Output".to_string(),
             keyboard_backlight: None,
+            keyboard_state: KeyboardState::Unknown,
             localsend_available: false,
             surface: Surface::Closed,
         }
@@ -174,6 +186,22 @@ impl ControlCenter {
                     self.airplane = true;
                 }
             }
+        }
+    }
+
+    pub fn remembered_radios(&self) -> (bool, bool) {
+        (self.wifi_before_airplane, self.bluetooth_before_airplane)
+    }
+
+    pub fn set_airplane_state(&mut self, on: bool, wifi_before: bool, bt_before: bool) {
+        if on {
+            self.wifi_before_airplane = wifi_before;
+            self.bluetooth_before_airplane = bt_before;
+            self.airplane = true;
+        } else {
+            self.airplane = false;
+            self.wifi = wifi_before;
+            self.bluetooth = bt_before;
         }
     }
 

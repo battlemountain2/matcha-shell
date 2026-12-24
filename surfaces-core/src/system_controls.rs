@@ -26,6 +26,15 @@ use crate::geometry::clamp01;
 pub const LIVE_ENV: &str = "MATCHA_CONTROLS";
 const TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Exact live-gate predicate: only `Some("live")` enables real execution.
+pub fn is_live_env_value(val: Option<&str>) -> bool {
+    matches!(val, Some("live"))
+}
+
+fn env_is_live() -> bool {
+    is_live_env_value(std::env::var(LIVE_ENV).ok().as_deref())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ControlError {
     /// Tool/hardware absent: show the control as unavailable, not broken.
@@ -54,33 +63,51 @@ pub struct Output {
     pub stderr: String,
 }
 
-/// Command execution seam. `SystemRunner` is real; tests inject
-/// `MockRunner` and assert exact argv without touching the machine.
+/// Command execution seam. The real runner (`SystemRunner`) is crate-private
+/// and additionally gated by `MATCHA_CONTROLS=live`; tests inject `MockRunner`
+/// and assert exact argv without touching the machine.
 pub trait Runner: Send {
     fn run(&mut self, program: &str, args: &[&str]) -> Result<Output>;
     fn spawn_detached(&mut self, program: &str, args: &[&str]) -> Result<()>;
     fn which(&mut self, program: &str) -> bool;
 }
 
-pub struct SystemRunner;
+struct SystemRunner;
 
-fn wait_timeout(mut child: Child, program: &str) -> Result<Output> {
-    // Drain pipes on threads so a chatty tool cannot deadlock us, and
-    // kill on timeout so a hung nmcli/bluetoothctl never wedges the
-    // daemon's state lock.
+fn build_command(program: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        // Parsed tools (nmcli, pactl, bluetoothctl, ...) localize strings.
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn wait_timeout(child: Child, program: &str) -> Result<Output> {
+    wait_timeout_with(child, program, TIMEOUT)
+}
+
+fn wait_timeout_with(mut child: Child, program: &str, timeout: Duration) -> Result<Output> {
+    // Drain pipes on threads via bounded channels so a chatty tool cannot
+    // deadlock us AND a descendant holding pipes open after parent exit
+    // cannot hang the daemon past `timeout`.
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
-    let out_t = std::thread::spawn(move || {
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut s = String::new();
         if let Some(p) = out_pipe.as_mut() { let _ = p.read_to_string(&mut s); }
-        s
+        let _ = out_tx.send(s);
     });
-    let err_t = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut s = String::new();
         if let Some(p) = err_pipe.as_mut() { let _ = p.read_to_string(&mut s); }
-        s
+        let _ = err_tx.send(s);
     });
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -91,32 +118,52 @@ fn wait_timeout(mut child: Child, program: &str) -> Result<Output> {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(ControlError::Failed(format!(
-                    "{program} timed out after {}s", TIMEOUT.as_secs())));
+                    "{program} timed out after {}ms", timeout.as_millis())));
             }
             Err(e) => return Err(ControlError::Failed(format!("{program}: {e}"))),
         }
     };
+    let rem = || deadline.saturating_duration_since(Instant::now());
+    let stdout = out_rx.recv_timeout(rem()).map_err(|_| {
+        ControlError::Failed(format!(
+            "{program} timed out draining stdout after {}ms", timeout.as_millis()))
+    })?;
+    let stderr = err_rx.recv_timeout(rem()).map_err(|_| {
+        ControlError::Failed(format!(
+            "{program} timed out draining stderr after {}ms", timeout.as_millis()))
+    })?;
     Ok(Output {
         success: status.success(),
-        stdout: out_t.join().unwrap_or_default(),
-        stderr: err_t.join().unwrap_or_default(),
+        stdout,
+        stderr,
     })
 }
 
 impl Runner for SystemRunner {
     fn run(&mut self, program: &str, args: &[&str]) -> Result<Output> {
-        let child = Command::new(program).args(args)
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        if !env_is_live() {
+            return Err(ControlError::Unavailable(
+                "live controls disabled (MATCHA_CONTROLS!=live)".into()));
+        }
+        let child = build_command(program, args)
             .spawn()
             .map_err(|e| ControlError::Unavailable(format!("{program}: {e}")))?;
         wait_timeout(child, program)
     }
     fn spawn_detached(&mut self, program: &str, args: &[&str]) -> Result<()> {
-        Command::new(program).args(args)
+        if !env_is_live() {
+            return Err(ControlError::Unavailable(
+                "live controls disabled (MATCHA_CONTROLS!=live)".into()));
+        }
+        let mut child = Command::new(program).args(args)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
             .spawn()
-            .map(|_| ())
-            .map_err(|e| ControlError::Unavailable(format!("{program}: {e}")))
+            .map_err(|e| ControlError::Unavailable(format!("{program}: {e}")))?;
+        // Reap asynchronously so long-running processes do not accumulate zombies.
+        let _ = std::thread::Builder::new()
+            .name(format!("reap-{program}"))
+            .spawn(move || { let _ = child.wait(); });
+        Ok(())
     }
     fn which(&mut self, program: &str) -> bool {
         if program.contains('/') {
@@ -213,6 +260,21 @@ impl Outcome {
     fn dry(plan: Vec<String>) -> Self { Self { executed: false, plan } }
 }
 
+/// Remembered Wi-Fi/Bluetooth power states across airplane transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RadioState {
+    pub wifi: bool,
+    pub bluetooth: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AirplaneOutcome {
+    pub outcome: Outcome,
+    /// On enter: freshly captured (or caller fallback) pre-airplane states.
+    /// On exit: the restored states.
+    pub radios: RadioState,
+}
+
 /// Best-effort live state for panel show; `None` = unknown/unavailable,
 /// the UI keeps its model value instead of showing a fake reading.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -224,7 +286,13 @@ pub struct Snapshot {
     pub bluetooth: Option<bool>,
     pub dark: Option<bool>,
     pub keyboard: Option<f32>,
+    /// True only when a live backlight listing succeeded and confirmed no
+    /// `*kbd*` LED exists (distinct from probe failure / dry-run unknown).
+    pub keyboard_absent: bool,
     pub localsend_available: bool,
+    /// True when LocalSend availability was actually determined (not dry-run
+    /// or a failed flatpak listing).
+    pub localsend_known: bool,
 }
 
 pub struct Controls {
@@ -242,18 +310,23 @@ impl Controls {
     pub fn dry_run() -> Self {
         Self { runner: Box::new(SystemRunner), live: false, keyboard_device: None }
     }
-    pub fn live() -> Self {
+    fn live() -> Self {
         Self { runner: Box::new(SystemRunner), live: true, keyboard_device: None }
     }
-    /// Live only when the autostart opted in (`MATCHA_CONTROLS=live`).
+    /// Live only when the autostart opted in with exact `MATCHA_CONTROLS=live`.
     pub fn from_env() -> Self {
-        if std::env::var(LIVE_ENV).is_ok_and(|v| v == "live" || v == "1" || v == "true") {
+        if env_is_live() {
             Self::live()
         } else {
             Self::dry_run()
         }
     }
-    /// Inject a runner (tests). `live=false` proves dry-run never calls it.
+    /// Construct controls with an explicit env value and injected runner (tests).
+    pub fn from_env_value(val: Option<&str>, runner: Box<dyn Runner>) -> Self {
+        Self::with_runner(runner, is_live_env_value(val))
+    }
+    /// Inject a runner (tests). `SystemRunner` is crate-private, so external
+    /// callers cannot bypass `MATCHA_CONTROLS=live`.
     pub fn with_runner(runner: Box<dyn Runner>, live: bool) -> Self {
         Self { runner, live, keyboard_device: None }
     }
@@ -301,20 +374,40 @@ impl Controls {
             return crate::probe::brightness()
                 .ok_or_else(|| ControlError::Unavailable("no backlight".into()));
         }
-        match self.run_ok("brightnessctl", &["-m", "info"]) {
-            Ok(out) => parse_brightnessctl_percent(&out.stdout),
-            // Read-only sysfs probe still works without brightnessctl.
-            Err(_) => crate::probe::brightness()
+        match self.run_ok("brightnessctl", &["-c", "backlight", "-m", "info"]) {
+            Ok(out) if parse_backlight_device(&out.stdout).is_some() => {
+                parse_brightnessctl_percent(&out.stdout)
+            }
+            // Read-only sysfs probe still works without brightnessctl (backlight class only).
+            _ => crate::probe::brightness()
                 .ok_or_else(|| ControlError::Unavailable("no backlight".into())),
         }
     }
     pub fn set_brightness(&mut self, v: f32) -> Result<Outcome> {
         // 5% floor mirrors the model: never black out the panel in use.
         let pct = format!("{}%", (clamp01(v).max(0.05) * 100.0).round() as u32);
-        self.apply(("brightnessctl", vec!["set", &pct]), None)
+        if !self.live {
+            return Ok(Outcome::dry(vec![
+                argv_string("brightnessctl", &["-c", "backlight", "set", &pct])
+            ]));
+        }
+        // Explicitly verify a backlight-class device exists so an LED-only
+        // machine never changes a keyboard/indicator LED as the display.
+        let list = self.run_ok("brightnessctl", &["-c", "backlight", "--list", "-m"])?;
+        if parse_backlight_device(&list.stdout).is_none() {
+            return Err(ControlError::Unavailable("no backlight device".into()));
+        }
+        self.apply(("brightnessctl", vec!["-c", "backlight", "set", &pct]), None)
     }
 
     // -------------------------------------------------------------- audio
+    pub fn muted(&mut self) -> Result<bool> {
+        if !self.live {
+            return Err(ControlError::Unavailable("dry-run".into()));
+        }
+        let mute = self.run_ok("pactl", &["get-sink-mute", "@DEFAULT_SINK@"])?;
+        parse_pactl_mute(&mute.stdout)
+    }
     pub fn volume(&mut self) -> Result<(f32, bool)> {
         if !self.live {
             return Err(ControlError::Unavailable("dry-run".into()));
@@ -326,13 +419,20 @@ impl Controls {
     pub fn set_volume(&mut self, v: f32) -> Result<Outcome> {
         let pct_u32 = (clamp01(v) * 100.0).round() as u32;
         let pct = format!("{pct_u32}%");
-        let out = self.apply(
-            ("pactl", vec!["set-sink-volume", "@DEFAULT_SINK@", &pct]), None)?;
-        if out.executed && pct_u32 > 0 {
-            // Raising volume unmutes (model rule, now also real).
-            let _ = self.run_ok("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "0"]);
+        let mut plan = vec![argv_string("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &pct])];
+        if pct_u32 > 0 {
+            plan.push(argv_string("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "0"]));
         }
-        Ok(out)
+        if !self.live {
+            return Ok(Outcome::dry(plan));
+        }
+        self.run_ok("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &pct])?;
+        if pct_u32 > 0 {
+            // Raising volume unmutes (model rule, now also real).
+            // Propagate failure so callers never claim audible volume while muted.
+            self.run_ok("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "0"])?;
+        }
+        Ok(Outcome::ran(plan))
     }
     pub fn set_muted(&mut self, muted: bool) -> Result<Outcome> {
         self.apply(("pactl", vec!["set-sink-mute", "@DEFAULT_SINK@",
@@ -342,13 +442,16 @@ impl Controls {
     // ------------------------------------------------------------- radios
     pub fn wifi(&mut self) -> Result<bool> {
         if !self.live {
-            return crate::probe::wifi_up()
+            return crate::probe::wifi_rfkill()
                 .ok_or_else(|| ControlError::Unavailable("no wireless".into()));
         }
         match self.run_ok("nmcli", &["radio", "wifi"]) {
             Ok(out) => parse_nmcli_radio(&out.stdout),
-            Err(_) => crate::probe::wifi_up()
-                .ok_or_else(|| ControlError::Unavailable("no wireless".into())),
+            Err(_) => match self.run_ok("rfkill", &["list", "wlan"]) {
+                Ok(out) => parse_rfkill_wlan_unblocked(&out.stdout),
+                Err(_) => crate::probe::wifi_rfkill()
+                    .ok_or_else(|| ControlError::Unavailable("no wireless".into())),
+            },
         }
     }
     pub fn set_wifi(&mut self, on: bool) -> Result<Outcome> {
@@ -368,13 +471,88 @@ impl Controls {
             ("bluetoothctl", vec!["power", if on { "on" } else { "off" }]),
             Some(("rfkill", vec![if on { "unblock" } else { "block" }, "bluetooth"])))
     }
+    /// Centralized airplane transition shared by daemon and UI local fallback.
+    /// - Enter: captures actual Wi-Fi/Bluetooth power (in live mode, falling
+    ///   back to `radios`), runs `rfkill block all`, or on rfkill failure runs
+    ///   `nmcli radio all off` AND `bluetoothctl`/rfkill Bluetooth off so the
+    ///   model never claims both off when only Wi-Fi was cut.
+    /// - Exit: restores only the remembered Wi-Fi/Bluetooth states (without
+    ///   unblocking unrelated devices) and propagates any restore failure.
+    pub fn transition_airplane(
+        &mut self,
+        on: bool,
+        radios: RadioState,
+    ) -> Result<AirplaneOutcome> {
+        if on {
+            let remembered = if self.live {
+                RadioState {
+                    wifi: self.wifi().unwrap_or(radios.wifi),
+                    bluetooth: self.bluetooth().unwrap_or(radios.bluetooth),
+                }
+            } else {
+                radios
+            };
+            if !self.live {
+                return Ok(AirplaneOutcome {
+                    outcome: Outcome::dry(vec!["rfkill block all".into()]),
+                    radios: remembered,
+                });
+            }
+            let mut plan = vec!["rfkill block all".to_string()];
+            if self.run_ok("rfkill", &["block", "all"]).is_ok() {
+                return Ok(AirplaneOutcome {
+                    outcome: Outcome::ran(plan),
+                    radios: remembered,
+                });
+            }
+            // Fallback: nmcli misses Bluetooth, so cut both explicitly.
+            plan.push("nmcli radio all off".to_string());
+            self.run_ok("nmcli", &["radio", "all", "off"])?;
+            let bt_out = self.set_bluetooth(false).map_err(|bt_err| {
+                ControlError::Failed(format!(
+                    "airplane fallback cut wifi via nmcli, but bluetooth off failed: {bt_err}"))
+            })?;
+            plan.extend(bt_out.plan);
+            Ok(AirplaneOutcome {
+                outcome: Outcome::ran(plan),
+                radios: remembered,
+            })
+        } else {
+            let wifi_out = self.set_wifi(radios.wifi);
+            let bt_out = self.set_bluetooth(radios.bluetooth);
+            if !self.live {
+                let mut plan = Vec::new();
+                if let Ok(w) = wifi_out { plan.extend(w.plan); }
+                if let Ok(b) = bt_out { plan.extend(b.plan); }
+                return Ok(AirplaneOutcome {
+                    outcome: Outcome::dry(plan),
+                    radios,
+                });
+            }
+            let mut plan = Vec::new();
+            let mut errs = Vec::new();
+            match wifi_out {
+                Ok(w) => plan.extend(w.plan),
+                Err(e) => errs.push(format!("wifi: {e}")),
+            }
+            match bt_out {
+                Ok(b) => plan.extend(b.plan),
+                Err(e) => errs.push(format!("bluetooth: {e}")),
+            }
+            if errs.is_empty() {
+                Ok(AirplaneOutcome {
+                    outcome: Outcome::ran(plan),
+                    radios,
+                })
+            } else {
+                Err(ControlError::Failed(format!(
+                    "airplane exit restore failed ({})", errs.join("; "))))
+            }
+        }
+    }
     pub fn set_airplane(&mut self, on: bool) -> Result<Outcome> {
-        // rfkill all cuts Wi-Fi + Bluetooth together (nmcli radio all
-        // misses Bluetooth); nmcli is the fallback where rfkill is absent.
-        // The daemon re-applies remembered radio states on exit.
-        self.apply(
-            ("rfkill", vec![if on { "block" } else { "unblock" }, "all"]),
-            Some(("nmcli", vec!["radio", "all", if on { "off" } else { "on" }])))
+        self.transition_airplane(on, RadioState { wifi: true, bluetooth: true })
+            .map(|a| a.outcome)
     }
 
     // ------------------------------------------------------- dark / focus
@@ -399,8 +577,9 @@ impl Controls {
     }
     pub fn set_dark(&mut self, on: bool) -> Result<Outcome> {
         let scheme = if on { "prefer-dark" } else { "default" };
-        let gtk = if on { "Adwaita-dark" } else { "Adwaita" };
         let plasma = if on { "BreezeDark" } else { "BreezeLight" };
+        // Do NOT force `gtk-theme`: it would overwrite custom user themes
+        // (GTK4/libadwaita and modern apps follow `color-scheme` / portal).
         let plan = vec![
             argv_string("gsettings", &["set", "org.gnome.desktop.interface",
                                        "color-scheme", scheme]),
@@ -409,38 +588,40 @@ impl Controls {
         if !self.live {
             return Ok(Outcome::dry(plan));
         }
-        // Apply to every toolkit present (GTK/portal + KDE); one success
-        // is enough, none present is an honest unavailable.
-        let mut applied = false;
+        // Apply to every toolkit present (GTK/portal + KDE) and report any
+        // partial failure explicitly instead of masking it.
         let mut ran = Vec::new();
-        let mut last_err = None;
+        let mut errs = Vec::new();
         if self.runner.which("gsettings") {
             match self.run_ok("gsettings", &["set", "org.gnome.desktop.interface",
                                              "color-scheme", scheme]) {
                 Ok(_) => {
-                    applied = true;
                     ran.push(argv_string("gsettings", &["set", "org.gnome.desktop.interface",
                                                         "color-scheme", scheme]));
-                    let _ = self.run_ok("gsettings",
-                        &["set", "org.gnome.desktop.interface", "gtk-theme", gtk]);
                 }
-                Err(e) => last_err = Some(e),
+                Err(e) => errs.push(format!("gsettings: {e}")),
             }
         }
         if self.runner.which("plasma-apply-colorscheme") {
             match self.run_ok("plasma-apply-colorscheme", &[plasma]) {
                 Ok(_) => {
-                    applied = true;
                     ran.push(argv_string("plasma-apply-colorscheme", &[plasma]));
                 }
-                Err(e) => last_err = Some(e),
+                Err(e) => errs.push(format!("plasma-apply-colorscheme: {e}")),
             }
         }
-        if applied {
-            Ok(Outcome::ran(ran))
+        if ran.is_empty() && errs.is_empty() {
+            Err(ControlError::Unavailable(
+                "no gsettings or plasma-apply-colorscheme".into()))
+        } else if !errs.is_empty() {
+            let prefix = if ran.is_empty() {
+                String::new()
+            } else {
+                format!("partial dark apply (succeeded: {}); ", ran.join(", "))
+            };
+            Err(ControlError::Failed(format!("{prefix}failed: {}", errs.join("; "))))
         } else {
-            Err(last_err.unwrap_or_else(|| ControlError::Unavailable(
-                "no gsettings or plasma-apply-colorscheme".into())))
+            Ok(Outcome::ran(ran))
         }
     }
 
@@ -448,6 +629,18 @@ impl Controls {
     /// to run; the outcome says so instead of faking a command.
     pub fn set_focus(&mut self, _on: bool) -> Result<Outcome> {
         Ok(Outcome { executed: true, plan: vec!["internal: notifications dnd".into()] })
+    }
+
+    /// Fresh read for live toggle direction (Wi-Fi, Bluetooth, Dark).
+    pub fn read_tile(&mut self, tile: Tile) -> Result<bool> {
+        match tile {
+            Tile::Wifi => self.wifi(),
+            Tile::Bluetooth => self.bluetooth(),
+            Tile::Dark => self.dark(),
+            Tile::Focus | Tile::Airplane => {
+                Err(ControlError::Unavailable("no hardware probe for tile".into()))
+            }
+        }
     }
 
     pub fn set_tile(&mut self, tile: Tile, on: bool) -> Result<Outcome> {
@@ -503,17 +696,30 @@ impl Controls {
         Ok((next, out))
     }
 
+    /// Returns `true` if a live `brightnessctl --list -m` succeeded and
+    /// confirmed no `*kbd*` LED exists.
+    pub fn keyboard_confirmed_absent(&self) -> bool {
+        matches!(self.keyboard_device, Some(None))
+    }
+
     // ----------------------------------------------------------- LocalSend
-    pub fn localsend_available(&mut self) -> bool {
+    /// Distinguishes confirmed available/absent from unknown (dry-run or
+    /// failed flatpak listing).
+    pub fn localsend_status(&mut self) -> Result<bool> {
         if self.runner.which("localsend") || self.runner.which("localsend_app") {
-            return true;
+            return Ok(true);
         }
-        // Flatpak install: read-only listing, live only (never in dry-run
-        // proof renders; which() above is a PATH stat, always safe).
-        self.live && self.runner.which("flatpak")
-            && self.run_ok("flatpak", &["list", "--app", "--columns=application"])
-                .is_ok_and(|out| out.stdout.lines()
-                    .any(|l| l.trim() == "org.localsend.localsend_app"))
+        if !self.live {
+            return Err(ControlError::Unavailable("dry-run".into()));
+        }
+        if !self.runner.which("flatpak") {
+            return Ok(false);
+        }
+        let out = self.run_ok("flatpak", &["list", "--app", "--columns=application"])?;
+        Ok(out.stdout.lines().any(|l| l.trim() == "org.localsend.localsend_app"))
+    }
+    pub fn localsend_available(&mut self) -> bool {
+        self.localsend_status().unwrap_or(false)
     }
     pub fn launch_localsend(&mut self) -> Result<Outcome> {
         for prog in ["localsend", "localsend_app"] {
@@ -543,6 +749,12 @@ impl Controls {
             Ok((v, m)) => (Some(v), Some(m)),
             Err(_) => (None, None),
         };
+        let keyboard = self.keyboard_backlight().ok();
+        let keyboard_absent = keyboard.is_none() && self.keyboard_confirmed_absent();
+        let (localsend_available, localsend_known) = match self.localsend_status() {
+            Ok(avail) => (avail, true),
+            Err(_) => (false, false),
+        };
         Snapshot {
             brightness: self.brightness().ok(),
             volume,
@@ -550,8 +762,10 @@ impl Controls {
             wifi: self.wifi().ok(),
             bluetooth: self.bluetooth().ok(),
             dark: self.dark().ok(),
-            keyboard: self.keyboard_backlight().ok(),
-            localsend_available: self.localsend_available(),
+            keyboard,
+            keyboard_absent,
+            localsend_available,
+            localsend_known,
         }
     }
 }
@@ -570,6 +784,44 @@ pub fn parse_brightnessctl_percent(text: &str) -> Result<f32> {
         }
     }
     Err(ControlError::Parse(format!("brightnessctl: {text:?}")))
+}
+
+/// First `backlight` class device from `brightnessctl -c backlight --list -m`.
+pub fn parse_backlight_device(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let fields: Vec<&str> = line.trim().split(',').collect();
+        (fields.len() >= 2 && fields[1] == "backlight")
+            .then(|| fields[0].to_string())
+    })
+}
+
+/// Parse `rfkill list wlan` (C locale): `Ok(true)` if at least one wlan
+/// block section exists and none are soft- or hard-blocked.
+pub fn parse_rfkill_wlan_unblocked(text: &str) -> Result<bool> {
+    let mut found = false;
+    let mut blocked = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Soft blocked:") {
+            found = true;
+            match rest.trim() {
+                "yes" => blocked = true,
+                "no" => {}
+                other => return Err(ControlError::Parse(format!("rfkill soft: {other:?}"))),
+            }
+        } else if let Some(rest) = t.strip_prefix("Hard blocked:") {
+            found = true;
+            match rest.trim() {
+                "yes" => blocked = true,
+                "no" => {}
+                other => return Err(ControlError::Parse(format!("rfkill hard: {other:?}"))),
+            }
+        }
+    }
+    if !found {
+        return Err(ControlError::Parse(format!("rfkill list wlan: {text:?}")));
+    }
+    Ok(!blocked)
 }
 
 /// First `kbd` LED device from `brightnessctl --list -m`, if any.
@@ -664,19 +916,114 @@ mod tests {
     }
 
     #[test]
+    fn live_gate_requires_exact_live_value() {
+        for bad in [None, Some(""), Some("0"), Some("1"), Some("true"),
+                    Some("LIVE"), Some(" live"), Some("live "), Some("junk")] {
+            let mock = MockRunner::new().available("localsend")
+                .on("brightnessctl -c backlight --list -m",
+                    "intel_backlight,backlight,720,72%,1000\n");
+            let mut c = Controls::from_env_value(bad, Box::new(mock.clone()));
+            assert!(!c.is_live(), "gate leaked for {bad:?}");
+            assert!(!c.set_brightness(0.5).unwrap().executed);
+            assert!(!c.set_volume(0.5).unwrap().executed);
+            assert!(!c.set_muted(true).unwrap().executed);
+            assert!(!c.set_wifi(false).unwrap().executed);
+            assert!(!c.set_bluetooth(false).unwrap().executed);
+            assert!(!c.set_dark(false).unwrap().executed);
+            assert!(!c.set_airplane(true).unwrap().executed);
+            assert!(!c.set_keyboard_backlight(0.5).unwrap().executed);
+            assert!(!c.launch_localsend().unwrap().executed);
+            assert!(mock.calls().is_empty(), "calls leaked for {bad:?}: {:?}", mock.calls());
+            assert!(mock.spawned().is_empty(), "spawn leaked for {bad:?}: {:?}", mock.spawned());
+        }
+        let mock = MockRunner::new().available("localsend");
+        let c = Controls::from_env_value(Some("live"), Box::new(mock));
+        assert!(c.is_live());
+    }
+
+    #[test]
+    fn build_command_sets_c_locale() {
+        let cmd = build_command("nmcli", &["radio", "wifi"]);
+        let has_lc_all_c = cmd.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new("LC_ALL") && v == Some(std::ffi::OsStr::new("C"))
+        });
+        assert!(has_lc_all_c, "parsed commands must run with LC_ALL=C");
+    }
+
+    #[test]
+    fn wait_timeout_bounds_descendant_holding_stdout() {
+        // Read-only test process: parent exits immediately while a short-lived
+        // descendant inherits stdout. Pipe draining must time out cleanly.
+        let child = Command::new("sh")
+            .args(["-c", "(sleep 1) & exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let err = wait_timeout_with(child, "sh", Duration::from_millis(150)).unwrap_err();
+        assert!(start.elapsed() < Duration::from_millis(750),
+                "pipe drain exceeded bound: {:?}", start.elapsed());
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[test]
     fn sliders_run_exact_argv_and_clamp() {
-        let mock = MockRunner::new();
+        let mock = MockRunner::new()
+            .on("brightnessctl -c backlight --list -m",
+                "intel_backlight,backlight,720,72%,1000\n");
         let mut c = live(mock.clone());
         assert!(c.set_brightness(0.0).unwrap().executed);
         assert!(c.set_brightness(0.72).unwrap().executed);
-        assert!(c.set_volume(0.4).unwrap().executed);
+        let vol_out = c.set_volume(0.4).unwrap();
+        assert!(vol_out.executed);
+        assert_eq!(vol_out.plan, [
+            "pactl set-sink-volume @DEFAULT_SINK@ 40%",
+            "pactl set-sink-mute @DEFAULT_SINK@ 0",
+        ]);
         assert!(c.set_muted(true).unwrap().executed);
         assert_eq!(mock.calls(), [
-            "brightnessctl set 5%", // floor, never black
-            "brightnessctl set 72%",
+            "brightnessctl -c backlight --list -m",
+            "brightnessctl -c backlight set 5%", // floor, never black
+            "brightnessctl -c backlight --list -m",
+            "brightnessctl -c backlight set 72%",
             "pactl set-sink-volume @DEFAULT_SINK@ 40%",
             "pactl set-sink-mute @DEFAULT_SINK@ 0", // raise unmutes
             "pactl set-sink-mute @DEFAULT_SINK@ 1",
+        ]);
+    }
+
+    #[test]
+    fn display_brightness_rejects_led_only_machine() {
+        let mock = MockRunner::new()
+            .on("brightnessctl -c backlight --list -m",
+                "tpacpi::kbd_backlight,leds,1,50%,2\n")
+            .on("brightnessctl -c backlight -m info",
+                "tpacpi::kbd_backlight,leds,1,50%,2\n");
+        let mut c = live(mock.clone());
+        assert!(matches!(c.set_brightness(0.5), Err(ControlError::Unavailable(_))));
+        assert!(mock.calls().iter().all(|call| !call.contains(" set ")),
+                "must never invoke set on LED-only machine: {:?}", mock.calls());
+        // Empty listing also returns Unavailable with zero set calls.
+        let mock = MockRunner::new()
+            .on("brightnessctl -c backlight --list -m", "");
+        let mut c = live(mock.clone());
+        assert!(matches!(c.set_brightness(0.5), Err(ControlError::Unavailable(_))));
+        assert!(mock.calls().iter().all(|call| !call.contains(" set ")));
+    }
+
+    #[test]
+    fn volume_unmute_failure_propagates() {
+        let mock = MockRunner::new()
+            .on_fail("pactl set-sink-mute @DEFAULT_SINK@ 0", "access denied");
+        let mut c = live(mock.clone());
+        let err = c.set_volume(0.4).unwrap_err();
+        assert!(matches!(err, ControlError::Failed(_)));
+        assert!(err.to_string().contains("access denied"), "{err}");
+        assert_eq!(mock.calls(), [
+            "pactl set-sink-volume @DEFAULT_SINK@ 40%",
+            "pactl set-sink-mute @DEFAULT_SINK@ 0",
         ]);
     }
 
@@ -692,6 +1039,7 @@ mod tests {
         assert_eq!(mock.calls(), [
             "nmcli radio wifi off", "rfkill block wlan",
             "bluetoothctl power on", "rfkill unblock bluetooth",
+            "nmcli radio wifi", "bluetoothctl show", // capture pre-airplane state
             "rfkill block all", // airplane cuts every radio
         ]);
     }
@@ -707,6 +1055,78 @@ mod tests {
     }
 
     #[test]
+    fn airplane_transition_captures_restores_and_propagates_errors() {
+        // Enter captures live hardware (wifi off, bt on) opposite caller default.
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "disabled\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: yes\n");
+        let mut c = live(mock.clone());
+        let enter = c.transition_airplane(true, RadioState { wifi: true, bluetooth: false }).unwrap();
+        assert_eq!(enter.radios, RadioState { wifi: false, bluetooth: true });
+        assert!(enter.outcome.executed);
+        assert!(mock.calls().contains(&"rfkill block all".to_string()));
+
+        // Exit restores only remembered radios (no rfkill unblock all).
+        let mock = MockRunner::new();
+        let mut c = live(mock.clone());
+        let exit = c.transition_airplane(false, enter.radios).unwrap();
+        assert!(exit.outcome.executed);
+        assert_eq!(mock.calls(), [
+            "nmcli radio wifi off",
+            "bluetoothctl power on",
+        ]);
+
+        // Fallback on rfkill failure must also cut Bluetooth; bt fail errors.
+        let mock = MockRunner::new()
+            .on_fail("rfkill block all", "rfkill missing")
+            .on_fail("bluetoothctl power off", "bt down")
+            .on_fail("rfkill block bluetooth", "no rfkill");
+        let mut c = live(mock);
+        let err = c.transition_airplane(true, RadioState { wifi: true, bluetooth: true }).unwrap_err();
+        assert!(err.to_string().contains("bluetooth"), "{err}");
+
+        // Exit restore failure propagates error instead of silent ignore.
+        let mock = MockRunner::new()
+            .on_fail("bluetoothctl power on", "blocked")
+            .on_fail("rfkill unblock bluetooth", "denied");
+        let mut c = live(mock);
+        let err = c.transition_airplane(false, RadioState { wifi: true, bluetooth: true }).unwrap_err();
+        assert!(err.to_string().contains("bluetooth"), "{err}");
+    }
+
+    #[test]
+    fn wifi_fallback_uses_rfkill_not_operstate() {
+        // Enabled-but-disconnected wlan via rfkill reads Ok(true).
+        let mock = MockRunner::new()
+            .on_fail("nmcli radio wifi", "NetworkManager not running")
+            .on("rfkill list wlan",
+                "0: phy0: Wireless LAN\n\tSoft blocked: no\n\tHard blocked: no\n");
+        let mut c = live(mock);
+        assert_eq!(c.wifi().unwrap(), true);
+
+        // Soft-blocked reads Ok(false).
+        let mock = MockRunner::new()
+            .on_fail("nmcli radio wifi", "NetworkManager not running")
+            .on("rfkill list wlan",
+                "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n");
+        let mut c = live(mock);
+        assert_eq!(c.wifi().unwrap(), false);
+
+        // Localized / malformed nmcli stays Parse error (unknown), does not fake.
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "activado\n");
+        let mut c = live(mock);
+        assert!(matches!(c.wifi(), Err(ControlError::Parse(_))));
+
+        // Malformed rfkill output stays Parse error.
+        let mock = MockRunner::new()
+            .on_fail("nmcli radio wifi", "missing")
+            .on("rfkill list wlan", "garbage\n");
+        let mut c = live(mock);
+        assert!(matches!(c.wifi(), Err(ControlError::Parse(_))));
+    }
+
+    #[test]
     fn dark_applies_to_present_toolkits() {
         let mock = MockRunner::new().available("gsettings")
             .available("plasma-apply-colorscheme");
@@ -715,12 +1135,17 @@ mod tests {
         c.set_dark(false).unwrap();
         assert_eq!(mock.calls(), [
             "gsettings set org.gnome.desktop.interface color-scheme prefer-dark",
-            "gsettings set org.gnome.desktop.interface gtk-theme Adwaita-dark",
             "plasma-apply-colorscheme BreezeDark",
             "gsettings set org.gnome.desktop.interface color-scheme default",
-            "gsettings set org.gnome.desktop.interface gtk-theme Adwaita",
             "plasma-apply-colorscheme BreezeLight",
         ]);
+        // Partial failure reports which toolkit failed instead of masking it.
+        let mock = MockRunner::new().available("gsettings")
+            .on_fail("plasma-apply-colorscheme BreezeDark", "no plasma session");
+        let mut c = live(mock);
+        let err = c.set_dark(true).unwrap_err();
+        assert!(err.to_string().contains("partial"), "{err}");
+        assert!(err.to_string().contains("plasma-apply-colorscheme"), "{err}");
         // Neither toolkit present: honest unavailable.
         let mut c = live(MockRunner::new());
         assert!(matches!(c.set_dark(true),
@@ -796,7 +1221,7 @@ mod tests {
     #[test]
     fn snapshot_is_best_effort_per_control() {
         let mock = MockRunner::new().available("localsend")
-            .on("brightnessctl -m info", "intel_backlight,backlight,720,72%,1000\n")
+            .on("brightnessctl -c backlight -m info", "intel_backlight,backlight,720,72%,1000\n")
             .on("pactl get-sink-volume @DEFAULT_SINK@",
                 "Volume: front-left: 1 / 40% / -1 dB\n")
             .on("pactl get-sink-mute @DEFAULT_SINK@", "Mute: no\n")
@@ -817,7 +1242,28 @@ mod tests {
         assert_eq!(s.bluetooth, None, "failed probe is unknown, not off");
         assert_eq!(s.dark, Some(true));
         assert_eq!(s.keyboard, Some(0.5));
+        assert!(!s.keyboard_absent);
         assert!(s.localsend_available);
+        assert!(s.localsend_known);
+
+        // Confirmed absent keyboard vs failed flatpak listing (unknown).
+        let mock = MockRunner::new()
+            .on("brightnessctl --list -m", "intel_backlight,backlight,720,72%,1000\n")
+            .on_fail("flatpak list --app --columns=application", "dbus error");
+        let mut c = live(mock);
+        let s = c.snapshot();
+        assert_eq!(s.keyboard, None);
+        assert!(s.keyboard_absent);
+        assert!(!s.localsend_available);
+        assert!(!s.localsend_known);
+
+        // Failed keyboard listing is unknown, NOT confirmed absent.
+        let mock = MockRunner::new()
+            .on_fail("brightnessctl --list -m", "temporary error");
+        let mut c = live(mock);
+        let s = c.snapshot();
+        assert_eq!(s.keyboard, None);
+        assert!(!s.keyboard_absent);
     }
 
     #[test]

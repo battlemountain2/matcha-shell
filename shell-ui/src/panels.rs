@@ -20,7 +20,7 @@ use matcha_settings_ui::wallpaper::{self, Picker, Rgb};
 use matcha_shell_ui::WindowInfo;
 use matcha_theme::DARK;
 use std::path::PathBuf;
-use surfaces_core::control_center::{layout, slider_fill, ControlCenter, Tile};
+use surfaces_core::control_center::{layout, slider_fill, ControlCenter, KeyboardState, Tile};
 
 fn primary() -> Color { Color::from_rgba(DARK.text_primary) }
 fn secondary() -> Color { Color::from_rgba(DARK.text_secondary) }
@@ -164,10 +164,12 @@ pub fn control_center(cc: &ControlCenter, solid: bool) -> Surface {
     // Keyboard + LocalSend pills, same grammar as tiles. Subtitles
     // are real state: backlight level / hardware absence, LocalSend
     // installed or not.
-    let keyboard_sub = match cc.keyboard_backlight {
-        Some(v) if v > 0.0 => format!("Backlight {}%", (v * 100.0).round() as i32),
-        Some(_) => "Backlight off".to_string(),
-        None => "No backlight".to_string(),
+    let keyboard_sub = match (cc.keyboard_state, cc.keyboard_backlight) {
+        (KeyboardState::Known, Some(v)) if v > 0.0 =>
+            format!("Backlight {}%", (v * 100.0).round() as i32),
+        (KeyboardState::Known, Some(_)) => "Backlight off".to_string(),
+        (KeyboardState::Absent, _) => "No backlight".to_string(),
+        (KeyboardState::Unknown, _) | (KeyboardState::Known, None) => "Unknown".to_string(),
     };
     let localsend_sub = if cc.localsend_available {
         "Share nearby"
