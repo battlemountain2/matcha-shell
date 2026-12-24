@@ -14,6 +14,10 @@ matcha-theme = { path = "../crates/matcha-theme" }
 smithay-client-toolkit = "0.20"
 libc = "0.2"
 wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+surfaces-core = { path = "../surfaces-core" }
+matcha-settings-ui = { path = "../settings-ui" }
+matcha-launcher-extras = { path = "../launcher-extras" }
 
 [profile.dev]
 debug = 0

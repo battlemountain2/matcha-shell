@@ -1,18 +1,35 @@
+//! Daemon state: one exclusive panel, dock, clipboard, notifications,
+//! control-center tiles, wallpaper picker, revision counter.
+//!
+//! Panel exclusivity is structural: `panel` holds at most one name, so
+//! opening any surface closes the rest (launcher/clipboard included).
+//! Every mutation bumps `revision`; subscribers (shell-ui) wait on it
+//! instead of polling `status`. Named visibility in `status_fields`
+//! is the contract shell-ui renders from.
+
 use crate::error;
-const PANELS: [&str; 5] = ["launcher", "clipboard", "control-center", "notifications", "wallpaper"];
-const VIS: &str = "toggle|show|hide";
+use matcha_settings_ui::{registry, wallpaper, Picker};
+use surfaces_core::control_center::{ControlCenter, Tile};
+use surfaces_core::notifications::{Action, NotificationCenter};
+
+/// Mutually exclusive panel group. Dock/menu bar are chrome, not panels.
+pub const PANELS: [&str; 9] = [
+    "launcher", "clipboard", "control-center", "notifications",
+    "wallpaper", "app-grid", "settings", "overview", "lock",
+];
+const VIS: &str = "toggle|show|hide|status";
 pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("ping", "", "Check connectivity", ""),
-    ("status", "", "Show daemon counts", ""),
+    ("status", "", "Show daemon state and revision", ""),
     ("help", "", "List commands", ""),
     ("commands", "list", "List actions", "Mod+K"),
     ("launcher", VIS, "Control launcher", "Mod+Space"),
-    ("clipboard", "toggle|show|hide|list [OFFSET] [LIMIT]|add TEXT|pin ID|unpin ID|remove ID|clear", "Manage history", "Super/Mod+V"),
-    ("control-center", VIS, "Control settings panel", ""),
-    ("notifications", "toggle|show|hide|clear|post TEXT", "Manage notifications", ""),
-    ("wallpaper", "toggle|show|hide|next", "Control wallpaper", ""),
+    ("clipboard", "toggle|show|hide|status|list [OFFSET] [LIMIT]|add TEXT|pin ID|unpin ID|remove ID|clear", "Manage history", "Super/Mod+V"),
+    ("control-center", "toggle|show|hide|status|tile TILE on|off|toggle", "Control settings panel", ""),
+    ("notifications", "toggle|show|hide|status|clear|post TEXT|list [LIMIT]|dismiss ID|dnd on|off|toggle", "Manage notifications", ""),
+    ("wallpaper", "toggle|show|hide|status|next|set ID_OR_PATH|list|tint", "Control wallpaper", ""),
     ("dock", VIS, "Control dock", ""),
-    ("lock", "", "Delegate lock", ""),
+    ("lock", "[toggle|show|hide|status]", "Delegate lock (no unlock verb, ever)", ""),
     ("files", "open", "Delegate Files", "Mod+E"),
     ("calculator", "query EXPR", "Calculate expression", ""),
     ("translate", "en-es|es-en TEXT", "Translate offline (stub)", ""),
@@ -22,18 +39,35 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("dock-toggle", "", "Toggle dock", ""),
     ("dock-show", "", "Show dock", ""),
     ("dock-hide", "", "Hide dock", ""),
-    ("wallpaper-next", "", "Advance wallpaper", "")
+    ("wallpaper-next", "", "Advance wallpaper", ""),
+    ("settings", "toggle|show|hide|status|open [PAGE]|search QUERY", "Open Settings", ""),
+    ("app-grid", VIS, "App grid from the dock launcher button", ""),
+    ("overview", "toggle|show|hide|status|workspace N", "Workspace overview (Umbriel)", ""),
+    ("subscribe", "[SINCE_REVISION]", "Stream status events on revision change", ""),
 ];
+
 pub struct State {
-    panels: [bool; 5],
+    panel: Option<&'static str>,
     dock: bool,
-    notifications: u64,
-    wallpaper: u64,
+    revision: u64,
+    cc: ControlCenter,
+    nc: NotificationCenter,
+    picker: Picker,
+    wallpaper_path: Option<String>,
+    wallpaper_counter: u64,
+    workspace: u32,
     serial: u64,
     history: Vec<Entry>,
 }
 impl Default for State {
-    fn default() -> Self { Self { panels: [false; 5], dock: true, notifications: 0, wallpaper: 0, serial: 0, history: Vec::new() } }
+    fn default() -> Self {
+        Self {
+            panel: None, dock: true, revision: 0,
+            cc: ControlCenter::default(), nc: NotificationCenter::new(),
+            picker: Picker::default(), wallpaper_path: None,
+            wallpaper_counter: 0, workspace: 1, serial: 0, history: Vec::new(),
+        }
+    }
 }
 
 struct Entry {
@@ -56,10 +90,75 @@ fn increment(n: &mut u64) -> Result<u64, Failure> {
 }
 
 fn number(s: &str) -> Option<u64> {
-    s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok()).flatten()
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok()).flatten()
+}
+
+fn text_ok(s: &str, max: usize) -> bool {
+    !s.trim().is_empty() && s.len() <= max && !s.chars().any(|c| c.is_control())
+}
+
+fn tile_named(name: &str) -> Option<Tile> {
+    match name {
+        "wifi" | "wi-fi" => Some(Tile::Wifi),
+        "bluetooth" => Some(Tile::Bluetooth),
+        "focus" | "dnd" => Some(Tile::Focus),
+        "dark" => Some(Tile::Dark),
+        "airplane" => Some(Tile::Airplane),
+        _ => None,
+    }
+}
+fn tile_name(tile: Tile) -> &'static str {
+    match tile {
+        Tile::Wifi => "wifi",
+        Tile::Bluetooth => "bluetooth",
+        Tile::Focus => "focus",
+        Tile::Dark => "dark",
+        Tile::Airplane => "airplane",
+    }
 }
 
 impl State {
+    pub fn revision(&self) -> u64 { self.revision }
+    fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
+
+    fn panel_visible(&self, name: &str) -> bool { self.panel == Some(name) }
+
+    /// Named visibility + counts. This exact field set is what
+    /// `status`, the subscribe snapshot, and every subscribe event carry.
+    pub fn status_fields(&self) -> Vec<String> {
+        let vis = |name: &str| self.panel_visible(name) as u8;
+        vec![
+            "protocol=1".into(),
+            format!("revision={}", self.revision),
+            format!("panel={}", self.panel.unwrap_or("none")),
+            format!("panels={}", self.panel.is_some() as u8),
+            format!("launcher={}", vis("launcher")),
+            format!("clipboard_panel={}", vis("clipboard")),
+            format!("control_center={}", vis("control-center")),
+            format!("notifications_panel={}", vis("notifications")),
+            format!("wallpaper_panel={}", vis("wallpaper")),
+            format!("app_grid={}", vis("app-grid")),
+            format!("settings_panel={}", vis("settings")),
+            format!("overview={}", vis("overview")),
+            format!("lock_panel={}", vis("lock")),
+            format!("dock={}", self.dock as u8),
+            format!("clipboard={}", self.history.len()),
+            format!("notifications={}", self.nc.count()),
+            format!("dnd={}", self.nc.do_not_disturb as u8),
+            format!("wallpaper={}", self.wallpaper_counter),
+            format!("wallpaper_current={}",
+                    self.wallpaper_path.as_deref().unwrap_or(self.picker.applied)),
+            format!("accent={}", self.picker.palette().accent.hex()),
+            format!("workspace={}", self.workspace),
+            format!("tile_wifi={}", self.cc.is_on(Tile::Wifi) as u8),
+            format!("tile_bluetooth={}", self.cc.is_on(Tile::Bluetooth) as u8),
+            format!("tile_focus={}", self.cc.is_on(Tile::Focus) as u8),
+            format!("tile_dark={}", self.cc.is_on(Tile::Dark) as u8),
+            format!("tile_airplane={}", self.cc.is_on(Tile::Airplane) as u8),
+        ]
+    }
+
     pub fn request(&mut self, fields: &[String]) -> Vec<String> {
         let id = fields.get(1).and_then(|s| number(s)).map(|n| n.to_string());
         let Some(id) = id else {
@@ -82,61 +181,227 @@ impl State {
         }
     }
 
+    /// Set the exclusive panel. Returns the resulting visibility word.
+    fn set_panel(&mut self, name: &'static str, action: &str) -> &'static str {
+        let want = match action {
+            "toggle" => !self.panel_visible(name),
+            "show" => true,
+            _ => false,
+        };
+        let next = if want { Some(name) } else { None };
+        if next != self.panel {
+            self.panel = next;
+            self.bump();
+        }
+        if want { "shown" } else { "hidden" }
+    }
+
+    fn sync_focus_dnd(&mut self) {
+        // Focus tile and notification DND are one switch (surfaces-core).
+        self.nc.set_do_not_disturb(self.cc.focus);
+    }
+
     fn run(&mut self, args: &[&str]) -> Reply {
         match args {
             ["ping"] => one("pong"),
-            ["status"] => Ok(vec![
-                "protocol=1".into(),
-                format!("panels={}", self.panels.iter().filter(|&&v| v).count()),
-                format!("launcher={}", self.panels[0] as u8),
-                format!("clipboard_panel={}", self.panels[1] as u8),
-                format!("control_center={}", self.panels[2] as u8),
-                format!("dock={}", self.dock as u8),
-                format!("clipboard={}", self.history.len()),
-                format!("notifications={}", self.notifications),
-                format!("wallpaper={}", self.wallpaper),
-            ]),
-            ["help"] | ["commands", "list"] => Ok(COMMANDS.iter().map(|(v, u, d, k)|format!("{v}\t{u}\t{d}\t{k}")).collect()),
-            ["panel-toggle" | "panel-hide" | "panel-show", panel] if PANELS.contains(panel) => self.run(&[panel, &args[0][6..]]),
-            ["dock-toggle" | "dock-hide" | "dock-show"] => self.run(&["dock", &args[0][5..]]),
-            [name, action @ ("toggle" | "show" | "hide")] if *name == "dock" || PANELS.contains(name) => {
-                let visible = if *name == "dock" {
-                    &mut self.dock
-                } else {
-                    &mut self.panels[PANELS.iter().position(|s| s == name).ok_or(BAD)?]
-                };
-                *visible = match *action {
-                    "toggle" => !*visible,
-                    "show" => true,
-                    _ => false
-                };
-                one(if *visible {
-                    "shown"
-                } else {
-                    "hidden"
-                })
+            ["status"] | ["subscribe"] => Ok(self.status_fields()),
+            ["subscribe", since] => {
+                number(since).ok_or(BAD)?;
+                Ok(self.status_fields())
             }
-            ["wallpaper", "next"] | ["wallpaper-next"] => one(increment(&mut self.wallpaper)?),
-            ["notifications", "post", text] if !text.is_empty() => one(increment(&mut self.notifications)?),
+            ["help"] | ["commands", "list"] => Ok(COMMANDS.iter()
+                .map(|(v, u, d, k)| format!("{v}\t{u}\t{d}\t{k}")).collect()),
+            ["panel-toggle" | "panel-hide" | "panel-show", panel] => {
+                let name = PANELS.iter().copied().find(|p| p == panel).ok_or(BAD)?;
+                one(self.set_panel(name, &args[0][6..]))
+            }
+            ["dock-toggle" | "dock-hide" | "dock-show"] => self.run(&["dock", &args[0][5..]]),
+            ["lock", "status"] => one(if self.panel_visible("lock") {
+                "locked"
+            } else {
+                "unlocked"
+            }),
+            [name, "status"] if *name == "dock" || PANELS.contains(name) => {
+                let shown = if *name == "dock" { self.dock } else { self.panel_visible(name) };
+                one(if shown { "shown" } else { "hidden" })
+            }
+            ["dock", action @ ("toggle" | "show" | "hide")] => {
+                let want = match *action {
+                    "toggle" => !self.dock,
+                    "show" => true,
+                    _ => false,
+                };
+                if want != self.dock {
+                    self.dock = want;
+                    self.bump();
+                }
+                one(if want { "shown" } else { "hidden" })
+            }
+            [name, action @ ("toggle" | "show" | "hide")] if PANELS.contains(name) => {
+                let name = PANELS.iter().copied().find(|p| p == name).unwrap();
+                one(self.set_panel(name, action))
+            }
+            ["control-center", "tile", tile, action @ ("on" | "off" | "toggle")] => {
+                let tile = tile_named(tile).ok_or(("E_NOT_FOUND", "unknown tile"))?;
+                let want = match *action {
+                    "on" => true,
+                    "off" => false,
+                    _ => !self.cc.is_on(tile),
+                };
+                if want != self.cc.is_on(tile) && self.cc.tile_enabled(tile) {
+                    self.cc.toggle(tile);
+                    self.sync_focus_dnd();
+                    self.bump();
+                }
+                Ok(vec![
+                    format!("tile={}", tile_name(tile)),
+                    format!("state={}", if self.cc.is_on(tile) { "on" } else { "off" }),
+                ])
+            }
+            ["notifications", "post", text] if text_ok(text, 512) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64).unwrap_or(0);
+                self.nc.post("Matcha", text, "", now, vec![]);
+                self.bump();
+                one(self.nc.count())
+            }
+            ["notifications", "list"] => self.run(&["notifications", "list", "20"]),
+            ["notifications", "list", limit] => {
+                let limit = number(limit).ok_or(BAD)? as usize;
+                if limit == 0 || limit > 50 { return Err(BAD); }
+                Ok(self.nc.items().iter().take(limit)
+                    .map(|n| format!("{} {} {}", n.id, n.app, n.title)).collect())
+            }
+            ["notifications", "dismiss", id] => {
+                let id = number(id).ok_or(BAD)?;
+                self.nc.act(id, &Action::Dismiss).ok_or(MISSING)?;
+                self.bump();
+                one(id)
+            }
+            ["notifications", "dnd", action @ ("on" | "off" | "toggle")] => {
+                let want = match *action {
+                    "on" => true,
+                    "off" => false,
+                    _ => !self.nc.do_not_disturb,
+                };
+                if want != self.nc.do_not_disturb {
+                    self.cc.focus = want;
+                    self.sync_focus_dnd();
+                    self.bump();
+                }
+                one(format!("dnd={}", if want { "on" } else { "off" }))
+            }
             ["notifications", "clear"] => {
-                self.notifications = 0;
+                if self.nc.count() > 0 {
+                    self.nc.clear_all();
+                    self.bump();
+                }
                 one(0)
             }
-            ["lock"] | ["files", "open"] => Ok(vec![format!("delegated=matcha-{}", args[0]), "executed=false".into()]),
-            ["calculator", "query", expr] => one(crate::calc::query(expr).ok_or(("E_CALC", "invalid calculation"))?),
-            ["translate", dir @ ("en-es" | "es-en"), text] if !text.trim().is_empty() => Ok(vec![translate(dir, text), "stub=true".into()]),
+            ["wallpaper", "next"] | ["wallpaper-next"] => {
+                let ids: Vec<&str> = wallpaper::WALLPAPERS.iter().map(|w| w.id).collect();
+                let cur = ids.iter().position(|id| *id == self.picker.applied).unwrap_or(0);
+                let next = ids[(cur + 1) % ids.len()];
+                self.picker.select(next);
+                self.picker.apply();
+                self.wallpaper_path = None;
+                let n = increment(&mut self.wallpaper_counter)?;
+                self.bump();
+                one(n)
+            }
+            ["wallpaper", "set", target] if text_ok(target, 1024) => {
+                if let Some(w) = wallpaper::wallpaper(target) {
+                    self.picker.select(w.id);
+                    let plan = self.picker.apply();
+                    self.wallpaper_path = None;
+                    self.bump();
+                    let _ = plan; // shell tint first; templates are shell-side
+                    Ok(vec![
+                        format!("wallpaper={}", w.id),
+                        format!("accent={}", self.picker.palette().accent.hex()),
+                    ])
+                } else if std::path::Path::new(target).is_file() {
+                    self.wallpaper_path = Some(target.to_string());
+                    self.bump();
+                    Ok(vec![
+                        format!("wallpaper={target}"),
+                        format!("accent={}", self.picker.palette().accent.hex()),
+                    ])
+                } else {
+                    Err(("E_NOT_FOUND", "unknown wallpaper id or missing file"))
+                }
+            }
+            ["wallpaper", "list"] => Ok(wallpaper::WALLPAPERS.iter()
+                .map(|w| format!("{} {}", w.id, w.name)).collect()),
+            ["wallpaper", "tint"] => Ok(vec![
+                format!("accent={}", self.picker.palette().accent.hex()),
+                format!("wallpaper={}",
+                        self.wallpaper_path.as_deref().unwrap_or(self.picker.applied)),
+            ]),
+            ["settings", "open"] => self.run(&["settings", "open", "appearance"]),
+            ["settings", "open", page] => {
+                if !text_ok(page, 64) { return Err(BAD); }
+                let page = registry::page(page)
+                    .ok_or(("E_NOT_FOUND", "unknown settings page"))?;
+                self.set_panel("settings", "show");
+                Ok(vec![
+                    "delegated=matcha-settings".into(),
+                    "executed=false".into(),
+                    format!("page={}", page.id),
+                ])
+            }
+            ["settings", "search", query] if text_ok(query, 128) => {
+                self.set_panel("settings", "show");
+                Ok(vec![
+                    "delegated=matcha-settings".into(),
+                    "executed=false".into(),
+                    format!("query={query}"),
+                ])
+            }
+            ["overview", "workspace", n] => {
+                let n = number(n).ok_or(BAD)?;
+                if n == 0 || n > 9 { return Err(BAD); }
+                if n as u32 != self.workspace {
+                    self.workspace = n as u32;
+                    self.bump();
+                }
+                Ok(vec![
+                    format!("workspace={n}"),
+                    "delegated=umbriel".into(),
+                    "executed=false".into(),
+                ])
+            }
+            ["lock"] => {
+                // Delegation record + panel state for the shell's lock
+                // surface. The daemon executes nothing and there is
+                // deliberately no unlock verb.
+                self.set_panel("lock", "show");
+                Ok(vec!["delegated=matcha-lock".into(), "executed=false".into()])
+            }
+            ["files", "open"] => Ok(vec![
+                "delegated=matcha-files".into(), "executed=false".into()]),
+            ["calculator", "query", expr] if text_ok(expr, 256) => {
+                one(crate::calc::query(expr).ok_or(("E_CALC", "invalid calculation"))?)
+            }
+            ["translate", dir @ ("en-es" | "es-en"), text] if text_ok(text, 512) => {
+                Ok(vec![translate(dir, text), "stub=true".into()])
+            }
             ["clipboard", "list"] => self.run(&["clipboard", "list", "0", "20"]),
             ["clipboard", "list", offset] => self.run(&["clipboard", "list", offset, "20"]),
             ["clipboard", "list", offset, limit] => {
-                let (offset, limit) = (number(offset).ok_or(BAD)? as usize, number(limit).ok_or(BAD)? as usize);
+                let (offset, limit) = (number(offset).ok_or(BAD)? as usize,
+                                       number(limit).ok_or(BAD)? as usize);
                 if limit == 0 || limit > 100 { return Err(BAD); }
                 Ok(self.history.iter().skip(offset).take(limit).map(|e| {
-                let label = if e.pinned { "pinned" } else { "unpinned" };
-                format!("{} {} {}", e.id, label, e.text)
+                    let label = if e.pinned { "pinned" } else { "unpinned" };
+                    format!("{} {} {}", e.id, label, e.text)
                 }).collect())
             }
             ["clipboard", "clear"] => {
+                let before = self.history.len();
                 self.history.retain(|e| e.pinned);
+                if self.history.len() != before { self.bump(); }
                 one(self.history.len())
             }
             ["clipboard", "add", text] if !text.is_empty() && text.len() <= 8192 => {
@@ -144,15 +409,19 @@ impl State {
                     self.history.remove(i)
                 } else {
                     if self.history.len() == 100 {
-                        let i = self.history.iter().rposition(|e| !e.pinned).ok_or(("E_BAD_ARGS", "all entries pinned"))?;
+                        let i = self.history.iter().rposition(|e| !e.pinned)
+                            .ok_or(("E_BAD_ARGS", "all entries pinned"))?;
                         self.history.remove(i);
                     }
                     Entry {
-                        id: increment(&mut self.serial)?, pinned: false, text: text.to_string()
+                        id: increment(&mut self.serial)?,
+                        pinned: false,
+                        text: text.to_string(),
                     }
                 };
                 let id = entry.id;
                 self.history.insert(0, entry);
+                self.bump();
                 one(id)
             }
             ["clipboard", action @ ("pin" | "unpin" | "remove"), s] => {
@@ -163,6 +432,7 @@ impl State {
                 } else {
                     self.history[i].pinned = *action == "pin";
                 }
+                self.bump();
                 one(id)
             }
             [verb, ..] if COMMANDS.iter().any(|c| c.0 == *verb) => Err(BAD),

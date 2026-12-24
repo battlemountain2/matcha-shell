@@ -1,13 +1,24 @@
 //! Matcha Shell layer-shell UI process.
-//! Surfaces: matcha-bar (clear, exclusive 32), matcha-dock (frosted 0.88,
-//! magnification 1.4, smart auto-hide trigger), matcha-launcher and
-//! matcha-clipboard (exclusive keyboard, created on show).
+//! Chrome: matcha-bar (clear, exclusive 32), matcha-dock (frosted 0.88,
+//! magnification 1.4, smart auto-hide trigger).
+//! Panels (mutually exclusive, daemon-owned): matcha-launcher,
+//! matcha-clipboard, matcha-control-center, matcha-notifications,
+//! matcha-settings, matcha-wallpaper, matcha-lock, matcha-app-grid,
+//! matcha-overview. Each is an Overlay layer surface created on show
+//! and destroyed on hide, exclusive keyboard, anchored to all edges
+//! as a transparent catcher so outside-click dismisses; only the
+//! visible panel rect is drawn/blurred.
 //! Presentation is wgpu swapchain directly on each layer surface
 //! (transparent clear, frame-callback paced, dirty-only), replacing
 //! the wl_shm CPU raster that lagged in the nested test. wl_shm stays
 //! as a logged fallback only if no wgpu adapter/surface is available.
-//! Daemon owns panel state: Umbriel binds call `matcha-shell msg ...`,
-//! this process polls daemon status and shows/hides to match.
+//! Daemon owns panel state: Umbriel binds call `matcha-shell msg ...`;
+//! this process subscribes to daemon revision events (no polling)
+//! and shows/hides to match. Running windows come from
+//! foreign-toplevel protocols when the compositor offers them
+//! (wlr stateful first, ext list second), /proc filtered fallback last.
+
+mod panels;
 
 use matcha_launcher::desktop::{scan_apps, DesktopApp};
 use matcha_launcher::{fuzzy_score, IconRef};
@@ -16,10 +27,26 @@ use matcha_render::scene::*;
 use matcha_render::text::TextEngine;
 use matcha_render::gpu::{GpuRenderer, PresentOutcome, PresentTarget};
 use matcha_render::{cpu, Surface};
-use matcha_shell_ui::{Panel, ShellState};
+use matcha_launcher_extras::grid::{AppEntry, AppGrid, GridEffect, GridKey};
+use matcha_launcher_extras::modk::{ActionContext, ActionsMenu, HintState, MenuEffect, MenuKey, Page as ModkPage};
+use matcha_launcher_extras::rows::Today;
+use matcha_settings_ui::lock::LockScreen;
+use matcha_settings_ui::model::SettingsWindow;
+use matcha_settings_ui::wallpaper::{self as wp_catalog, Picker};
+use matcha_shell_ui::{aggregate_windows, app_id_matches, Panel, ShellState, WindowInfo, WindowSource};
+use smithay_client_toolkit::foreign_toplevel_list::{
+    ForeignToplevelList, ForeignToplevelListHandler,
+};
+use surfaces_core::control_center::{ControlCenter, Tile};
+use wayland_client::backend::ObjectId;
+use wayland_client::Dispatch;
+use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1, zwlr_foreign_toplevel_manager_v1,
+};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
-    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
+    delegate_compositor, delegate_foreign_toplevel_list, delegate_keyboard, delegate_layer,
+    delegate_output, delegate_pointer,
     delegate_registry, delegate_seat, delegate_shm,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
@@ -39,6 +66,8 @@ use smithay_client_toolkit::{
     shm::{slot::SlotPool, Shm, ShmHandler},
 };
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -49,7 +78,12 @@ use wayland_client::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind { Bar, Dock, Launcher, Clipboard }
+enum Kind { Bar, Dock, Panel(Panel) }
+impl Kind {
+    fn panel(self) -> Option<Panel> {
+        match self { Kind::Panel(p) => Some(p), _ => None }
+    }
+}
 
 struct Surf {
     kind: Kind,
@@ -94,7 +128,30 @@ struct App {
     display_ptr: usize,
     gpu: Option<GpuRenderer>,
     gpu_failed: bool,
-    last_poll: Instant,
+    // Panel models (daemon mirrors tiles/dnd/wallpaper/notifications).
+    cc: ControlCenter,
+    notifications: Vec<(u64, String, String)>,
+    dnd: bool,
+    settings_win: SettingsWindow,
+    settings_query: String,
+    picker: Picker,
+    wallpaper_sel: usize,
+    lock_screen: LockScreen,
+    grid: AppGrid,
+    modk: Option<ActionsMenu>,
+    hint: HintState,
+    // Daemon subscribe (revision events, no status polling).
+    subscribe: Option<UnixStream>,
+    frame_reader: matcha_daemon_ipc::FrameReader,
+    last_subscribe_try: Instant,
+    revision: u64,
+    workspace: u32,
+    // Compositor window truth.
+    windows: Vec<WindowInfo>,
+    window_source: WindowSource,
+    ext_toplevels: ForeignToplevelList,
+    wlr_handles: HashMap<ObjectId, (zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, WindowInfo)>,
+    focused_app: String,
     last_dock: Instant,
     last_clock_check: Instant,
     dock_hide_at: Option<Instant>,
@@ -267,42 +324,98 @@ fn clock_string() -> String {
     }
 }
 
+/// Local date for calculator/date rows (injected into launcher-extras).
+fn today() -> Today {
+    unsafe {
+        let mut t: libc::time_t = 0;
+        libc::time(&mut t);
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        Today { year: tm.tm_year + 1900, month: (tm.tm_mon + 1) as u32, day: tm.tm_mday as u32 }
+    }
+}
+fn minutes_now() -> u32 {
+    unsafe {
+        let mut t: libc::time_t = 0;
+        libc::time(&mut t);
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        (tm.tm_hour * 60 + tm.tm_min) as u32
+    }
+}
+
 /// Pinned always + running window apps appended + minimized separator
-/// + Trash last. Background/tray helpers filtered (menu bar owns them).
-fn build_dock(apps: &[DesktopApp], icon_paths: &HashMap<String, PathBuf>) -> Vec<DockApp> {
-    let comms = running_comms();
+/// + Trash last. With compositor windows (`Some`, even empty) the
+/// running set is compositor truth only; `None` is the /proc fallback
+/// with background/tray filtering (menu bar owns those helpers).
+fn build_dock(apps: &[DesktopApp], icon_paths: &HashMap<String, PathBuf>,
+              windows: Option<&[WindowInfo]>) -> Vec<DockApp> {
     let by_id: HashMap<&str, &DesktopApp> = apps.iter().map(|a| (a.id.as_str(), a)).collect();
     let icon_of = |app: &DesktopApp| icon_paths.get(&app.id).cloned()
         .unwrap_or_else(|| icon_path(&app.icon, &app.name));
     let mut pinned = Vec::new();
-    for id in PINNED_DESKTOP_IDS {
-        if let Some(app) = by_id.get(id) {
-            let base = exec_base(&app.exec);
-            let wins = comms.get(&base).map(|i| i.count).unwrap_or(0)
-                .max(comms.get(&app.name.to_lowercase()).map(|i| i.count).unwrap_or(0));
-            let mut d = DockApp::new(&app.name, icon_of(app), wins > 0);
-            d.action = app.id.clone();
-            d.windows = if wins > 0 { 1 } else { 0 };
-            d.tooltip = Some(app.name.clone());
-            pinned.push(d);
-        }
-    }
-    let pinned_ids: HashSet<&str> = PINNED_DESKTOP_IDS.iter().copied().collect();
     let mut running = Vec::new();
-    let mut seen_base: HashSet<String> = HashSet::new();
-    for app in apps {
-        if pinned_ids.contains(app.id.as_str()) { continue; }
-        let base = exec_base(&app.exec);
-        if base.len() < 3 { continue; }
-        if !seen_base.insert(base.clone()) { continue; }
-        let Some(info) = comms.get(&base) else { continue };
-        if is_dock_background(app, Some(info)) { continue; }
-        let mut d = DockApp::new(&app.name, icon_of(app), true);
-        d.action = app.id.clone();
-        d.windows = 1;
-        d.tooltip = Some(app.name.clone());
-        running.push(d);
-        if running.len() >= 6 { break; }
+    if let Some(windows) = windows {
+        let agg = aggregate_windows(windows);
+        let find = |app: &DesktopApp| agg.iter().find(|a|
+            app_id_matches(&a.app_id, &app.id, &exec_base(&app.exec), &app.name));
+        for id in PINNED_DESKTOP_IDS {
+            if let Some(app) = by_id.get(id) {
+                let info = find(app);
+                let wins = info.map(|a| a.count).unwrap_or(0);
+                let mut d = DockApp::new(&app.name, icon_of(app), wins > 0);
+                d.action = app.id.clone();
+                d.windows = wins;
+                d.minimized = info.map(|a| a.all_minimized && a.count > 0).unwrap_or(false);
+                d.tooltip = Some(app.name.clone());
+                pinned.push(d);
+            }
+        }
+        let pinned_ids: HashSet<&str> = PINNED_DESKTOP_IDS.iter().copied().collect();
+        for info in &agg {
+            let Some(app) = apps.iter().find(|a|
+                app_id_matches(&info.app_id, &a.id, &exec_base(&a.exec), &a.name))
+            else { continue };
+            if pinned_ids.contains(app.id.as_str()) { continue; }
+            if running.iter().any(|d: &DockApp| d.action == app.id) { continue; }
+            let mut d = DockApp::new(&app.name, icon_of(app), true);
+            d.action = app.id.clone();
+            d.windows = info.count;
+            d.minimized = info.all_minimized;
+            d.tooltip = Some(app.name.clone());
+            running.push(d);
+            if running.len() >= 8 { break; }
+        }
+    } else {
+        let comms = running_comms();
+        for id in PINNED_DESKTOP_IDS {
+            if let Some(app) = by_id.get(id) {
+                let base = exec_base(&app.exec);
+                let wins = comms.get(&base).map(|i| i.count).unwrap_or(0)
+                    .max(comms.get(&app.name.to_lowercase()).map(|i| i.count).unwrap_or(0));
+                let mut d = DockApp::new(&app.name, icon_of(app), wins > 0);
+                d.action = app.id.clone();
+                d.windows = if wins > 0 { 1 } else { 0 };
+                d.tooltip = Some(app.name.clone());
+                pinned.push(d);
+            }
+        }
+        let pinned_ids: HashSet<&str> = PINNED_DESKTOP_IDS.iter().copied().collect();
+        let mut seen_base: HashSet<String> = HashSet::new();
+        for app in apps {
+            if pinned_ids.contains(app.id.as_str()) { continue; }
+            let base = exec_base(&app.exec);
+            if base.len() < 3 { continue; }
+            if !seen_base.insert(base.clone()) { continue; }
+            let Some(info) = comms.get(&base) else { continue };
+            if is_dock_background(app, Some(info)) { continue; }
+            let mut d = DockApp::new(&app.name, icon_of(app), true);
+            d.action = app.id.clone();
+            d.windows = 1;
+            d.tooltip = Some(app.name.clone());
+            running.push(d);
+            if running.len() >= 6 { break; }
+        }
     }
     let mut dock = merge_dock(pinned, running);
     let (items, bytes) = trash_status();
@@ -346,14 +459,25 @@ fn favorites(apps: &[DesktopApp], icon_paths: &HashMap<String, PathBuf>) -> Vec<
 }
 
 impl App {
-    fn scene_for(&mut self, kind: Kind, width: u32) -> Surface {
+    fn scene_for(&mut self, kind: Kind, width: u32, height: u32) -> Surface {
         match kind {
-            Kind::Bar => menu_bar_live(width as f32, false, self.solid, "Files", &self.clock),
+            Kind::Bar => menu_bar_live(width as f32, false, self.solid,
+                                       &self.focused_app, &self.clock),
             Kind::Dock => dock(&self.dock_apps, self.state.dock_pointer,
                                self.state.dock_visible, false, self.solid),
-            Kind::Launcher => {
-                // Rows/favorites cached per query: sorting 163 apps and
-                // resolving icons is not per-frame work.
+            Kind::Panel(panel) => self.panel_scene(panel, width as f32, height as f32),
+        }
+    }
+
+    /// Panel scene offset inside the fullscreen catcher surface.
+    /// Input = whole catcher (outside-click dismiss); blur = panel only.
+    fn panel_scene(&mut self, panel: Panel, surf_w: f32, surf_h: f32) -> Surface {
+        let solid = self.solid;
+        let mut scene = match panel {
+            Panel::Launcher => {
+                // Rows/favorites cached per query: sorting apps and
+                // resolving icons is not per-frame work. Calculator /
+                // translate row claims the top slot when it applies.
                 let stale = self.rows_cache.as_ref()
                     .map(|(q, _, _)| q != &self.state.query).unwrap_or(true);
                 if stale {
@@ -364,12 +488,52 @@ impl App {
                     self.rows_cache = Some((self.state.query.clone(), rows, favs));
                 }
                 let (_, rows, favs) = self.rows_cache.as_ref().unwrap();
-                launcher_live(rows, self.state.selected, favs,
-                              self.state.query.is_empty(), self.solid, &self.state.query,
-                              "Open", self.state.modk_label())
+                let mut rows = rows.clone();
+                let mut footer = "Open";
+                if let Some((extra, _)) = panels::extra_launcher_row(&self.state.query, today()) {
+                    rows.insert(0, extra);
+                    rows.truncate(7);
+                    footer = "Copy";
+                }
+                launcher_live(&rows, self.state.selected, favs,
+                              self.state.query.is_empty(), solid, &self.state.query,
+                              footer, self.state.modk_label())
             }
-            Kind::Clipboard => clipboard(&self.clipboard, self.state.selected, self.solid),
+            Panel::Clipboard => clipboard(&self.clipboard, self.state.selected, solid),
+            Panel::ControlCenter => panels::control_center(&self.cc, solid),
+            Panel::Notifications => panels::notifications(
+                &self.notifications, self.dnd, self.state.selected, solid),
+            Panel::Settings => panels::settings(
+                &self.settings_win, self.state.selected, &self.settings_query, solid),
+            Panel::Wallpaper => panels::wallpaper(&self.picker, self.wallpaper_sel, solid),
+            Panel::Lock => return panels::lock(&self.lock_screen, surf_w, surf_h),
+            Panel::AppGrid => {
+                let icon_paths = &self.icon_paths;
+                let apps = &self.apps;
+                panels::app_grid(&self.grid, &|id| {
+                    icon_paths.get(id).cloned().unwrap_or_else(||
+                        apps.iter().find(|a| a.id == id)
+                            .map(|a| icon_path(&a.icon, &a.name))
+                            .unwrap_or_else(|| owned_icon("launcher.svg")))
+                }, solid)
+            }
+            Panel::Overview => panels::overview(
+                &self.windows, self.workspace, self.window_source.label(),
+                self.state.selected, solid),
+            Panel::None => Surface::default(),
+        };
+        let (pw, ph) = panel.size();
+        if let Some(menu) = &self.modk {
+            let overlay = panels::modk_menu(&menu.actions, menu.selected, pw, ph, solid);
+            scene.quads.extend(overlay.quads);
+            scene.texts.extend(overlay.texts);
+            scene.icons.extend(overlay.icons);
         }
+        let (x, y, _, _) = panel.rect_in(surf_w, surf_h);
+        scene.offset(x, y);
+        scene.logical_size = (surf_w, surf_h);
+        scene.input_regions = vec![matcha_render::Rect::new(0.0, 0.0, surf_w, surf_h)];
+        scene
     }
 
     fn mark_dirty(&mut self, kind: Kind) {
@@ -377,15 +541,15 @@ impl App {
     }
     fn mark_panel_dirty(&mut self) {
         for s in &mut self.surfaces {
-            if matches!(s.kind, Kind::Launcher | Kind::Clipboard) { s.dirty = true; }
+            if s.kind.panel().is_some() { s.dirty = true; }
         }
     }
     /// Prewarm icons for a surface kind once (show/start/dock change),
     /// never per frame.
     fn prewarm(&mut self, kind: Kind) {
-        let width = self.surfaces.iter().find(|s| s.kind == kind)
-            .map(|s| s.width).unwrap_or(1920);
-        let scene = self.scene_for(kind, width);
+        let (width, height) = self.surfaces.iter().find(|s| s.kind == kind)
+            .map(|s| (s.width, s.height)).unwrap_or((1920, 1080));
+        let scene = self.scene_for(kind, width, height);
         for e in cpu::prewarm_surface(&scene, 1.0, &mut self.icons) {
             eprintln!("icon: {e}");
         }
@@ -397,8 +561,7 @@ impl App {
         let (ns, layer) = match kind {
             Kind::Bar => ("matcha-bar", Layer::Top),
             Kind::Dock => ("matcha-dock", Layer::Top),
-            Kind::Launcher => ("matcha-launcher", Layer::Overlay),
-            Kind::Clipboard => ("matcha-clipboard", Layer::Overlay),
+            Kind::Panel(panel) => (panel.namespace(), Layer::Overlay),
         };
         let ls = self.layer_shell.create_layer_surface(qh, surface, layer, Some(ns), None);
         let (w, h) = match kind {
@@ -415,12 +578,13 @@ impl App {
                 ls.set_keyboard_interactivity(KeyboardInteractivity::None);
                 (dock_width(&self.dock_apps) as u32, (DOCK_HEADROOM + DOCK_SLAB_H) as u32)
             }
-            Kind::Launcher | Kind::Clipboard => {
-                ls.set_anchor(Anchor::TOP);
-                ls.set_margin(110, 0, 0, 0);
+            Kind::Panel(_) => {
+                // Fullscreen catcher: outside-click dismiss + Esc.
+                // Visible panel rect is drawn inside (Panel::rect_in).
+                ls.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
                 ls.set_exclusive_zone(-1);
                 ls.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-                (LAUNCHER_W as u32, LAUNCHER_H as u32)
+                (0, 0)
             }
         };
         ls.set_size(w, h);
@@ -456,10 +620,13 @@ impl App {
         }
         let pool = if target.is_none() {
             let pool_w = if w == 0 { 2560 } else { w };
-            Some(SlotPool::new((pool_w * h * 4 * 2) as usize, &self.shm).expect("shm pool"))
+            let pool_h = if h == 0 { 1440 } else { h };
+            Some(SlotPool::new((pool_w * pool_h * 4 * 2) as usize, &self.shm).expect("shm pool"))
         } else { None };
-        self.surfaces.push(Surf { kind, target, layer: ls, pool, width: w.max(1),
-                                  height: h, configured: false, dirty: true, scale: 1,
+        self.surfaces.push(Surf { kind, target, layer: ls, pool,
+                                  width: if w == 0 { 1920 } else { w },
+                                  height: if h == 0 { 1080 } else { h },
+                                  configured: false, dirty: true, scale: 1,
                                   frame_pending: false,
                                   last_present: Instant::now() - Duration::from_secs(1),
                                   input_sent: Vec::new(),
@@ -467,17 +634,39 @@ impl App {
         self.prewarm(kind);
     }
 
-    fn drop_surface(&mut self, kind: Kind) {
-        self.surfaces.retain(|s| s.kind != kind);
-    }
-
     fn sync_panels(&mut self, qh: &QueueHandle<Self>) {
-        match self.state.panel {
-            Panel::Launcher => { self.drop_surface(Kind::Clipboard); self.make_surface(qh, Kind::Launcher); }
-            Panel::Clipboard => { self.drop_surface(Kind::Launcher); self.make_surface(qh, Kind::Clipboard); }
-            Panel::None => { self.drop_surface(Kind::Launcher); self.drop_surface(Kind::Clipboard); }
+        let want = self.state.panel;
+        self.surfaces.retain(|s| s.kind.panel().is_none() || s.kind.panel() == Some(want));
+        if want != Panel::None {
+            self.on_panel_show(want);
+            self.make_surface(qh, Kind::Panel(want));
+        } else {
+            self.modk = None;
         }
         self.mark_panel_dirty();
+    }
+
+    /// Refresh panel data once on show, never per frame.
+    fn on_panel_show(&mut self, panel: Panel) {
+        match panel {
+            Panel::Clipboard => self.refresh_clipboard(),
+            Panel::Notifications => self.refresh_notifications(),
+            Panel::ControlCenter => {
+                if let Some(b) = surfaces_core::probe::brightness() {
+                    self.cc.set_brightness(b);
+                }
+                if let Some(up) = surfaces_core::probe::wifi_up() {
+                    self.cc.wifi = up;
+                }
+            }
+            Panel::Launcher => self.hint.on_open(),
+            Panel::Lock => {
+                self.lock_screen.minutes = minutes_now();
+                self.lock_screen.clear();
+                self.lock_screen.rejected = false;
+            }
+            _ => {}
+        }
     }
 
     fn daemon(&self, args: &[&str]) -> Option<Vec<String>> {
@@ -485,47 +674,196 @@ impl App {
         matcha_daemon_ipc::client(&path, args).ok()
     }
 
-    fn poll_daemon(&mut self, qh: &QueueHandle<Self>) {
-        if self.last_poll.elapsed() < Duration::from_millis(100) { return; }
-        self.last_poll = Instant::now();
-        if let Some(fields) = self.daemon(&["status"]) {
-            let get = |k: &str| fields.iter().find(|f| f.starts_with(k))
-                .map(|f| f.ends_with("=1")).unwrap_or(false);
-            let want = if get("launcher=") { Panel::Launcher }
-                else if get("clipboard_panel=") { Panel::Clipboard }
-                else { Panel::None };
-            if want != self.state.panel {
-                self.state.set_panel(want);
-                if want == Panel::Clipboard { self.refresh_clipboard(); }
-                self.sync_panels(qh);
+    fn hide_panel(&mut self, qh: &QueueHandle<Self>) {
+        let panel = self.state.panel;
+        if panel == Panel::None { return; }
+        let _ = self.daemon(&[panel.name(), "hide"]);
+        self.state.set_panel(Panel::None);
+        self.sync_panels(qh);
+    }
+
+    /// Apply a daemon status snapshot/event: named visibility is truth.
+    fn apply_status(&mut self, fields: &[String], qh: &QueueHandle<Self>) {
+        let get = |k: &str| fields.iter().find_map(|f| f.strip_prefix(k));
+        if let Some(rev) = get("revision=").and_then(|v| v.parse().ok()) {
+            self.revision = rev;
+        }
+        if let Some(ws) = get("workspace=").and_then(|v| v.parse().ok()) {
+            self.workspace = ws;
+        }
+        self.dnd = get("dnd=") == Some("1");
+        self.cc.focus = self.dnd;
+        for (key, tile) in [("tile_wifi=", Tile::Wifi), ("tile_bluetooth=", Tile::Bluetooth),
+                            ("tile_dark=", Tile::Dark), ("tile_airplane=", Tile::Airplane)] {
+            if let Some(v) = get(key) {
+                let on = v == "1";
+                match tile {
+                    Tile::Wifi => self.cc.wifi = on,
+                    Tile::Bluetooth => self.cc.bluetooth = on,
+                    Tile::Dark => self.cc.dark = on,
+                    Tile::Airplane => self.cc.airplane = on,
+                    Tile::Focus => {}
+                }
             }
         }
-        // Clock: libc localtime once a second, no `date` process spawn
-        // (was 4 spawns/sec in the poll loop).
+        if let Some(current) = get("wallpaper_current=") {
+            if let Some(w) = wp_catalog::wallpaper(current) {
+                self.picker.select(w.id);
+                self.picker.apply();
+                self.wallpaper_sel = wp_catalog::WALLPAPERS.iter()
+                    .position(|x| x.id == w.id).unwrap_or(0);
+            }
+        }
+        let dock_want = get("dock=") != Some("0");
+        if dock_want != self.state.dock_visible && self.state.dock_pointer.is_none() {
+            // Daemon dock verb is a visibility request; pointer hover
+            // still wins while the user is on the dock.
+            self.state.dock_visible = dock_want;
+            self.resize_dock();
+        }
+        let want = get("panel=").and_then(Panel::from_name).unwrap_or(Panel::None);
+        if want != self.state.panel {
+            self.state.set_panel(want);
+            self.sync_panels(qh);
+        } else {
+            self.mark_panel_dirty();
+        }
+        if self.state.panel == Panel::Notifications {
+            self.refresh_notifications();
+        }
+    }
+
+    /// Subscribe to daemon revision events; reconnect with backoff.
+    /// Fallback while disconnected: panels still work locally (Esc /
+    /// outside-click hide), daemon verbs resume on reconnect.
+    fn ensure_subscribe(&mut self, qh: &QueueHandle<Self>) {
+        if self.subscribe.is_some() { return; }
+        if self.last_subscribe_try.elapsed() < Duration::from_secs(2) { return; }
+        self.last_subscribe_try = Instant::now();
+        let Ok(path) = matcha_daemon_ipc::socket_path(None) else { return };
+        match matcha_daemon_ipc::subscribe_stream(&path) {
+            Ok((stream, fields)) => {
+                println!("matcha-shell-ui: daemon subscribe connected (revision events)");
+                self.subscribe = Some(stream);
+                self.frame_reader = matcha_daemon_ipc::FrameReader::new();
+                self.apply_status(&fields, qh);
+            }
+            Err(e) => eprintln!("daemon subscribe unavailable, retrying: {e}"),
+        }
+    }
+
+    fn drain_subscribe(&mut self, qh: &QueueHandle<Self>) {
+        let mut events: Vec<Vec<String>> = Vec::new();
+        let mut dead = false;
+        if let Some(stream) = &mut self.subscribe {
+            let mut buf = [0u8; 8192];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => { dead = true; break; }
+                    Ok(n) => match self.frame_reader.push(&buf[..n]) {
+                        Ok(frames) => events.extend(frames.into_iter()
+                            .filter(|f| f.get(2).map(String::as_str) == Some("event"))
+                            .map(|f| f[3..].to_vec())),
+                        Err(e) => {
+                            eprintln!("daemon subscribe framing error: {e}");
+                            dead = true;
+                            break;
+                        }
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        eprintln!("daemon subscribe read error: {e}");
+                        dead = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if dead {
+            eprintln!("daemon subscribe closed, will reconnect");
+            self.subscribe = None;
+        }
+        for fields in events {
+            self.apply_status(&fields, qh);
+        }
+    }
+
+    /// Timers only: clock, trash/dock refresh, subscribe reconnect.
+    /// Panel state arrives by subscribe event, never by polling.
+    fn tick(&mut self, qh: &QueueHandle<Self>) {
+        self.ensure_subscribe(qh);
         if self.last_clock_check.elapsed() >= Duration::from_secs(1) {
             self.last_clock_check = Instant::now();
             let c = clock_string();
             if c != self.clock {
                 self.clock = c;
                 self.mark_dirty(Kind::Bar);
+                if self.state.panel == Panel::Lock {
+                    self.lock_screen.minutes = minutes_now();
+                    self.mark_panel_dirty();
+                }
             }
         }
-        // Running-app scan debounced: /proc + trash walk every 5s.
+        // Trash tier + (proc fallback only) running scan every 5s.
+        // With a toplevel source, window changes rebuild the dock.
         if self.last_dock.elapsed() > Duration::from_secs(5) {
             self.last_dock = Instant::now();
-            let fresh = build_dock(&self.apps, &self.icon_paths);
-            let sig = |d: &[DockApp]| d.iter().map(|a| format!("{}:{}:{}:{:?}", a.action, a.running, a.windows, a.tooltip)).collect::<Vec<_>>();
-            if sig(&fresh) != sig(&self.dock_apps) {
-                self.dock_apps = fresh;
-                self.prewarm(Kind::Dock);
-                self.resize_dock();
-            }
+            self.rebuild_dock();
         }
         if let Some(at) = self.dock_hide_at {
             if Instant::now() >= at && self.state.dock_pointer.is_none() {
                 self.state.dock_visible = false;
                 self.dock_hide_at = None;
                 self.resize_dock();
+            }
+        }
+    }
+
+    fn rebuild_dock(&mut self) {
+        let windows = if self.window_source == WindowSource::ProcFallback {
+            None
+        } else {
+            Some(self.windows.as_slice())
+        };
+        let fresh = build_dock(&self.apps, &self.icon_paths, windows);
+        let sig = |d: &[DockApp]| d.iter()
+            .map(|a| format!("{}:{}:{}:{}:{:?}", a.action, a.running, a.windows,
+                             a.minimized, a.tooltip))
+            .collect::<Vec<_>>();
+        if sig(&fresh) != sig(&self.dock_apps) {
+            self.dock_apps = fresh;
+            self.prewarm(Kind::Dock);
+            self.resize_dock();
+        }
+    }
+
+    /// Compositor windows changed: dock + focused app + overview.
+    fn windows_changed(&mut self) {
+        if let Some(win) = self.windows.iter().find(|w| w.activated) {
+            let name = self.apps.iter()
+                .find(|a| app_id_matches(&win.app_id, &a.id, &exec_base(&a.exec), &a.name))
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| win.app_id.clone());
+            if name != self.focused_app {
+                self.focused_app = name;
+                self.mark_dirty(Kind::Bar);
+            }
+        }
+        self.rebuild_dock();
+        if self.state.panel == Panel::Overview {
+            self.mark_panel_dirty();
+        }
+    }
+
+    fn refresh_notifications(&mut self) {
+        self.notifications.clear();
+        if let Some(fields) = self.daemon(&["notifications", "list", "20"]) {
+            for f in fields {
+                let mut parts = f.splitn(3, ' ');
+                let id = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let app = parts.next().unwrap_or("Matcha").to_string();
+                let title = parts.next().unwrap_or("").to_string();
+                self.notifications.push((id, app, title));
             }
         }
     }
@@ -557,11 +895,11 @@ impl App {
     }
 
     fn draw(&mut self, idx: usize, qh: &QueueHandle<Self>) {
-        let (kind, width, scale) = {
+        let (kind, width, height, scale) = {
             let s = &self.surfaces[idx];
-            (s.kind, s.width, s.scale.max(1) as f32)
+            (s.kind, s.width, s.height, s.scale.max(1) as f32)
         };
-        let scene = self.scene_for(kind, width);
+        let scene = self.scene_for(kind, width, height);
         if self.surfaces[idx].target.is_some() && self.gpu.is_some() {
             for e in cpu::prewarm_surface(&scene, scale, &mut self.icons) {
                 eprintln!("icon: {e}");
@@ -713,28 +1051,220 @@ impl App {
         }
     }
 
+    fn launch_app(&self, id: &str) {
+        if let Some(app) = self.apps.iter().find(|a| a.id == id) {
+            // Strip desktop field codes (%U, %f, ...) before spawn.
+            let parts: Vec<&str> = app.exec.split_whitespace()
+                .filter(|p| !p.starts_with('%')).collect();
+            if let Some((cmd, args)) = parts.split_first() {
+                let _ = Command::new(cmd).args(args).spawn();
+            }
+        }
+    }
+
+    fn toggle_tile(&mut self, tile: Tile) {
+        let name = match tile {
+            Tile::Wifi => "wifi", Tile::Bluetooth => "bluetooth",
+            Tile::Focus => "focus", Tile::Dark => "dark",
+            Tile::Airplane => "airplane",
+        };
+        // Daemon owns tile state; subscribe event mirrors it back.
+        // Local toggle keeps the panel responsive if daemon is down.
+        if self.daemon(&["control-center", "tile", name, "toggle"]).is_none() {
+            self.cc.toggle(tile);
+            self.dnd = self.cc.focus;
+        }
+        self.mark_panel_dirty();
+    }
+
     fn activate_selected(&mut self, qh: &QueueHandle<Self>) {
         match self.state.panel {
             Panel::Launcher => {
-                let rows = launcher_rows(&self.apps, &self.state.query, &self.icon_paths);
-                if let Some(row) = rows.get(self.state.selected) {
-                    if let Some(app) = self.apps.iter().find(|a| a.id == row.action) {
-                        let mut parts = app.exec.split_whitespace();
-                        if let Some(cmd) = parts.next() {
-                            let _ = Command::new(cmd).args(parts).spawn();
+                if let Some((_, row)) = panels::extra_launcher_row(&self.state.query, today()) {
+                    if self.state.selected == 0 {
+                        if let Some(copy) = &row.copy_text {
+                            let _ = self.daemon(&["clipboard", "add", copy]);
                         }
+                        self.hide_panel(qh);
+                        return;
                     }
                 }
-                let _ = self.daemon(&["launcher", "hide"]);
-                self.state.set_panel(Panel::None);
-                self.sync_panels(qh);
+                let rows = launcher_rows(&self.apps, &self.state.query, &self.icon_paths);
+                let offset = if panels::extra_launcher_row(&self.state.query, today()).is_some() { 1 } else { 0 };
+                if let Some(row) = rows.get(self.state.selected.saturating_sub(offset)) {
+                    self.launch_app(&row.action.clone());
+                }
+                self.hide_panel(qh);
             }
-            Panel::Clipboard => {
-                let _ = self.daemon(&["clipboard", "hide"]);
-                self.state.set_panel(Panel::None);
-                self.sync_panels(qh);
+            Panel::Clipboard => self.hide_panel(qh),
+            Panel::ControlCenter => {
+                if let Some(tile) = Tile::ALL.get(self.state.selected) {
+                    self.toggle_tile(*tile);
+                }
+            }
+            Panel::Notifications => {
+                if let Some((id, _, _)) = self.notifications.get(self.state.selected).cloned() {
+                    let _ = self.daemon(&["notifications", "dismiss", &id.to_string()]);
+                    self.refresh_notifications();
+                    self.mark_panel_dirty();
+                }
+            }
+            Panel::Settings => {
+                let controls = matcha_settings_ui::registry::controls_on(self.settings_win.page);
+                if let Some(c) = controls.get(self.state.selected) {
+                    if c.id == "appearance.solid_background" {
+                        self.settings_win.solid_background = !self.settings_win.solid_background;
+                        self.solid = self.settings_win.solid_background;
+                        for s in &mut self.surfaces { s.dirty = true; }
+                    }
+                }
+                self.mark_panel_dirty();
+            }
+            Panel::Wallpaper => {
+                if let Some(w) = wp_catalog::WALLPAPERS.get(self.wallpaper_sel) {
+                    let _ = self.daemon(&["wallpaper", "set", w.id]);
+                    self.picker.select(w.id);
+                    self.picker.apply();
+                    self.mark_panel_dirty();
+                }
+            }
+            Panel::Lock => {
+                // No authenticator wired yet: submit is a request the
+                // daemon/compositor must answer; until then reject
+                // honestly in-model rather than fake an unlock.
+                use matcha_settings_ui::lock::Submit;
+                if self.lock_screen.submit() != Submit::Empty {
+                    self.lock_screen.reject();
+                }
+                self.mark_panel_dirty();
+            }
+            Panel::AppGrid => {
+                if let Some(app) = self.grid.selected_app().cloned() {
+                    self.launch_app(&app.id);
+                }
+                self.hide_panel(qh);
+            }
+            Panel::Overview => {
+                self.activate_window(self.state.selected);
+                self.hide_panel(qh);
             }
             Panel::None => {}
+        }
+    }
+
+    fn activate_window(&mut self, index: usize) {
+        // wlr handles can activate; ext list cannot (no request in
+        // protocol), so there this is a no-op beyond hiding overview.
+        let Some(win) = self.windows.get(index).cloned() else { return };
+        let seat = self.seat_state.seats().next();
+        if let Some(seat) = seat {
+            for (handle, info) in self.wlr_handles.values() {
+                if info.app_id == win.app_id && info.title == win.title {
+                    handle.activate(&seat);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn modk_page(&self) -> Option<ModkPage> {
+        match self.state.panel {
+            Panel::Launcher => Some(ModkPage::Launcher),
+            Panel::Clipboard => Some(ModkPage::Clipboard),
+            Panel::AppGrid => Some(ModkPage::Launcher),
+            Panel::Notifications => Some(ModkPage::Clipboard),
+            _ => None,
+        }
+    }
+
+    fn open_modk(&mut self) {
+        let Some(page) = self.modk_page() else { return };
+        let ctx = match self.state.panel {
+            Panel::Launcher => {
+                let extra = panels::extra_launcher_row(&self.state.query, today());
+                if extra.is_some() && self.state.selected == 0 {
+                    ActionContext {
+                        has_copy_text: extra.as_ref()
+                            .map(|(_, r)| r.copy_text.is_some()).unwrap_or(false),
+                        ..Default::default()
+                    }
+                } else {
+                    let rows = launcher_rows(&self.apps, &self.state.query, &self.icon_paths);
+                    let offset = if extra.is_some() { 1 } else { 0 };
+                    let row = rows.get(self.state.selected.saturating_sub(offset));
+                    ActionContext {
+                        item_title: row.map(|r| r.title.clone()),
+                        is_app: row.is_some(),
+                        is_favorite: row.map(|r|
+                            PINNED_DESKTOP_IDS.contains(&r.action.as_str())).unwrap_or(false),
+                        ..Default::default()
+                    }
+                }
+            }
+            Panel::Clipboard => ActionContext {
+                is_pinned_clip: self.clipboard.get(self.state.selected)
+                    .map(|(_, pinned)| *pinned).unwrap_or(false),
+                has_copy_text: true,
+                ..Default::default()
+            },
+            Panel::AppGrid => ActionContext {
+                item_title: self.grid.selected_app().map(|a| a.name.clone()),
+                is_app: self.grid.selected_app().is_some(),
+                is_favorite: self.grid.selected_app()
+                    .map(|a| self.grid.is_favorite(&a.id)).unwrap_or(false),
+                ..Default::default()
+            },
+            Panel::Notifications => ActionContext {
+                is_pinned_clip: false, has_copy_text: true, ..Default::default()
+            },
+            _ => ActionContext::default(),
+        };
+        self.state.modk_used = true;
+        self.modk = Some(ActionsMenu::open(page, &ctx, &mut self.hint));
+        self.mark_panel_dirty();
+    }
+
+    fn run_modk_action(&mut self, id: &str, qh: &QueueHandle<Self>) {
+        match id {
+            "open" | "paste" | "copy" => self.activate_selected(qh),
+            "app-grid" => { let _ = self.daemon(&["app-grid", "show"]); }
+            "clipboard" => { let _ = self.daemon(&["clipboard", "show"]); }
+            "settings" | "clipboard-settings" | "files-settings" => {
+                let _ = self.daemon(&["settings", "show"]);
+            }
+            "pin" | "unpin" | "delete-clip" => {
+                let verb = if id == "delete-clip" { "remove" } else { id };
+                if self.state.panel == Panel::Notifications {
+                    if let Some((nid, _, _)) = self.notifications.get(self.state.selected).cloned() {
+                        let _ = self.daemon(&["notifications", "dismiss", &nid.to_string()]);
+                    }
+                    self.refresh_notifications();
+                } else if let Some(fields) = self.daemon(&["clipboard", "list", "0", "20"]) {
+                    if let Some(entry_id) = fields.get(self.state.selected)
+                        .and_then(|f| f.split_whitespace().next().map(String::from)) {
+                        let _ = self.daemon(&["clipboard", verb, &entry_id]);
+                    }
+                    self.refresh_clipboard();
+                }
+                self.mark_panel_dirty();
+            }
+            "clear-history" => {
+                if self.state.panel == Panel::Notifications {
+                    let _ = self.daemon(&["notifications", "clear"]);
+                    self.refresh_notifications();
+                } else {
+                    let _ = self.daemon(&["clipboard", "clear"]);
+                    self.refresh_clipboard();
+                }
+                self.mark_panel_dirty();
+            }
+            "favorite" | "unfavorite" => {
+                if let Some(app) = self.grid.selected_app().cloned() {
+                    let _ = self.grid.toggle_favorite(&app.id);
+                }
+                self.mark_panel_dirty();
+            }
+            _ => self.mark_panel_dirty(),
         }
     }
 }
@@ -817,40 +1347,203 @@ impl KeyboardHandler for App {
              _: &wl_surface::WlSurface, _: u32) {}
     fn press_key(&mut self, _: &Connection, qh: &QueueHandle<Self>,
                  _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
-        let len = match self.state.panel {
-            Panel::Launcher => self.rows_cache.as_ref().map(|(_, r, _)| r.len()).unwrap_or(7),
-            Panel::Clipboard => self.clipboard.len(),
-            Panel::None => 0,
-        };
+        // Mod+K toggles the actions menu (layered: Esc closes menu first).
         if self.mods.logo && event.keysym == Keysym::k {
-            self.state.modk_used = true;
+            if self.modk.is_some() {
+                self.modk = None;
+                self.mark_panel_dirty();
+            } else {
+                self.open_modk();
+            }
+            self.draw_dirty(qh);
+            return;
+        }
+        if self.modk.is_some() {
+            let key = match event.keysym {
+                Keysym::Escape => Some(MenuKey::Escape),
+                Keysym::Down => Some(MenuKey::Down),
+                Keysym::Up => Some(MenuKey::Up),
+                Keysym::Return | Keysym::KP_Enter => Some(MenuKey::Enter),
+                Keysym::Home => Some(MenuKey::Home),
+                Keysym::End => Some(MenuKey::End),
+                _ => None,
+            };
+            if let Some(key) = key {
+                let effect = self.modk.as_mut().unwrap().handle_key(key);
+                match effect {
+                    MenuEffect::Close => self.modk = None,
+                    MenuEffect::Run(id) => {
+                        self.modk = None;
+                        self.run_modk_action(id, qh);
+                    }
+                    MenuEffect::None => {}
+                }
+            } else if let Some(text) = &event.utf8 {
+                if let Some(c) = text.chars().next() {
+                    if let Some(menu) = &mut self.modk { menu.typeahead(c); }
+                }
+            }
             self.mark_panel_dirty();
             self.draw_dirty(qh);
             return;
         }
-        match event.keysym {
-            Keysym::Escape => {
-                let verb = match self.state.panel {
-                    Panel::Launcher => "launcher", Panel::Clipboard => "clipboard",
-                    Panel::None => return,
-                };
-                let _ = self.daemon(&[verb, "hide"]);
-                self.state.set_panel(Panel::None);
-                self.sync_panels(qh);
+        let panel = self.state.panel;
+        if panel == Panel::None { return; }
+        if event.keysym == Keysym::Escape {
+            // App grid Esc clears search first (model rule).
+            if panel == Panel::AppGrid && !self.grid.query().is_empty() {
+                self.grid.set_query("");
+                self.mark_panel_dirty();
+                self.draw_dirty(qh);
+                return;
             }
-            Keysym::Down => { self.state.move_selection(1, len); }
-            Keysym::Up => { self.state.move_selection(-1, len); }
-            Keysym::Return | Keysym::KP_Enter => { self.activate_selected(qh); return; }
-            Keysym::BackSpace => { self.state.query.pop(); self.state.selected = 0; }
-            _ => {
-                if let Some(text) = &event.utf8 {
-                    if !self.mods.ctrl && !self.mods.alt && !self.mods.logo
-                        && text.chars().all(|c| !c.is_control()) {
-                        self.state.query.push_str(text);
+            self.hide_panel(qh);
+            return;
+        }
+        let typed = event.utf8.as_ref()
+            .filter(|_| !self.mods.ctrl && !self.mods.alt && !self.mods.logo)
+            .filter(|t| t.chars().all(|c| !c.is_control()))
+            .cloned();
+        match panel {
+            Panel::Launcher => {
+                let extra = panels::extra_launcher_row(&self.state.query, today()).is_some();
+                let len = self.rows_cache.as_ref().map(|(_, r, _)| r.len()).unwrap_or(7)
+                    + extra as usize;
+                match event.keysym {
+                    Keysym::Down => self.state.move_selection(1, len.min(7)),
+                    Keysym::Up => self.state.move_selection(-1, len.min(7)),
+                    Keysym::Return | Keysym::KP_Enter => { self.activate_selected(qh); return; }
+                    Keysym::BackSpace => { self.state.query.pop(); self.state.selected = 0; }
+                    _ => if let Some(text) = typed {
+                        self.state.query.push_str(&text);
                         self.state.selected = 0;
-                    }
+                    },
                 }
             }
+            Panel::Clipboard => match event.keysym {
+                Keysym::Down => self.state.move_selection(1, self.clipboard.len()),
+                Keysym::Up => self.state.move_selection(-1, self.clipboard.len()),
+                Keysym::Return | Keysym::KP_Enter => { self.activate_selected(qh); return; }
+                Keysym::Delete => self.run_modk_action("delete-clip", qh),
+                _ => {}
+            },
+            Panel::ControlCenter => match event.keysym {
+                Keysym::Down | Keysym::Right => self.state.move_selection(1, Tile::ALL.len()),
+                Keysym::Up | Keysym::Left => self.state.move_selection(-1, Tile::ALL.len()),
+                Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                    self.activate_selected(qh); return;
+                }
+                Keysym::plus | Keysym::equal => {
+                    self.cc.set_volume(self.cc.volume + 0.05);
+                }
+                Keysym::minus => self.cc.set_volume(self.cc.volume - 0.05),
+                _ => {}
+            },
+            Panel::Notifications => match event.keysym {
+                Keysym::Down => self.state.move_selection(1, self.notifications.len()),
+                Keysym::Up => self.state.move_selection(-1, self.notifications.len()),
+                Keysym::Return | Keysym::KP_Enter | Keysym::Delete => {
+                    self.activate_selected(qh); return;
+                }
+                _ => {}
+            },
+            Panel::Settings => {
+                let controls = matcha_settings_ui::registry::controls_on(self.settings_win.page);
+                match event.keysym {
+                    Keysym::Down => self.state.move_selection(1, controls.len()),
+                    Keysym::Up => self.state.move_selection(-1, controls.len()),
+                    Keysym::Right | Keysym::Left => {
+                        let pages = matcha_settings_ui::registry::PAGES;
+                        let cur = pages.iter().position(|p| p.id == self.settings_win.page)
+                            .unwrap_or(0);
+                        let next = if event.keysym == Keysym::Right {
+                            (cur + 1) % pages.len()
+                        } else {
+                            (cur + pages.len() - 1) % pages.len()
+                        };
+                        self.settings_win.page = pages[next].id;
+                        self.state.selected = 0;
+                    }
+                    Keysym::Return | Keysym::KP_Enter => { self.activate_selected(qh); return; }
+                    Keysym::BackSpace => {
+                        self.settings_query.pop();
+                        if !self.settings_query.is_empty() {
+                            self.settings_win.search_and_land(&self.settings_query.clone());
+                        }
+                    }
+                    _ => if let Some(text) = typed {
+                        self.settings_query.push_str(&text);
+                        self.settings_win.search_and_land(&self.settings_query.clone());
+                        self.state.selected = 0;
+                    },
+                }
+            }
+            Panel::Wallpaper => {
+                let n = wp_catalog::WALLPAPERS.len();
+                match event.keysym {
+                    Keysym::Right => self.wallpaper_sel = (self.wallpaper_sel + 1).min(n - 1),
+                    Keysym::Left => self.wallpaper_sel = self.wallpaper_sel.saturating_sub(1),
+                    Keysym::Down => self.wallpaper_sel = (self.wallpaper_sel + 3).min(n - 1),
+                    Keysym::Up => self.wallpaper_sel = self.wallpaper_sel.saturating_sub(3),
+                    Keysym::Return | Keysym::KP_Enter => { self.activate_selected(qh); return; }
+                    _ => {}
+                }
+            }
+            Panel::Lock => match event.keysym {
+                Keysym::Return | Keysym::KP_Enter => { self.activate_selected(qh); return; }
+                Keysym::BackSpace => self.lock_screen.backspace(),
+                _ => if typed.is_some() { self.lock_screen.type_char(); },
+            },
+            Panel::AppGrid => {
+                let key = match event.keysym {
+                    Keysym::Left => Some(GridKey::Left),
+                    Keysym::Right => Some(GridKey::Right),
+                    Keysym::Up => Some(GridKey::Up),
+                    Keysym::Down => Some(GridKey::Down),
+                    Keysym::Page_Down => Some(GridKey::PageDown),
+                    Keysym::Page_Up => Some(GridKey::PageUp),
+                    Keysym::Home => Some(GridKey::Home),
+                    Keysym::End => Some(GridKey::End),
+                    Keysym::Return | Keysym::KP_Enter => Some(GridKey::Enter),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    match self.grid.handle_key(key) {
+                        GridEffect::Launch(id) => {
+                            self.launch_app(&id);
+                            self.hide_panel(qh);
+                            return;
+                        }
+                        GridEffect::Close => { self.hide_panel(qh); return; }
+                        GridEffect::None => {}
+                    }
+                } else if event.keysym == Keysym::BackSpace {
+                    let mut q = self.grid.query().to_string();
+                    q.pop();
+                    self.grid.set_query(&q);
+                } else if let Some(text) = typed {
+                    let q = format!("{}{}", self.grid.query(), text);
+                    self.grid.set_query(&q);
+                }
+            }
+            Panel::Overview => match event.keysym {
+                Keysym::Down | Keysym::Right =>
+                    self.state.move_selection(1, self.windows.len()),
+                Keysym::Up | Keysym::Left =>
+                    self.state.move_selection(-1, self.windows.len()),
+                Keysym::Return | Keysym::KP_Enter => { self.activate_selected(qh); return; }
+                _ => {
+                    if let Some(text) = typed {
+                        if let Ok(n) = text.parse::<u32>() {
+                            if (1..=9).contains(&n) {
+                                let _ = self.daemon(&["overview", "workspace", &n.to_string()]);
+                                self.workspace = n;
+                            }
+                        }
+                    }
+                }
+            },
+            Panel::None => {}
         }
         self.mark_panel_dirty();
         self.draw_dirty(qh);
@@ -872,66 +1565,292 @@ impl PointerHandler for App {
     fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>,
                      _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for event in events {
-            let kind = self.surfaces.iter()
-                .find(|s| s.layer.wl_surface() == &event.surface).map(|s| s.kind);
-            let Some(kind) = kind else { continue };
+            let surf = self.surfaces.iter()
+                .find(|s| s.layer.wl_surface() == &event.surface)
+                .map(|s| (s.kind, s.width as f32, s.height as f32));
+            let Some((kind, surf_w, surf_h)) = surf else { continue };
+            let (px, py) = (event.position.0 as f32, event.position.1 as f32);
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     if kind == Kind::Dock {
-                        self.state.dock_pointer = Some(event.position.0 as f32);
+                        self.state.dock_pointer = Some(px);
                         self.dock_hide_at = None;
                         if !self.state.dock_visible {
                             self.state.dock_visible = true;
                             self.resize_dock();
                         }
-                        for s in &mut self.surfaces { if s.kind == Kind::Dock { s.dirty = true; } }
+                        self.mark_dirty(Kind::Dock);
                     }
                 }
                 PointerEventKind::Leave { .. } => {
                     if kind == Kind::Dock {
                         self.state.dock_pointer = None;
                         self.dock_hide_at = Some(Instant::now() + Duration::from_millis(700));
-                        for s in &mut self.surfaces { if s.kind == Kind::Dock { s.dirty = true; } }
+                        self.mark_dirty(Kind::Dock);
                     }
                 }
-                PointerEventKind::Press { button, .. } if button == 0x110 => {
+                PointerEventKind::Press { button, .. } if button == 0x110 || button == 0x111 => {
                     if kind == Kind::Dock {
-                        if let Some(i) = dock_hit(&self.dock_apps,
-                                                  event.position.0 as f32,
-                                                  event.position.1 as f32) {
+                        if button == 0x111 {
+                            // Right-click dock: app grid entry point.
+                            let _ = self.daemon(&["app-grid", "toggle"]);
+                            continue;
+                        }
+                        if let Some(i) = dock_hit(&self.dock_apps, px, py) {
                             let action = self.dock_apps[i].action.clone();
                             if action == "trash" {
                                 let _ = Command::new("xdg-open").arg("trash:///").spawn();
-                            } else if let Some(app) =
-                                self.apps.iter().find(|a| a.id == action) {
-                                let mut parts = app.exec.split_whitespace();
-                                if let Some(cmd) = parts.next() {
-                                    let _ = Command::new(cmd).args(parts).spawn();
-                                }
+                            } else {
+                                self.launch_app(&action);
                             }
                         }
-                    } else if kind == Kind::Launcher {
-                        let y = event.position.1 as f32;
-                        let top = if self.state.query.is_empty() { 212.0 } else { 110.0 };
-                        if y >= top {
-                            let idx = ((y - top) / 54.0) as usize;
-                            if idx < self.rows_cache.as_ref().map(|(_, r, _)| r.len()).unwrap_or(0) {
-                                self.state.selected = idx;
-                                self.activate_selected(qh);
-                                return;
-                            }
+                    } else if kind == Kind::Bar {
+                        // Right cluster: clock -> notifications,
+                        // tray/control icons -> control center.
+                        if px > surf_w - 190.0 {
+                            let _ = self.daemon(&["notifications", "toggle"]);
+                        } else if px > surf_w - 330.0 {
+                            let _ = self.daemon(&["control-center", "toggle"]);
                         }
+                    } else if let Some(panel) = kind.panel() {
+                        let (rx, ry, rw, rh) = panel.rect_in(surf_w, surf_h);
+                        let inside = px >= rx && px < rx + rw && py >= ry && py < ry + rh;
+                        if !inside {
+                            // Outside-click dismiss (catcher surface).
+                            self.hide_panel(qh);
+                            return;
+                        }
+                        let (lx, ly) = (px - rx, py - ry);
+                        self.panel_click(panel, lx, ly, qh);
+                        return;
                     }
                 }
                 _ => {}
             }
         }
-        let _ = qh; // main loop draws, frame-paced; motion coalesces
+    }
+}
+
+impl App {
+    fn panel_click(&mut self, panel: Panel, lx: f32, ly: f32, qh: &QueueHandle<Self>) {
+        match panel {
+            Panel::Launcher => {
+                let top = if self.state.query.is_empty() { 212.0 } else { 110.0 };
+                if ly >= top {
+                    let idx = ((ly - top) / 54.0) as usize;
+                    if idx < 7 {
+                        self.state.selected = idx;
+                        self.activate_selected(qh);
+                        return;
+                    }
+                }
+            }
+            Panel::Clipboard => {
+                if ly >= 64.0 {
+                    let idx = ((ly - 64.0) / 54.0) as usize;
+                    if idx < self.clipboard.len() {
+                        self.state.selected = idx;
+                        self.activate_selected(qh);
+                        return;
+                    }
+                }
+            }
+            Panel::ControlCenter => {
+                let layout = surfaces_core::control_center::layout();
+                for (i, (tile, r)) in layout.tiles.iter().enumerate() {
+                    if lx >= r.x && lx < r.x + r.w && ly >= r.y && ly < r.y + r.h {
+                        self.state.selected = i;
+                        self.toggle_tile(*tile);
+                        return;
+                    }
+                }
+                // Slider cards: click sets value (local model; no
+                // system setter wired yet).
+                for (card, is_brightness) in
+                    [(layout.brightness_card, true), (layout.volume_card, false)] {
+                    if lx >= card.x && lx < card.x + card.w
+                        && ly >= card.y && ly < card.y + card.h {
+                        let v = ((lx - card.x - 44.0) / (card.w - 92.0)).clamp(0.0, 1.0);
+                        if is_brightness {
+                            self.cc.set_brightness(v);
+                        } else {
+                            self.cc.set_volume(v);
+                        }
+                        self.mark_panel_dirty();
+                        return;
+                    }
+                }
+            }
+            Panel::Notifications => {
+                if ly >= 60.0 {
+                    let idx = ((ly - 60.0) / 86.0) as usize;
+                    if idx < self.notifications.len() {
+                        self.state.selected = idx;
+                        self.mark_panel_dirty();
+                    }
+                }
+            }
+            Panel::Settings => {
+                if lx < 248.0 && ly >= 64.0 {
+                    let idx = ((ly - 64.0) / 46.0) as usize;
+                    if let Some(page) = matcha_settings_ui::registry::PAGES.get(idx) {
+                        self.settings_win.page = page.id;
+                        self.state.selected = 0;
+                    }
+                } else if ly >= 120.0 {
+                    let idx = ((ly - 120.0) / 56.0) as usize;
+                    let controls = matcha_settings_ui::registry::controls_on(self.settings_win.page);
+                    if idx < controls.len() {
+                        self.state.selected = idx;
+                        self.activate_selected(qh);
+                        return;
+                    }
+                }
+                self.mark_panel_dirty();
+            }
+            Panel::Wallpaper => {
+                let card_w = (880.0 - 48.0 - 32.0) / 3.0;
+                if ly >= 60.0 {
+                    let col = ((lx - 24.0) / (card_w + 16.0)) as usize;
+                    let row = ((ly - 60.0) / 194.0) as usize;
+                    let idx = row * 3 + col.min(2);
+                    if idx < wp_catalog::WALLPAPERS.len() {
+                        if self.wallpaper_sel == idx {
+                            self.activate_selected(qh);
+                            return;
+                        }
+                        self.wallpaper_sel = idx;
+                    }
+                }
+                self.mark_panel_dirty();
+            }
+            Panel::AppGrid => {
+                let cell_w = (880.0 - 96.0) / self.grid.cols.max(1) as f32;
+                if ly >= 96.0 {
+                    let col = ((lx - 48.0) / cell_w) as usize;
+                    let row = ((ly - 96.0) / 118.0) as usize;
+                    let idx = row * self.grid.cols.max(1) + col;
+                    if let Some(app) = self.grid.page_apps().get(idx).cloned() {
+                        self.launch_app(&app.id);
+                        self.hide_panel(qh);
+                        return;
+                    }
+                }
+            }
+            Panel::Overview => {
+                let card_w = (880.0 - 48.0 - 32.0) / 3.0;
+                if ly >= 112.0 {
+                    let col = ((lx - 24.0) / (card_w + 16.0)) as usize;
+                    let row = ((ly - 112.0) / 128.0) as usize;
+                    let idx = row * 3 + col.min(2);
+                    if idx < self.windows.len() {
+                        self.state.selected = idx;
+                        self.activate_selected(qh);
+                        return;
+                    }
+                } else if ly >= 56.0 && ly < 88.0 {
+                    let n = ((lx - 24.0) / 52.0) as u32 + 1;
+                    if (1..=9).contains(&n) {
+                        let _ = self.daemon(&["overview", "workspace", &n.to_string()]);
+                        self.workspace = n;
+                        self.mark_panel_dirty();
+                    }
+                }
+            }
+            Panel::Lock | Panel::None => {}
+        }
+        self.draw_dirty(qh);
     }
 }
 
 impl ShmHandler for App {
     fn shm_state(&mut self) -> &mut Shm { &mut self.shm }
+}
+
+impl ForeignToplevelListHandler for App {
+    fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelList {
+        &mut self.ext_toplevels
+    }
+    fn new_toplevel(&mut self, _: &Connection, _: &QueueHandle<Self>,
+                    _: smithay_client_toolkit::reexports::protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1) {
+        self.refresh_ext_windows();
+    }
+    fn update_toplevel(&mut self, _: &Connection, _: &QueueHandle<Self>,
+                       _: smithay_client_toolkit::reexports::protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1) {
+        self.refresh_ext_windows();
+    }
+    fn toplevel_closed(&mut self, _: &Connection, _: &QueueHandle<Self>,
+                       _: smithay_client_toolkit::reexports::protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1) {
+        self.refresh_ext_windows();
+    }
+}
+
+impl App {
+    fn refresh_ext_windows(&mut self) {
+        if self.window_source != WindowSource::ExtForeignToplevelList { return; }
+        self.windows = self.ext_toplevels.toplevels().iter()
+            .filter_map(|h| self.ext_toplevels.info(h))
+            .map(|info| WindowInfo {
+                app_id: info.app_id, title: info.title,
+                minimized: false, activated: false, fullscreen: false,
+            }).collect();
+        self.windows_changed();
+    }
+    fn refresh_wlr_windows(&mut self) {
+        if self.window_source != WindowSource::WlrForeignToplevel { return; }
+        self.windows = self.wlr_handles.values().map(|(_, info)| info.clone()).collect();
+        self.windows_changed();
+    }
+}
+
+/// zwlr-foreign-toplevel-management: stateful window truth
+/// (minimized/activated/fullscreen), preferred over ext list.
+impl Dispatch<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, ()> for App {
+    fn event(_: &mut Self, _: &zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1,
+             _: zwlr_foreign_toplevel_manager_v1::Event, _: &(),
+             _: &Connection, _: &QueueHandle<Self>) {}
+    wayland_client::event_created_child!(App,
+        zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, [
+            zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE =>
+                (zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ())
+        ]);
+}
+
+impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()> for App {
+    fn event(state: &mut Self,
+             handle: &zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
+             event: zwlr_foreign_toplevel_handle_v1::Event, _: &(),
+             _: &Connection, _: &QueueHandle<Self>) {
+        use zwlr_foreign_toplevel_handle_v1::Event;
+        let id = handle.id();
+        match event {
+            Event::Closed => {
+                state.wlr_handles.remove(&id);
+                handle.destroy();
+                state.refresh_wlr_windows();
+            }
+            Event::Done => state.refresh_wlr_windows(),
+            Event::Title { title } => {
+                state.wlr_handles.entry(id)
+                    .or_insert_with(|| (handle.clone(), WindowInfo::default()))
+                    .1.title = title;
+            }
+            Event::AppId { app_id } => {
+                state.wlr_handles.entry(id)
+                    .or_insert_with(|| (handle.clone(), WindowInfo::default()))
+                    .1.app_id = app_id;
+            }
+            Event::State { state: bytes } => {
+                // Enum: maximized=0 minimized=1 activated=2 fullscreen=3.
+                let info = &mut state.wlr_handles.entry(id)
+                    .or_insert_with(|| (handle.clone(), WindowInfo::default())).1;
+                info.minimized = bytes.contains(&1);
+                info.activated = bytes.contains(&2);
+                info.fullscreen = bytes.contains(&3);
+            }
+            _ => {}
+        }
+    }
 }
 
 delegate_compositor!(App);
@@ -942,6 +1861,7 @@ delegate_keyboard!(App);
 delegate_pointer!(App);
 delegate_layer!(App);
 delegate_registry!(App);
+delegate_foreign_toplevel_list!(App);
 impl ProvidesRegistryState for App {
     fn registry(&mut self) -> &mut RegistryState { &mut self.registry_state }
     registry_handlers![OutputState, SeatState];
@@ -949,8 +1869,10 @@ impl ProvidesRegistryState for App {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--proof") {
-        proof();
+    if let Some(i) = args.iter().position(|a| a == "--proof") {
+        let dir = args.get(i + 1).map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        proof(&dir);
         return;
     }
     if args.iter().any(|a| a == "--bench") {
@@ -969,7 +1891,40 @@ fn main() {
     let solid = matcha_settings::config::Config::load(
         &matcha_settings::config::default_path())
         .map(|c| c.solid_background).unwrap_or(false);
-    let dock_apps = build_dock(&apps, &icon_paths);
+    // Compositor window truth: wlr stateful > ext list > /proc.
+    let global_names: Vec<String> = globals.contents().clone_list().iter()
+        .map(|g| g.interface.clone()).collect();
+    let has_wlr = global_names.iter()
+        .any(|n| n == "zwlr_foreign_toplevel_manager_v1");
+    let has_ext = global_names.iter()
+        .any(|n| n == "ext_foreign_toplevel_list_v1");
+    let window_source = if has_wlr {
+        WindowSource::WlrForeignToplevel
+    } else if has_ext {
+        WindowSource::ExtForeignToplevelList
+    } else {
+        WindowSource::ProcFallback
+    };
+    if has_wlr {
+        let _ = globals.bind::<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, _, _>(
+            &qh, 1..=3, ());
+    }
+    let ext_toplevels = ForeignToplevelList::new(&globals, &qh);
+    println!("matcha-shell-ui: windows source={} (wlr={} ext={})",
+             window_source.label(), has_wlr, has_ext);
+    let grid_apps: Vec<AppEntry> = apps.iter().map(|a| AppEntry {
+        id: a.id.clone(),
+        name: a.name.clone(),
+        icon: matcha_launcher_extras::grid::IconRef::Theme(a.name.clone()),
+    }).collect();
+    let grid = AppGrid::new(grid_apps,
+        PINNED_DESKTOP_IDS.iter().map(|s| s.to_string()).collect());
+    let user = std::env::var("USER").unwrap_or_else(|_| "Matcha".into());
+    let lock_wallpaper = wp_catalog::wallpaper("matcha-dusk").unwrap();
+    let lock_screen = LockScreen::new(&user, minutes_now(),
+        &clock_string(), lock_wallpaper.id, lock_wallpaper.palette());
+    let dock_apps = build_dock(&apps, &icon_paths,
+        if window_source == WindowSource::ProcFallback { None } else { Some(&[]) });
     let mut app = App {
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
@@ -982,7 +1937,18 @@ fn main() {
         text: TextEngine::new(), icons: IconCache::default(),
         display_ptr: conn.display().id().as_ptr() as usize,
         gpu: None, gpu_failed: false,
-        last_poll: Instant::now() - Duration::from_secs(1),
+        cc: ControlCenter::default(),
+        notifications: Vec::new(), dnd: false,
+        settings_win: SettingsWindow { solid_background: solid, ..Default::default() },
+        settings_query: String::new(),
+        picker: Picker::default(), wallpaper_sel: 0,
+        lock_screen, grid, modk: None, hint: HintState::default(),
+        subscribe: None,
+        frame_reader: matcha_daemon_ipc::FrameReader::new(),
+        last_subscribe_try: Instant::now() - Duration::from_secs(10),
+        revision: 0, workspace: 1,
+        windows: Vec::new(), window_source, ext_toplevels,
+        wlr_handles: HashMap::new(), focused_app: "Files".into(),
         last_dock: Instant::now(),
         last_clock_check: Instant::now() - Duration::from_secs(2),
         dock_hide_at: None,
@@ -997,31 +1963,46 @@ fn main() {
         event_queue.flush().ok();
         if let Some(guard) = event_queue.prepare_read() {
             use std::os::fd::AsRawFd;
-            let fd = guard.connection_fd().as_raw_fd();
-            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let mut pfds = vec![libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN, revents: 0,
+            }];
+            if let Some(stream) = &app.subscribe {
+                pfds.push(libc::pollfd {
+                    fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0,
+                });
+            }
             let timeout = if app.surfaces.iter().any(|s| s.dirty) { 4 } else { 100 };
-            let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
-            if rc > 0 && pfd.revents & libc::POLLIN != 0 {
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as u64, timeout) };
+            if rc > 0 && pfds[0].revents & libc::POLLIN != 0 {
                 let _ = guard.read();
             } else {
                 drop(guard);
             }
+            if pfds.len() > 1 && pfds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                app.drain_subscribe(&qh);
+            }
         }
         event_queue.dispatch_pending(&mut app).expect("dispatch");
-        app.poll_daemon(&qh);
+        app.tick(&qh);
         app.draw_dirty(&qh);
         if app.exit { break; }
     }
 }
 
-/// Offscreen proof composite 2400x1500: bar + launcher + dock with
-/// pinned/running/badge/trash, plus clipboard. No wayland needed.
-fn proof() {
+/// Offscreen proofs, no Wayland needed: desktop composite 2400x1500
+/// plus every panel at full logical size. Written into `dir`.
+fn proof(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).expect("proof dir");
     let apps = scan_apps(&app_dirs());
     let icon_paths: HashMap<String, PathBuf> = apps.iter()
         .map(|a| (a.id.clone(), icon_path(&a.icon, &a.name))).collect();
-    let mut dock_apps = build_dock(&apps, &icon_paths);
-    if let Some(d) = dock_apps.iter_mut().find(|d| d.name == "Ardia") {
+    let mut dock_apps = build_dock(&apps, &icon_paths, None);
+    if dock_apps.len() < 8 {
+        // VM has few .desktop files; proof dock set shows real spacing.
+        dock_apps = proof_dock_apps();
+    }
+    if let Some(d) = dock_apps.iter_mut().find(|d| d.name == "Ardia" || d.name == "Photos") {
         d.badge = Some(2); d.running = true; d.windows = 2;
     }
     let mut text = TextEngine::new();
@@ -1030,6 +2011,15 @@ fn proof() {
              apps.len(),
              dock_apps.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
              text.font_report().summary());
+    let write = |name: &str, scene: &Surface, scale: f32,
+                 icons: &mut IconCache, text: &mut TextEngine| {
+        for e in cpu::prewarm_surface(scene, scale, icons) { eprintln!("icon: {e}"); }
+        let img = cpu::render_transparent(scene, scale, icons, text);
+        let path = dir.join(name);
+        img.write_png(&path).expect("write proof");
+        println!("proof {} {}x{}", path.display(), img.w, img.h);
+    };
+    // Desktop composite: bar + launcher + dock.
     let (w, h) = (2400.0f32, 1500.0f32);
     let mut s = Surface { logical_size: (w, h), ..Default::default() };
     s.quads.push(matcha_render::Quad::new(
@@ -1038,22 +2028,103 @@ fn proof() {
     let bar = menu_bar_live(w, false, false, "Files", "Thu Dec 24  1:15 AM");
     s.quads.extend(bar.quads); s.texts.extend(bar.texts); s.icons.extend(bar.icons);
     let rows = launcher_rows(&apps, "", &icon_paths);
+    let rows = if rows.len() < 4 { proof_launcher_rows() } else { rows };
     let favs = favorites(&apps, &icon_paths);
+    let favs = if favs.len() < 4 { proof_favorites() } else { favs };
     let mut l = launcher_live(&rows, 0, &favs, true, false, "", "Open", Some("Mod+K"));
     l.offset((w - LAUNCHER_W) / 2.0, 90.0);
     s.quads.extend(l.quads); s.texts.extend(l.texts); s.icons.extend(l.icons);
     let mut d = dock(&dock_apps, Some(dock_width(&dock_apps) / 2.0), true, false, false);
     d.offset((w - d.logical_size.0) / 2.0, h - 24.0 - d.logical_size.1);
     s.quads.extend(d.quads); s.texts.extend(d.texts); s.icons.extend(d.icons);
-    for e in cpu::prewarm_surface(&s, 1.0, &mut icons) { eprintln!("icon: {e}"); }
-    let img = cpu::render_transparent(&s, 1.0, &mut icons, &mut text);
-    img.write_png(std::path::Path::new("proof-layer-ui.png")).expect("write proof");
+    write("proof-desktop.png", &s, 1.0, &mut icons, &mut text);
+    // Launcher calculator + translate rows.
+    for (name, query) in [("proof-launcher-calc.png", "2 x 2"),
+                          ("proof-launcher-translate.png", "thank you in spanish")] {
+        let mut rows = launcher_rows(&apps, query, &icon_paths);
+        if let Some((extra, _)) = panels::extra_launcher_row(query, today()) {
+            rows.insert(0, extra);
+        }
+        let scene = launcher_live(&rows, 0, &[], false, false, query,
+                                  "Copy", Some("Mod+K  Actions"));
+        write(name, &scene, 1.0, &mut icons, &mut text);
+    }
+    // Mod+K menu over launcher.
+    let ctx = ActionContext {
+        item_title: Some("Ghostty".into()), is_app: true, ..Default::default()
+    };
+    let mut hint = HintState::default();
+    let menu = ActionsMenu::open(ModkPage::Launcher, &ctx, &mut hint);
+    let mut scene = launcher_live(&proof_launcher_rows(), 0, &proof_favorites(),
+                                  false, false, "", "Open", Some("Mod+K  Actions"));
+    let overlay = panels::modk_menu(&menu.actions, 0, LAUNCHER_W, LAUNCHER_H, false);
+    scene.quads.extend(overlay.quads);
+    scene.texts.extend(overlay.texts);
+    write("proof-modk.png", &scene, 1.0, &mut icons, &mut text);
+    // Panels at full logical size.
+    let cc = ControlCenter::default();
+    write("proof-control-center.png", &panels::control_center(&cc, false),
+          1.0, &mut icons, &mut text);
+    let notifs = vec![
+        (3, "Matcha".to_string(), "Daemon subscribe connected".to_string()),
+        (2, "Matcha".to_string(), "Wallpaper set to Matcha Dusk".to_string()),
+        (1, "Matcha".to_string(), "Control center tile wifi on".to_string()),
+    ];
+    write("proof-notifications.png", &panels::notifications(&notifs, false, 0, false),
+          1.0, &mut icons, &mut text);
+    write("proof-settings.png",
+          &panels::settings(&SettingsWindow::default(), 0, "", false),
+          1.0, &mut icons, &mut text);
+    write("proof-wallpaper.png", &panels::wallpaper(&Picker::default(), 0, false),
+          1.0, &mut icons, &mut text);
+    let grid_apps: Vec<AppEntry> = if apps.len() >= 14 {
+        apps.iter().map(|a| AppEntry {
+            id: a.id.clone(), name: a.name.clone(),
+            icon: matcha_launcher_extras::grid::IconRef::Theme(a.name.clone()),
+        }).collect()
+    } else {
+        matcha_launcher_extras::grid::seed_catalog()
+    };
+    let grid = AppGrid::new(grid_apps, vec![]);
+    write("proof-app-grid.png", &panels::app_grid(&grid, &|id| {
+        // VM proof stand-ins: Breeze fixtures for existing apps,
+        // owned icons for Matcha surfaces. On matcha the scanned
+        // desktop entries resolve real icons through icon_paths.
+        icon_paths.get(id).cloned().unwrap_or_else(|| match id {
+            "files" => breeze_icon("apps/48/system-file-manager.svg"),
+            "settings" => owned_icon("settings.svg"),
+            "launcher" => owned_icon("launcher.svg"),
+            "clipboard" => owned_icon("clipboard.svg"),
+            "ghostty" | "konsole" => breeze_icon("apps/48/utilities-terminal.svg"),
+            "ardia" | "firefox" => breeze_icon("apps/48/internet-web-browser.svg"),
+            "kate" | "zed" | "code" => breeze_icon("apps/48/kate.svg"),
+            "ark" => breeze_icon("apps/48/ark.svg"),
+            "spotify" | "vlc" => breeze_icon("apps/48/amarok.svg"),
+            "gimp" | "blender" | "spectacle" => breeze_icon("apps/48/gwenview.svg"),
+            _ => breeze_icon("apps/48/system-file-manager.svg"),
+        })
+    }, false), 1.0, &mut icons, &mut text);
+    let windows = vec![
+        WindowInfo { app_id: "com.mitchellh.ghostty".into(), title: "matcha-shell".into(),
+                     minimized: false, activated: true, fullscreen: false },
+        WindowInfo { app_id: "ardia".into(), title: "Matcha Shell roadmap".into(),
+                     minimized: false, activated: false, fullscreen: false },
+        WindowInfo { app_id: "steam".into(), title: "Steam".into(),
+                     minimized: true, activated: false, fullscreen: false },
+    ];
+    write("proof-overview.png",
+          &panels::overview(&windows, 1, "wlr-foreign-toplevel", 0, false),
+          1.0, &mut icons, &mut text);
+    let wp = wp_catalog::wallpaper("matcha-dusk").unwrap();
+    let mut lock = LockScreen::new("Brayan", 1 * 60 + 52,
+                                   "Thursday, December 24", wp.id, wp.palette());
+    for _ in 0..6 { lock.type_char(); }
+    write("proof-lock.png", &panels::lock(&lock, 1920.0, 1080.0),
+          1.0, &mut icons, &mut text);
     let c = clipboard(&[("hello from clipboard".into(), true),
                         ("2 x 2 = 4".into(), false)], 0, false);
-    for e in cpu::prewarm_surface(&c, 1.5, &mut icons) { eprintln!("icon: {e}"); }
-    let img = cpu::render(&c, 1.5, &mut icons, &mut text);
-    img.write_png(std::path::Path::new("proof-clipboard.png")).expect("write clipboard");
-    // Dock closeup: full proof set, pointer at center icon, 2x.
+    write("proof-clipboard.png", &c, 1.0, &mut icons, &mut text);
+    // Dock closeup at 2x.
     let mut apps2 = proof_dock_apps();
     if let Some(d) = apps2.iter_mut().find(|d| d.name == "Photos") {
         d.badge = Some(2); d.running = true; d.windows = 2;
@@ -1066,10 +2137,7 @@ fn proof() {
         matcha_render::Color::hex(0x3a4034, 1.0), matcha_render::QuadKind::Solid));
     d.offset(40.0, 40.0);
     bg.quads.extend(d.quads); bg.texts.extend(d.texts); bg.icons.extend(d.icons);
-    for e in cpu::prewarm_surface(&bg, 2.0, &mut icons) { eprintln!("icon: {e}"); }
-    let img = cpu::render_transparent(&bg, 2.0, &mut icons, &mut text);
-    img.write_png(std::path::Path::new("proof-dock.png")).expect("write dock proof");
-    println!("proof written proof-layer-ui.png proof-clipboard.png proof-dock.png");
+    write("proof-dock.png", &bg, 2.0, &mut icons, &mut text);
 }
 
 /// CPU frame-cost bench: scene build + transparent render, icons/text
@@ -1139,6 +2207,36 @@ mod dock_filter_tests {
         let bg = RunningInfo { count: 1, background_only: true };
         assert!(is_dock_background(&app("z", "Zed", "zed"), Some(&bg)),
                 "all instances background-flagged");
+    }
+    #[test]
+    fn compositor_windows_drive_dock() {
+        let apps = vec![
+            app("com.mitchellh.ghostty", "Ghostty", "ghostty"),
+            app("steam", "Steam", "steam"),
+            app("ardia", "Ardia", "ardia"),
+            app("kate", "Kate", "kate"),
+        ];
+        let windows = vec![
+            WindowInfo { app_id: "com.mitchellh.ghostty".into(), title: "a".into(),
+                         minimized: false, activated: true, fullscreen: false },
+            WindowInfo { app_id: "com.mitchellh.ghostty".into(), title: "b".into(),
+                         minimized: false, activated: false, fullscreen: false },
+            WindowInfo { app_id: "kate".into(), title: "notes".into(),
+                         minimized: true, activated: false, fullscreen: false },
+        ];
+        let dock = build_dock(&apps, &HashMap::new(), Some(&windows));
+        let ghostty = dock.iter().find(|d| d.name == "Ghostty").unwrap();
+        assert!(ghostty.running && ghostty.windows == 2 && !ghostty.minimized);
+        let steam = dock.iter().find(|d| d.name == "Steam").unwrap();
+        assert!(!steam.running && steam.windows == 0,
+                "pinned but no window: no dot, no /proc guessing");
+        let kate = dock.iter().find(|d| d.name == "Kate").unwrap();
+        assert!(kate.running && kate.minimized && kate.separator_before,
+                "minimized after separator");
+        assert_eq!(dock.last().unwrap().name, "Trash");
+        // Empty compositor list: pinned only + trash.
+        let dock = build_dock(&apps, &HashMap::new(), Some(&[]));
+        assert!(dock.iter().all(|d| !d.running));
     }
     #[test]
     fn real_window_apps_stay_in_dock() {

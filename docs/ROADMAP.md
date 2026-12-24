@@ -1,6 +1,18 @@
 # Matcha Shell Roadmap and Wiring Plan
 
-Updated 2026-12-24. VM only, matcha off. Live Umbriel/Noctalia/dotfiles untouched.
+Updated 2026-12-24. VM only, matcha off.
+
+Integration landed on main after this doc was written: perf, wgpu
+presentation, desktop surfaces, and roadmap merged in order; daemon
+gained exclusive panels, named visibility, revision + subscribe
+(polling killed), spec verbs with validation; shell-ui wires every
+panel as a `matcha-*` layer surface (exclusive keyboard, outside-click
+/Esc, created on show, destroyed on hide), calculator/translate rows,
+Mod+K actions menu, and foreign-toplevel window truth
+(wlr stateful > ext list > /proc fallback, source logged). Hermes
+branches stay parked for icon redo (P3). Remaining honest gaps:
+lock authentication, Umbriel blur ack, badges source, slider setters,
+clipboard paste, fractional scale. Live Umbriel/Noctalia/dotfiles untouched.
 Nothing installed, published, or pushed. Brayan eye decides design; this doc
 decides order, wiring, and proof gates.
 
@@ -43,14 +55,14 @@ Umbriel (compositor: windows, tiling, focus, workspaces, blur, VRR, Mod+G)
     Mod+N     -> matcha-shell msg notifications toggle
     Mod+Z     -> matcha-settings
     Mod+E luciole, Mod+G workspace 9, Mod+P color-pick: UNCHANGED
-  layer_rule blur: ^matcha-(bar|dock|launcher|clipboard|control|notifications|...)$
+  layer_rule blur: ^matcha-(bar|dock|launcher|clipboard|control-center|notifications|settings|wallpaper|lock|app-grid|overview)$
         |
         v
 matcha-daemon (Unix socket 0600, framed v1 protocol)
   owns: panel visibility, command registry, clipboard store (pinned survive
         clear), calculator, settings revision, plugin registry (local only)
   clients: matcha-shell msg (binds), shell-ui, settings, launcher, files
-  TODO: subscribe/push events + revision, kill 250ms polling
+  subscribe/push events + revision DONE (shell-ui polls fds, not status)
         |
         +--> shell-ui (SCTK layer-shell, namespaces matcha-*)
         |      bar exclusive 32 clear default, dock exclusive 0 smart
@@ -133,7 +145,7 @@ still running, decide handling before TTY, never kill without Brayan call.
 ## Blockers
 
 - Umbriel window/blur IPC richness unknown; P2 may need upstream patch.
-- Daemon polling 250ms until subscribe lands; clipboard paste not wired.
+- Clipboard paste not wired; lock auth not wired (no unlock verb).
 - Fractional scale integer-only; matcha daily 1.0 so not blocking Brayan.
 - GitHub creation blocked on Brayan sign-in/passkey; local Git only.
 - FigCraft binary stale; design source rebuild owed.

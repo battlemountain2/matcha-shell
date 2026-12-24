@@ -1,6 +1,6 @@
 # matcha-daemon-ipc
 
-A Linux session daemon and a one-request CLI, built with Rust's standard library. The daemon owns panel and dock visibility, counters and clipboard history. A future shell will render the UI. The CLI sends a request over a local Unix stream socket and prints the decoded reply.
+A Linux session daemon and a CLI, built with Rust's standard library plus the in-repo surface models (surfaces-core, settings-ui). The daemon owns exclusive panel visibility, dock, control-center tiles, notifications, wallpaper picker, counters and clipboard history. Every mutation bumps a revision counter; `subscribe` streams status events on revision change so shell-ui never polls. A future shell will render the UI. The CLI sends a request over a local Unix stream socket and prints the decoded reply.
 
 ## Run offline
 
@@ -67,13 +67,19 @@ IDs are unsigned decimal u64 values. The server echoes the numeric ID, using zer
 | Verb and arguments | Successful fields | Command errors |
 | --- | --- | --- |
 | `ping` | `pong` | — |
-| `status` | `protocol=1 panels=N dock=N clipboard=N notifications=N wallpaper=N` | — |
+| `status` | Named fields: `protocol=1 revision=N panel=NAME panels=N launcher=N clipboard_panel=N control_center=N notifications_panel=N wallpaper_panel=N app_grid=N settings_panel=N overview=N lock_panel=N dock=N clipboard=N notifications=N dnd=N wallpaper=N wallpaper_current=ID accent=#hex workspace=N tile_*=N` | — |
+| `subscribe [SINCE]` | `ok` snapshot (status fields), then `1 0 event <status fields>` per revision change, heartbeat every 30s | E_BAD_ARGS |
 | `help`, `commands list` | One field per registry row containing verb, usage, description and hint separated by decoded tabs | — |
-| `launcher ACTION`, `clipboard ACTION`, `control-center ACTION`, `notifications ACTION`, `wallpaper ACTION`, `dock ACTION` | `shown` or `hidden` | E_BAD_ARGS |
+| `launcher|clipboard|control-center|notifications|wallpaper|app-grid|settings|overview|lock|dock ACTION` (ACTION toggle/show/hide/status) | `shown` or `hidden` (lock status: `locked`/`unlocked`) | E_BAD_ARGS |
+| `control-center tile TILE on|off|toggle` | `tile=TILE state=on|off` | E_BAD_ARGS, E_NOT_FOUND |
+| `notifications list [LIMIT]`, `dismiss ID`, `dnd on|off|toggle` | `ID APP TITLE` rows / ID / `dnd=on|off` | E_BAD_ARGS, E_NOT_FOUND |
+| `wallpaper set ID_OR_PATH`, `list`, `tint` | `wallpaper=... accent=#hex` / catalog rows / `accent=#hex wallpaper=...` | E_BAD_ARGS, E_NOT_FOUND |
+| `settings open [PAGE]`, `settings search QUERY` | `delegated=matcha-settings executed=false page=PAGE` (panel shown) | E_BAD_ARGS, E_NOT_FOUND |
+| `overview workspace N` (1-9) | `workspace=N delegated=umbriel executed=false` | E_BAD_ARGS |
 | `panel-toggle PANEL`, `panel-show PANEL`, `panel-hide PANEL` | Same as panel ACTION | E_BAD_ARGS |
 | `dock-toggle`, `dock-show`, `dock-hide` | Same as dock ACTION | — |
 | `wallpaper next`, `wallpaper-next` | Incremented counter | E_INTERNAL |
-| `notifications post TEXT` | Incremented count, text discarded | E_BAD_ARGS, E_INTERNAL |
+| `notifications post TEXT` | Count; text stored (512 byte cap) | E_BAD_ARGS |
 | `notifications clear` | `0` | — |
 | `lock` | `delegated=matcha-lock executed=false` | — |
 | `files open` | `delegated=matcha-files executed=false` | — |
@@ -84,7 +90,7 @@ IDs are unsigned decimal u64 values. The server echoes the numeric ID, using zer
 | `clipboard pin ID`, `clipboard unpin ID`, `clipboard remove ID` | Affected ID | E_BAD_ARGS, E_NOT_FOUND |
 | `clipboard clear` | Number of remaining entries | — |
 
-ACTION is toggle, show or hide. PANEL is any of the five panel names above, excluding dock. Panels start hidden, the dock starts shown, and counts start at zero. Status counts visible panels, dock visibility as 0 or 1, history entries, notifications and wallpaper advances.
+ACTION is toggle, show, hide or status. PANEL is any of launcher, clipboard, control-center, notifications, wallpaper, app-grid, settings, overview, lock (excluding dock). Panels are mutually exclusive: showing one hides the rest, structurally (one `panel` slot). Panels start hidden, the dock starts shown, revision starts at 0 and bumps only on mutation. Focus tile and notification DND are one switch. There is no lock unlock verb, ever.
 
 Unknown verbs return E_UNKNOWN_VERB. All known verbs can return E_BAD_ARGS for incorrect arguments. E_FRAME also covers missing verbs and malformed IDs. E_INTERNAL covers unavailable shared state or exhausted counters.
 
@@ -103,10 +109,10 @@ Verified on the VM outside any sandbox (2026-12-23): 10 unit tests + 5 integrati
 
 ## Integration files and limits
 
-- `Cargo.toml` and `Cargo.lock` define the package with no dependencies. Cargo discovers both binaries automatically.
+- `Cargo.toml` depends only on in-repo `surfaces-core` and `matcha-settings-ui` models. Cargo discovers both binaries automatically.
 - `src/lib.rs` exposes path selection, bind, serve, client and framing helpers, plus unit tests.
 - `src/state.rs` holds the command registry, dispatcher, clipboard and dictionary. `src/calc.rs` parses expressions.
 - `src/bin/matcha-daemon.rs` and `src/bin/matcha-shell.rs` are the process entry points.
 - `tests/socket.rs` and `smoke.sh` cover real sockets and CLI behavior.
 
-Each connection gets a thread (unbounded; no connection cap, no per-frame deadline beyond a 5s read/write timeout, so a trickling client can hold a thread). A shared `Arc<Mutex<State>>` serializes command handling. There is no D-Bus interface and no event push: the shell must poll `status` until a subscribe verb exists. Auth is socket permissions only: no SO_PEERCRED peer check, no parent-directory ownership/mode validation for pre-existing dirs (matters for the /tmp fallback), and a brief bind-to-chmod window where umask applies. Stale-socket removal has no lockfile, so two simultaneous starts can race. No signal cleanup, so the socket file can outlive the daemon (next start rebinds it). Clipboard data is process memory only, plaintext, with no Wayland clipboard sync or persistence. Lock and Files are delegated without executing processes: something else must spawn matcha-lock / matcha-files. Calculator is f64 (no hex, no scientific notation, `x` always means multiply). Translate is a tiny offline dictionary stub, unknown words bracketed. Plugins are local-only by design and remain unimplemented: no plugin verb, no loading. Shell visual tokens (opacity/blur/dock magnification) are deliberately not in the daemon.
+Each connection gets a thread (unbounded; no connection cap, no per-frame deadline beyond a 5s read/write timeout, so a trickling client can hold a thread). A shared `Arc<Mutex<State>>` serializes command handling. There is no D-Bus interface; event push is the `subscribe` verb (snapshot + revision events + 30s heartbeat). Auth is socket permissions only: no SO_PEERCRED peer check, no parent-directory ownership/mode validation for pre-existing dirs (matters for the /tmp fallback), and a brief bind-to-chmod window where umask applies. Stale-socket removal has no lockfile, so two simultaneous starts can race. No signal cleanup, so the socket file can outlive the daemon (next start rebinds it). Clipboard data is process memory only, plaintext, with no Wayland clipboard sync or persistence. Lock and Files are delegated without executing processes: something else must spawn matcha-lock / matcha-files. Calculator is f64 (no hex, no scientific notation, `x` always means multiply). Translate is a tiny offline dictionary stub, unknown words bracketed. Plugins are local-only by design and remain unimplemented: no plugin verb, no loading. Shell visual tokens (opacity/blur/dock magnification) are deliberately not in the daemon.

@@ -2,3 +2,7 @@
 name = "matcha-daemon-ipc"
 version = "0.1.0"
 edition = "2021"
+
+[dependencies]
+surfaces-core = { path = "../surfaces-core" }
+matcha-settings-ui = { path = "../settings-ui" }

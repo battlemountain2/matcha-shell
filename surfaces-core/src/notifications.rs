@@ -81,6 +81,11 @@ impl NotificationCenter {
         self.do_not_disturb = on;
     }
 
+    /// All items, newest first (daemon list / panel rendering).
+    pub fn items(&self) -> &[Notification] {
+        &self.items
+    }
+
     pub fn count(&self) -> usize {
         self.items.len()
     }

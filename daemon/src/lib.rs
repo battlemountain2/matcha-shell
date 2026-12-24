@@ -1,7 +1,7 @@
 mod calc;
 mod state;
-pub use state::{State, COMMANDS};
-use std::{env, fs, io::{self, Read, Write, ErrorKind}, os::unix::{fs::{DirBuilderExt, PermissionsExt, FileTypeExt}, net::{UnixListener, UnixStream}}, path::{Path, PathBuf}, sync::{Arc, Mutex}, thread, time::Duration};
+pub use state::{State, COMMANDS, PANELS};
+use std::{env, fs, io::{self, Read, Write, ErrorKind}, os::unix::{fs::{DirBuilderExt, PermissionsExt, FileTypeExt}, net::{UnixListener, UnixStream}}, path::{Path, PathBuf}, sync::{Arc, Condvar, Mutex}, thread, time::Duration};
 
 pub fn resolve(explicit: Option<PathBuf>, socket: Option<PathBuf>, runtime: Option<PathBuf>, uid: u32) -> PathBuf {
     explicit.or(socket)
@@ -99,13 +99,22 @@ fn error(id: &str, code: &str, msg: &str) -> Vec<String> {
     ["1", id, "err", code, msg].map(String::from).into()
 }
 
-fn connection(stream: UnixStream, state: Arc<Mutex<State>>) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    handle(&stream, &stream, state)
+/// Shared daemon state. `changed` fires whenever a request bumps the
+/// state revision, waking every `subscribe` connection so shell-ui
+/// never polls `status`.
+#[derive(Default)]
+pub struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
 }
 
-fn handle(mut reader: impl Read, mut stream: impl Write, state: Arc<Mutex<State>>) -> io::Result<()> {
+fn connection(stream: UnixStream, shared: Arc<Shared>) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    handle(&stream, &stream, shared)
+}
+
+fn handle(mut reader: impl Read, mut stream: impl Write, shared: Arc<Shared>) -> io::Result<()> {
     loop {
         let req = match read_frame(&mut reader) {
             Ok(Some(f)) => f,
@@ -114,7 +123,20 @@ fn handle(mut reader: impl Read, mut stream: impl Write, state: Arc<Mutex<State>
             Err(e) if e.kind() == ErrorKind::InvalidData => return write_frame(&mut stream, &error("0", "E_FRAME", &e.to_string())),
             Err(_) => return Ok(())
         };
-        let reply = state.lock().map(|mut s|s.request(&req)).unwrap_or_else(|_| error(req.get(1).map(String::as_str).unwrap_or("0"), "E_INTERNAL", "state unavailable"));
+        if req.get(2).map(String::as_str) == Some("subscribe") && req.first().map(String::as_str) == Some("1") {
+            return subscribe(&mut stream, &shared, &req);
+        }
+        let (reply, mutated) = match shared.state.lock() {
+            Ok(mut s) => {
+                let before = s.revision();
+                let reply = s.request(&req);
+                (reply, s.revision() != before)
+            }
+            Err(_) => (error(req.get(1).map(String::as_str).unwrap_or("0"), "E_INTERNAL", "state unavailable"), false),
+        };
+        if mutated {
+            shared.changed.notify_all();
+        }
         if let Err(e) = write_frame(&mut stream, &reply) {
             if e.kind() != ErrorKind::InvalidData {
                 return Err(e);
@@ -124,8 +146,89 @@ fn handle(mut reader: impl Read, mut stream: impl Write, state: Arc<Mutex<State>
     }
 }
 
+/// `subscribe [SINCE]`: one `ok` snapshot frame, then an `event` frame
+/// (id 0, same named fields as `status`) on every revision change.
+/// A heartbeat frame every 30s proves the pipe and reaps dead peers.
+fn subscribe(stream: &mut impl Write, shared: &Shared, req: &[String]) -> io::Result<()> {
+    let id = req.get(1).cloned().unwrap_or_else(|| "0".into());
+    let valid_since = match req.get(3) {
+        None => true,
+        Some(s) => !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && req.len() == 4,
+    };
+    if !valid_since || req.len() > 4 {
+        return write_frame(&mut *stream, &error(&id, "E_BAD_ARGS", "invalid arguments"));
+    }
+    let mut last = {
+        let state = shared.state.lock().map_err(|_| invalid("state unavailable"))?;
+        let mut reply = vec!["1".to_string(), id, "ok".to_string()];
+        reply.extend(state.status_fields());
+        write_frame(&mut *stream, &reply)?;
+        state.revision()
+    };
+    loop {
+        let state = shared.state.lock().map_err(|_| invalid("state unavailable"))?;
+        let (state, timeout) = shared.changed
+            .wait_timeout_while(state, Duration::from_secs(30), |s| s.revision() == last)
+            .map_err(|_| invalid("state unavailable"))?;
+        if state.revision() != last {
+            last = state.revision();
+            let mut event = vec!["1".to_string(), "0".to_string(), "event".to_string()];
+            event.extend(state.status_fields());
+            drop(state);
+            write_frame(&mut *stream, &event)?;
+        } else if timeout.timed_out() {
+            let beat = ["1", "0", "heartbeat", &format!("revision={last}")];
+            drop(state);
+            write_frame(&mut *stream, &beat)?;
+        }
+    }
+}
+
+/// Incremental frame parser for event-loop clients (shell-ui polls the
+/// subscribe socket next to the Wayland fd and feeds chunks here).
+#[derive(Default)]
+pub struct FrameReader {
+    buf: Vec<u8>,
+}
+impl FrameReader {
+    pub fn new() -> Self { Self::default() }
+    pub fn push(&mut self, bytes: &[u8]) -> io::Result<Vec<Vec<String>>> {
+        self.buf.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        loop {
+            if self.buf.len() < 4 { break; }
+            let n = u32::from_be_bytes(self.buf[..4].try_into().unwrap()) as usize;
+            if n > MAX { return Err(invalid("frame too large")); }
+            if self.buf.len() < 4 + n { break; }
+            let payload: Vec<u8> = self.buf.drain(..4 + n).skip(4).collect();
+            let text = std::str::from_utf8(&payload).map_err(|_| invalid("invalid UTF-8"))?;
+            out.push(text.split('\t').map(decode).collect::<Result<_, _>>()?);
+        }
+        Ok(out)
+    }
+}
+
+/// Open a subscribe connection: sends the request, reads the snapshot
+/// reply, returns the stream set nonblocking plus the snapshot fields.
+/// Event frames then arrive as `1 0 event <status fields...>`.
+pub fn subscribe_stream(path: &Path) -> io::Result<(UnixStream, Vec<String>)> {
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    write_frame(&mut stream, &["1", "1", "subscribe"])?;
+    let reply = read_frame(&stream)?.ok_or_else(|| invalid("missing reply"))?;
+    let fields = match reply.as_slice() {
+        [v, id, status, fields @ ..] if v == "1" && id == "1" && status == "ok" => fields.to_vec(),
+        [v, _, status, code, msg] if v == "1" && status == "err" =>
+            return Err(io::Error::other(format!("{code} {msg}"))),
+        _ => return Err(invalid("invalid reply")),
+    };
+    stream.set_nonblocking(true)?;
+    Ok((stream, fields))
+}
+
 pub fn serve(listener: UnixListener) -> io::Result<()> {
-    let state = Arc::new(Mutex::new(State::default()));
+    let state = Arc::new(Shared::default());
     for stream in listener.incoming() {
         // Transient accept/spawn errors (EMFILE, ECONNABORTED, ...) must not kill the daemon.
         let stream = match stream {
@@ -188,7 +291,7 @@ mod tests {
     fn registry() {
         let mut state = State::default();
         let mut verbs = vec![];
-        for line in ["ping", "status", "help", "commands list", "launcher toggle", "clipboard list", "control-center hide", "notifications clear", "wallpaper next", "dock show", "lock", "files open", "calculator query 1", "translate en-es hello", "panel-toggle launcher", "panel-show clipboard", "panel-hide wallpaper", "dock-toggle", "dock-show", "dock-hide", "wallpaper-next"] {
+        for line in ["ping", "status", "help", "commands list", "launcher toggle", "clipboard list", "control-center hide", "notifications clear", "wallpaper next", "dock show", "lock", "files open", "calculator query 1", "translate en-es hello", "panel-toggle launcher", "panel-show clipboard", "panel-hide wallpaper", "dock-toggle", "dock-show", "dock-hide", "wallpaper-next", "settings open", "app-grid toggle", "overview show", "subscribe"] {
             assert_eq!(send(&mut state, line)[2], "ok", "{line}");
             verbs.push(line.split_whitespace().next().unwrap())
         }
@@ -253,6 +356,90 @@ mod tests {
     }
 
     #[test]
+    fn panel_exclusivity_and_named_visibility() {
+        let mut s = State::default();
+        send(&mut s, "launcher show");
+        send(&mut s, "control-center show");
+        let status = send(&mut s, "status");
+        let has = |f: &str| status.iter().any(|x| x == f);
+        assert!(has("panel=control-center") && has("launcher=0")
+            && has("control_center=1") && has("panels=1"), "{status:?}");
+        // Every panel name round-trips through panel-toggle and status.
+        for panel in PANELS {
+            assert_eq!(send(&mut s, &format!("panel-show {panel}"))[3], "shown");
+            assert!(send(&mut s, "status").iter()
+                .any(|x| x == &format!("panel={panel}")));
+            assert_eq!(send(&mut s, &format!("panel-hide {panel}"))[3], "hidden");
+        }
+        assert_eq!(send(&mut s, "panel-show bogus")[3], "E_BAD_ARGS");
+        assert_eq!(send(&mut s, "lock status")[3], "unlocked");
+        send(&mut s, "lock");
+        assert_eq!(send(&mut s, "lock status")[3], "locked");
+        assert_eq!(send(&mut s, "lock unlock")[3], "E_BAD_ARGS");
+    }
+
+    #[test]
+    fn revision_bumps_only_on_mutation() {
+        let mut s = State::default();
+        let r0 = s.revision();
+        send(&mut s, "status");
+        send(&mut s, "ping");
+        send(&mut s, "launcher hide"); // already hidden: no change
+        assert_eq!(s.revision(), r0);
+        send(&mut s, "launcher show");
+        assert_eq!(s.revision(), r0 + 1);
+        send(&mut s, "notifications post hi");
+        assert_eq!(s.revision(), r0 + 2);
+    }
+
+    #[test]
+    fn spec_verbs_and_validation() {
+        let mut s = State::default();
+        assert_eq!(&send(&mut s, "control-center tile wifi off")[3..],
+                   ["tile=wifi", "state=off"]);
+        assert_eq!(send(&mut s, "control-center tile bogus on")[3], "E_NOT_FOUND");
+        assert_eq!(send(&mut s, "control-center tile wifi sideways")[3], "E_BAD_ARGS");
+        assert_eq!(send(&mut s, "notifications dnd on")[3], "dnd=on");
+        assert!(send(&mut s, "status").iter().any(|x| x == "tile_focus=1"));
+        send(&mut s, "notifications post hello");
+        let list = send(&mut s, "notifications list 5");
+        assert_eq!(list[3], "1 Matcha hello");
+        assert_eq!(send(&mut s, "notifications dismiss 1")[3], "1");
+        assert_eq!(send(&mut s, "notifications dismiss 1")[3], "E_NOT_FOUND");
+        assert_eq!(send(&mut s, "notifications list 0")[3], "E_BAD_ARGS");
+        assert_eq!(send(&mut s, "notifications list 999")[3], "E_BAD_ARGS");
+        let set = send(&mut s, "wallpaper set plum-night");
+        assert_eq!(set[3], "wallpaper=plum-night");
+        assert!(set[4].starts_with("accent=#"), "{set:?}");
+        assert_eq!(send(&mut s, "wallpaper set /no/such/file.png")[3], "E_NOT_FOUND");
+        assert!(send(&mut s, "wallpaper tint")[3].starts_with("accent=#"));
+        assert_eq!(send(&mut s, "wallpaper list").len(), 3 + 6);
+        assert_eq!(send(&mut s, "settings open appearance")[5], "page=appearance");
+        assert_eq!(send(&mut s, "settings open bogus")[3], "E_NOT_FOUND");
+        assert_eq!(send(&mut s, "overview workspace 9")[3], "workspace=9");
+        assert_eq!(send(&mut s, "overview workspace 10")[3], "E_BAD_ARGS");
+        assert_eq!(send(&mut s, "overview workspace x")[3], "E_BAD_ARGS");
+        assert_eq!(send(&mut s, "app-grid status")[3], "hidden");
+        let long = "x".repeat(600);
+        assert_eq!(send(&mut s, &format!("notifications post {long}"))[3], "E_BAD_ARGS");
+    }
+
+    #[test]
+    fn frame_reader_incremental() {
+        let mut bytes = vec![];
+        write_frame(&mut bytes, &["1", "0", "event", "panel=launcher"]).unwrap();
+        write_frame(&mut bytes, &["1", "0", "heartbeat", "revision=3"]).unwrap();
+        let mut reader = FrameReader::new();
+        let mut frames = vec![];
+        for chunk in bytes.chunks(3) {
+            frames.extend(reader.push(chunk).unwrap());
+        }
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0][3], "panel=launcher");
+        assert_eq!(frames[1][2], "heartbeat");
+    }
+
+    #[test]
     fn translation() {
         let mut s = State::default();
         assert_eq!(&send(&mut s, "translate es-en hola")[3..], ["hello", "stub=true"]);
@@ -275,7 +462,7 @@ fn pipelined_frames() {
     }
     client.write_all(&[0, 0, 0, 1, 255]).unwrap();
     let mut replies = Vec::new();
-    handle(&client[..], &mut replies, Arc::default()).unwrap();
+    handle(&client[..], &mut replies, Arc::new(Shared::default())).unwrap();
     let mut client = &replies[..];
     for expected in [
     &["1", "1", "ok", "pong"][..],

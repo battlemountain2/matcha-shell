@@ -30,7 +30,9 @@ for ((i=0; i<100; i++)); do
     sleep .03
 done
 expect pong ping
-expect 'protocol=1 panels=0 dock=1 clipboard=0 notifications=0 wallpaper=0' status
+status=$(msg status)
+[[ "$status" == *'protocol=1 revision=0 panel=none panels=0 launcher=0'* ]]
+[[ "$status" == *'dock=1 clipboard=0 notifications=0'* ]]
 expect shown launcher toggle
 expect 4 calculator query 2 x 2
 expect 1 clipboard add hello world
@@ -42,7 +44,11 @@ expect 1 notifications post hello world
 expect 'delegated=matcha-lock executed=false' lock
 commands=$(msg commands list)
 [[ "$commands" == *$'commands\tlist\tList actions\tMod+K'* ]]
-[[ "$commands" == *$'launcher\ttoggle|show|hide\tControl launcher\tMod+Space'* ]]
+[[ "$commands" == *$'launcher\ttoggle|show|hide|status\tControl launcher\tMod+Space'* ]]
+expect shown control-center show
+expect hidden launcher status
+expect 'tile=wifi state=off' control-center tile wifi off
+expect 'dnd=on' notifications dnd on
 cleanup
 trap - EXIT
 echo PASS

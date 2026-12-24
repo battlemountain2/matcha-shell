@@ -83,3 +83,26 @@ fn preserve_file() {
     assert_eq!(bind(&path).unwrap_err().kind(), ErrorKind::AlreadyExists);
     assert_eq!(fs::read_to_string(path).unwrap(), "keep")
 }
+
+#[test]
+fn subscribe_pushes_events_on_mutation() {
+    let dir = Temp::new("subscribe");
+    dir.start();
+    let (stream, snapshot) = subscribe_stream(&dir.path()).unwrap();
+    assert!(snapshot.iter().any(|f| f == "panel=none"), "{snapshot:?}");
+    assert!(snapshot.iter().any(|f| f == "revision=0"));
+    // A mutation from another connection pushes an event; no polling.
+    assert_eq!(client(&dir.path(), &["launcher", "show"]).unwrap(), ["shown"]);
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    let event = read_frame(&stream).unwrap().unwrap();
+    assert_eq!(&event[..3], ["1", "0", "event"]);
+    assert!(event.iter().any(|f| f == "panel=launcher"), "{event:?}");
+    assert!(event.iter().any(|f| f == "launcher=1"));
+    assert!(event.iter().any(|f| f == "revision=1"));
+    // Exclusivity is visible in the next event too.
+    client(&dir.path(), &["app-grid", "toggle"]).unwrap();
+    let event = read_frame(&stream).unwrap().unwrap();
+    assert!(event.iter().any(|f| f == "panel=app-grid"), "{event:?}");
+    assert!(event.iter().any(|f| f == "launcher=0"));
+}
