@@ -196,11 +196,14 @@ impl FontReport {
 fn blend(rgba: &mut [u8], w: u32, h: u32, x: i32, y: i32, r: f32, g: f32, b: f32, a: f32) {
     if a <= 0.0 || x < 0 || y < 0 || x >= w as i32 || y >= h as i32 { return; }
     let i = ((y as u32 * w + x as u32) * 4) as usize;
+    let da = rgba[i + 3] as f32 / 255.0;
+    let out_a = a + da * (1.0 - a);
+    if out_a <= 0.0 { return; }
     for (ch, src) in [r, g, b].iter().enumerate() {
         let dst = rgba[i + ch] as f32 / 255.0;
-        rgba[i + ch] = ((src * a + dst * (1.0 - a)) * 255.0).round() as u8;
+        rgba[i + ch] = (((src * a + dst * da * (1.0 - a)) / out_a) * 255.0).round() as u8;
     }
-    rgba[i + 3] = 255;
+    rgba[i + 3] = (out_a * 255.0).round() as u8;
 }
 
 pub fn primary() -> Color { Color::from_rgba(matcha_theme::DARK.text_primary) }

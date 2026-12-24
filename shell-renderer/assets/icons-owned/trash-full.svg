@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<defs>
+<linearGradient id="frost" x1="0" y1="0" x2="1" y2="0">
+<stop offset="0" stop-color="#7e888d" stop-opacity=".86"/>
+<stop offset=".14" stop-color="#aeb8ba" stop-opacity=".7"/>
+<stop offset=".38" stop-color="#ccd3d3" stop-opacity=".48"/>
+<stop offset=".62" stop-color="#b4bcbd" stop-opacity=".62"/>
+<stop offset=".86" stop-color="#868f93" stop-opacity=".78"/>
+<stop offset="1" stop-color="#5f6a6f" stop-opacity=".9"/></linearGradient>
+<linearGradient id="frostV" x1="0" y1="0" x2="0" y2="1">
+<stop offset="0" stop-color="#fff" stop-opacity=".13"/>
+<stop offset=".45" stop-color="#fff" stop-opacity="0"/>
+<stop offset="1" stop-color="#10161a" stop-opacity=".34"/></linearGradient>
+<linearGradient id="lipShade" x1="0" y1="0" x2="0" y2="1">
+<stop offset="0" stop-color="#a7b0b2" stop-opacity=".88"/>
+<stop offset="1" stop-color="#a7b0b2" stop-opacity="0"/></linearGradient>
+<radialGradient id="inner" cx=".5" cy=".25" r=".95">
+<stop offset="0" stop-color="#454e55"/><stop offset=".6" stop-color="#262d33"/>
+<stop offset="1" stop-color="#12171b"/></radialGradient>
+<linearGradient id="rimG" x1="0" y1="0" x2="0" y2="1">
+<stop offset="0" stop-color="#ffffff"/><stop offset=".5" stop-color="#d3dadb"/>
+<stop offset="1" stop-color="#7e888c"/></linearGradient>
+<radialGradient id="glow"><stop offset="0" stop-color="#a8c69f" stop-opacity=".5"/>
+<stop offset="1" stop-color="#a8c69f" stop-opacity="0"/></radialGradient>
+<radialGradient id="floor"><stop offset="0" stop-color="#000" stop-opacity=".55"/>
+<stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient>
+<filter id="soft" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="1.8"/></filter>
+<filter id="massBlur" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="3.2"/></filter>
+<clipPath id="binClip"><path d="M22 40 A42 10.5 0 0 0 106 40 L102.5 100 Q101.5 116 86 116 L42 116 Q26.5 116 25.5 100 Z"/></clipPath>
+<clipPath id="mouthClip"><path d="M8 -6 H120 V40 L106 40 A42 10.5 0 0 1 22 40 L8 40 Z"/></clipPath>
+<clipPath id="mouthDeepClip"><path d="M8 -6 H120 V42 Q108 47 96 44 Q84 50.5 72 47.5 Q60 52 48 48 Q36 51.5 25 45.5 Q15 48.5 8 43 Z"/></clipPath>
+</defs>
+
+<ellipse cx="64" cy="118" rx="36" ry="6" fill="url(#floor)"/>
+<!-- interior cavity -->
+<ellipse cx="64" cy="40" rx="42" ry="10.5" fill="url(#inner)"/>
+<path d="M22 40 A42 10.5 0 0 1 106 40" fill="none" stroke="#0d1114" stroke-opacity=".6" stroke-width="2"/>
+<!-- back rim, behind scraps -->
+<path d="M22 40 A42 10.5 0 0 1 106 40" fill="none" stroke="url(#rimG)" stroke-width="2.6" stroke-opacity=".6" stroke-linecap="round"/>
+<!-- contact shadow inside the mouth, under the scraps -->
+<g clip-path="url(#mouthClip)">
+<ellipse cx="64" cy="47" rx="37" ry="7.5" fill="#05080a" opacity=".55" filter="url(#soft)"/>
+<g transform="translate(34 38) rotate(-10) scale(1.0)"><defs><clipPath id="st66"><path d="M-6 20 L-9 -4 L-5 -15 L4 -17 L8 -9 L5 3 L8 20 Z"/></clipPath></defs>
+<path d="M-6 20 L-9 -4 L-5 -15 L4 -17 L8 -9 L5 3 L8 20 Z" fill="#0a0e10" opacity=".34" transform="translate(2.5 3.5)" filter="url(#soft)"/>
+<path d="M-6 20 L-9 -4 L-5 -15 L4 -17 L8 -9 L5 3 L8 20 Z" fill="#45b3cf"/>
+<g clip-path="url(#st66)">
+<polygon points="-9,-4 -5,-15 1,-16 0,20 -6,20" fill="#c4ecf5"/>
+<polygon points="1,-16 4,-17 8,-9 5,3 8,20 0,20" fill="#26738f"/>
+<path d="M-5 -15 L-2 2 L0 20" stroke="#1e242a" stroke-opacity=".3" stroke-width="1.2" fill="none"/>
+<path d="M-8 -1 L6 -4" stroke="#1e242a" stroke-opacity=".26" stroke-width="1.1" fill="none"/>
+</g>
+<path d="M-5 -15 L4 -17" fill="none" stroke="#ffffff" stroke-opacity=".5"
+ stroke-width=".8" stroke-linecap="round"/>
+<path d="M-6 20 L-9 -4 L-5 -15 L4 -17 L8 -9 L5 3 L8 20 Z" fill="none" stroke="#26303a" stroke-opacity=".24" stroke-width=".65"/></g><g transform="translate(49 33) rotate(-7) scale(1.16)"><defs><clipPath id="nc67"><path d="M-18 20 L-16 -6 L-10 -13 L-3 -10 L4 -16 L12 -12 L17 -4 L15 20 Z"/></clipPath></defs>
+<path d="M-18 20 L-16 -6 L-10 -13 L-3 -10 L4 -16 L12 -12 L17 -4 L15 20 Z" fill="#0a0e10" opacity=".34" transform="translate(2.5 3.5)" filter="url(#soft)"/>
+<path d="M-18 20 L-16 -6 L-10 -13 L-3 -10 L4 -16 L12 -12 L17 -4 L15 20 Z" fill="#e7e3d5"/>
+<g clip-path="url(#nc67)">
+<polygon points="-18,-6 -3,-10 0,20 -18,20" fill="#f4f1e6"/>
+<polygon points="-3,-10 4,-16 17,-4 15,20 0,20" fill="#d8d3c2"/>
+<path d="M-13 -11 L3 -13.4" stroke="#2e3134" stroke-opacity=".7" stroke-width="2.2" fill="none" stroke-linecap="round"/><path d="M6 -8 L13 -6.4 L13.2 1.4 L6.2 2.8 Z" fill="#8b9299" opacity=".5"/><path d="M-13.5 -8.0 L-1.5 -9.6" stroke="#43464a" stroke-opacity="0.58" stroke-width=".85" fill="none" stroke-linecap="round" stroke-dasharray="2.2 1.4"/><path d="M-1.5 -9.6 L13 -7.4" stroke="#43464a" stroke-opacity="0.5" stroke-width=".85" fill="none" stroke-linecap="round" stroke-dasharray="2.8 1.6"/><path d="M-13.5 -4.6 L-1.5 -6.199999999999999" stroke="#43464a" stroke-opacity="0.4" stroke-width=".85" fill="none" stroke-linecap="round" stroke-dasharray="2.9 2.1"/><path d="M-1.5 -6.199999999999999 L13 -3.9999999999999996" stroke="#43464a" stroke-opacity="0.34" stroke-width=".85" fill="none" stroke-linecap="round" stroke-dasharray="3.3 2.4"/><path d="M-13.5 -1.2 L-1.5 -2.8" stroke="#43464a" stroke-opacity="0.4" stroke-width=".85" fill="none" stroke-linecap="round" stroke-dasharray="3.6 2.8"/><path d="M-1.5 -2.8 L13 -0.6" stroke="#43464a" stroke-opacity="0.34" stroke-width=".85" fill="none" stroke-linecap="round" stroke-dasharray="3.8 1.6"/><path d="M-13.5 2.2 L-1.5 0.6000000000000001" stroke="#43464a" stroke-opacity="0.58" stroke-width=".85" fill="none" stroke-linecap="round" stroke-dasharray="4.3 1.4"/><path d="M-1.5 0.6000000000000001 L13 2.8000000000000003" stroke="#43464a" stroke-opacity="0.5" stroke-width=".85" fill="none" stroke-linecap="round" stroke-dasharray="4.3 2.4"/><path d="M-13.5 5.6 L-1.5 3.9999999999999996" stroke="#43464a" stroke-opacity="0.4" stroke-width=".85" fill="none" stroke-linecap="round" stroke-dasharray="5.0 2.1"/><path d="M-1.5 3.9999999999999996 L13 6.199999999999999" stroke="#43464a" stroke-opacity="0.34" stroke-width=".85" fill="none" stroke-linecap="round" stroke-dasharray="4.8 1.6"/><path d="M-13.5 9.0 L-1.5 7.4" stroke="#43464a" stroke-opacity="0.4" stroke-width=".85" fill="none" stroke-linecap="round" stroke-dasharray="5.7 2.8"/><path d="M-1.5 7.4 L13 9.6" stroke="#43464a" stroke-opacity="0.34" stroke-width=".85" fill="none" stroke-linecap="round" stroke-dasharray="5.3 2.4"/><path d="M-13.5 12.4 L-1.5 10.8" stroke="#43464a" stroke-opacity="0.58" stroke-width=".85" fill="none" stroke-linecap="round" stroke-dasharray="6.4 1.4"/><path d="M-1.5 10.8 L13 13.0" stroke="#43464a" stroke-opacity="0.5" stroke-width=".85" fill="none" stroke-linecap="round" stroke-dasharray="5.8 1.6"/>
+<path d="M-3 -10 L0 20" stroke="#7a7668" stroke-opacity=".5" stroke-width="1.4" fill="none"/>
+<path d="M4 -16 L6 2 L3 20" stroke="#7a7668" stroke-opacity=".3" stroke-width="1.1" fill="none"/>
+</g>
+<path d="M-16 -6 L-10 -13 L-3 -10 L4 -16" fill="none"
+ stroke="#fffdf2" stroke-opacity=".5" stroke-width=".8" stroke-linecap="round"/>
+<path d="M-18 20 L-16 -6 L-10 -13 L-3 -10 L4 -16 L12 -12 L17 -4 L15 20 Z" fill="none" stroke="#4c4a40" stroke-opacity=".24" stroke-width=".65"/></g><g transform="translate(79 34) rotate(8) scale(1.12)"><defs><clipPath id="pc68"><path d="M-11.6 20 L-10 -9.6 L7.4 -12.2 L11.8 -5.6 L10.2 20 Z"/></clipPath>
+<linearGradient id="ph68" x1="0" y1="0" x2=".6" y2="1">
+<stop offset="0" stop-color="#9fd8e8"/><stop offset=".52" stop-color="#3f8fb0"/>
+<stop offset=".8" stop-color="#e58aa5"/><stop offset="1" stop-color="#b84f74"/>
+</linearGradient></defs>
+<path d="M-15 20 L-13 -12 L9 -15 L15 -6 L13 20 Z" fill="#0a0e10" opacity=".34" transform="translate(2.5 3.5)" filter="url(#soft)"/>
+<path d="M-15 20 L-13 -12 L9 -15 L15 -6 L13 20 Z" fill="#e9ebe6"/>
+<path d="M-11.6 20 L-10 -9.6 L7.4 -12.2 L11.8 -5.6 L10.2 20 Z" fill="url(#ph68)"/>
+<g clip-path="url(#pc68)">
+<polygon points="-15,-12 -1,-13.6 1,20 -15,20" fill="#ffffff" opacity=".12"/>
+<polygon points="-1,-13.6 9,-15 13,20 1,20" fill="#22303c" opacity=".15"/>
+<path d="M-1 -13.6 L1 20" stroke="#2c3844" stroke-opacity=".36" stroke-width="1.3" fill="none"/>
+<path d="M-11 -1 L12 -3.4" stroke="#ffffff" stroke-opacity=".22" stroke-width="1.1" fill="none"/>
+</g>
+<path d="M9 -15 L15 -6 L8 -5" fill="#dfe2dc"/>
+<path d="M-13 -12 L9 -15" fill="none" stroke="#ffffff" stroke-opacity=".55"
+ stroke-width=".8" stroke-linecap="round"/>
+<path d="M-15 20 L-13 -12 L9 -15 L15 -6 L13 20 Z" fill="none" stroke="#3c444c" stroke-opacity=".24" stroke-width=".65"/></g><g transform="translate(63 42) rotate(5) scale(0.98)"><defs><clipPath id="mc69"><path d="M-19 20 L-17 -7 L-9 -11 L3 -9 L13 -13 L18 -3 L16 20 Z"/></clipPath></defs>
+<path d="M-19 20 L-17 -7 L-9 -11 L3 -9 L13 -13 L18 -3 L16 20 Z" fill="#0a0e10" opacity=".34" transform="translate(2.5 3.5)" filter="url(#soft)"/>
+<path d="M-19 20 L-17 -7 L-9 -11 L3 -9 L13 -13 L18 -3 L16 20 Z" fill="#eab83a"/>
+<g clip-path="url(#mc69)">
+<polygon points="-19,-7 -9,-11 -6,20 -19,20" fill="#f6d878"/>
+<polygon points="-9,-11 1,-10 0,20 -6,20" fill="#eab83a"/>
+<polygon points="1,-10 13,-13 18,-3 16,20 0,20" fill="#c07f16"/>
+<path d="M-9 -11 L-6 20 M1 -10 L0 20" stroke="#6e4a08" stroke-opacity=".38" stroke-width="1.3" fill="none"/>
+<path d="M-15 2 L-2 5 L12 0" stroke="#6e4a08" stroke-opacity=".30" stroke-width="1.1" fill="none"/>
+<path d="M-13 -4 L-4 8" stroke="#ffffff" stroke-opacity=".22" stroke-width="1.1" fill="none"/>
+</g>
+<path d="M-17 -7 L-9 -11 L3 -9 L13 -13" fill="none" stroke="#fff3c4" stroke-opacity=".65" stroke-width=".9" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M-19 20 L-17 -7 L-9 -11 L3 -9 L13 -13 L18 -3 L16 20 Z" fill="none" stroke="#5c3f08" stroke-opacity=".28" stroke-width=".65"/></g><g transform="translate(90 43) rotate(10) scale(0.82)"><defs><clipPath id="cc70"><path d="M-18 20 L-16 -2 L-11 -11 L-4 -5 L2 -15 L8 -6 L14 -13 L17 -1 L15 20 Z"/></clipPath></defs>
+<path d="M-18 20 L-16 -2 L-11 -11 L-4 -5 L2 -15 L8 -6 L14 -13 L17 -1 L15 20 Z" fill="#0a0e10" opacity=".34" transform="translate(2.5 3.5)" filter="url(#soft)"/>
+<path d="M-18 20 L-16 -2 L-11 -11 L-4 -5 L2 -15 L8 -6 L14 -13 L17 -1 L15 20 Z" fill="#ef7d9b"/>
+<g clip-path="url(#cc70)">
+<polygon points="-18,-2 -4,-5 -2,20 -18,20" fill="#ffc7d6"/>
+<polygon points="-4,-5 2,-15 7,20 -2,20" fill="#ef7d9b"/>
+<polygon points="2,-15 14,-13 17,-1 15,20 7,20" fill="#c24a6e"/>
+<path d="M-4 -5 L-2 20 M2 -15 L7 20" stroke="#1e242a" stroke-opacity=".34" stroke-width="1.3" fill="none"/>
+<path d="M-14 4 L-3 8 L9 3" stroke="#1e242a" stroke-opacity=".26" stroke-width="1.1" fill="none"/>
+<path d="M-11 -11 L-5 3" stroke="#ffffff" stroke-opacity=".18" stroke-width="1.1" fill="none"/>
+</g>
+<path d="M-16 -2 L-11 -11 L-4 -5 L2 -15" fill="none"
+ stroke="#ffffff" stroke-opacity=".45" stroke-width=".8" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M-18 20 L-16 -2 L-11 -11 L-4 -5 L2 -15 L8 -6 L14 -13 L17 -1 L15 20 Z" fill="none" stroke="#26303a" stroke-opacity=".24" stroke-width=".65"/></g>
+<!-- bin-space AO where paper meets the lip -->
+<path d="M27 39.5 A39 9.8 0 0 0 101 39.5" fill="none" stroke="#05080a" stroke-opacity=".38" stroke-width="5" filter="url(#soft)"/>
+</g>
+<!-- mass through the wall, aligned under contents -->
+<g clip-path="url(#binClip)"><g opacity="0.68" filter="url(#massBlur)"><ellipse cx="34" cy="72" rx="21" ry="18" fill="#45b3cf"/><ellipse cx="49" cy="81" rx="21" ry="18" fill="#ddd6c4"/><ellipse cx="79" cy="72" rx="21" ry="18" fill="#3f8fb0"/><ellipse cx="63" cy="81" rx="21" ry="18" fill="#e0a92e"/><ellipse cx="93" cy="72" rx="21" ry="18" fill="#ef7d9b"/><path d="M26 82 Q48 72 70 81 Q92 74 102 84 L100 118 L28 118 Z" fill="#8f8a7c" opacity=".36"/></g></g>
+<!-- front frosted wall occludes everything below the lip -->
+<path d="M22 40 A42 10.5 0 0 0 106 40 L102.5 100 Q101.5 116 86 116 L42 116 Q26.5 116 25.5 100 Z" fill="url(#frost)"/>
+<path d="M22 40 A42 10.5 0 0 0 106 40 L102.5 100 Q101.5 116 86 116 L42 116 Q26.5 116 25.5 100 Z" fill="url(#frostV)"/>
+
+<g clip-path="url(#binClip)">
+<path d="M30 48 L34 108" stroke="#fff" stroke-opacity=".14" stroke-width="6" stroke-linecap="round"/>
+<path d="M98 48 L95 108" stroke="#0e1418" stroke-opacity=".2" stroke-width="5" stroke-linecap="round"/>
+<ellipse cx="64" cy="113" rx="32" ry="6" fill="#0c1114" opacity=".24"/>
+</g>
+<path d="M22 40 A42 10.5 0 0 0 106 40 L102.5 100 Q101.5 116 86 116 L42 116 Q26.5 116 25.5 100 Z" fill="none" stroke="#11181c" stroke-opacity=".55" stroke-width="2"/>
+<!-- front rim lip, in front of scrap bottoms -->
+<path d="M22 41.6 A42 10.5 0 0 0 106 41.6" fill="none" stroke="#39424a" stroke-opacity=".65" stroke-width="2" stroke-linecap="round"/>
+<path d="M22 40 A42 10.5 0 0 0 106 40" fill="none" stroke="#e2e8e8" stroke-opacity=".95" stroke-width="2.6" stroke-linecap="round"/>
+<path d="M31 44.6 A37 8.2 0 0 0 97 44.6" fill="none" stroke="#fff" stroke-opacity=".3" stroke-width="1.3"/>
+
+</svg>

@@ -1,0 +1,19 @@
+[package]
+name = "matcha-shell-ui"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Matcha Shell layer-shell UI process: bar, dock, launcher, clipboard"
+
+[dependencies]
+matcha-render = { path = "../shell-renderer" }
+matcha-daemon-ipc = { path = "../daemon" }
+matcha-launcher = { path = "../launcher" }
+matcha-settings = { path = "../settings" }
+matcha-theme = { path = "../crates/matcha-theme" }
+smithay-client-toolkit = "0.20"
+libc = "0.2"
+wayland-client = "0.31"
+
+[profile.dev]
+debug = 0
