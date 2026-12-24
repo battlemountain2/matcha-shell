@@ -14,6 +14,7 @@
 //! ports its routing contract (claim vs fall-through), not every shape.
 
 pub mod calc;
+pub mod extras;
 pub mod desktop;
 pub mod state;
 
