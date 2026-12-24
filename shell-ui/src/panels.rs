@@ -60,7 +60,7 @@ pub fn extra_launcher_row(query: &str, today: Today) -> Option<(LauncherRow, Row
     let mut lr = LauncherRow::new(
         row.title.clone(),
         row.subtitle.clone(),
-        owned_icon("clipboard.svg"),
+        owned_icon(match row.kind { matcha_launcher_extras::rows::RowKind::Translate | matcha_launcher_extras::rows::RowKind::TranslateMiss => "launcher-translate.svg", _ => "launcher-calc.svg" }),
     );
     lr.action = "matcha-extra-row".into();
     Some((lr, row))
@@ -68,63 +68,100 @@ pub fn extra_launcher_row(query: &str, today: Today) -> Option<(LauncherRow, Row
 
 fn tile_icon(tile: Tile) -> PathBuf {
     owned_icon(match tile {
-        Tile::Wifi => "settings-wi-fi.svg",
-        Tile::Bluetooth => "settings-bluetooth.svg",
-        Tile::Focus => "settings-focus.svg",
-        Tile::Dark => "settings-appearance.svg",
-        Tile::Airplane => "settings-network.svg",
+        Tile::Wifi => "cc-wifi.svg",
+        Tile::Bluetooth => "cc-bluetooth.svg",
+        Tile::Focus => "cc-focus.svg",
+        Tile::Dark => "cc-dark.svg",
+        Tile::Airplane => "cc-airplane.svg",
     })
 }
+fn tile_state(cc: &ControlCenter, tile: Tile) -> &'static str {
+    match tile {
+        Tile::Wifi => if cc.is_on(tile) { "Connected" } else { "Off" },
+        Tile::Bluetooth => if cc.is_on(tile) { "On" } else { "Off" },
+        Tile::Focus => if cc.is_on(tile) { "Personal" } else { "Off" },
+        Tile::Dark => if cc.is_on(tile) { "On" } else { "Off" },
+        Tile::Airplane => if cc.is_on(tile) { "On" } else { "Off" },
+    }
+}
+fn module(s: &mut Surface, r: Rect, radius: f32) {
+    s.quads.push(Quad::new(Rect::new(r.x, r.y + 2.0, r.w, r.h), radius, Color::hex(0x000000, 0.22), QuadKind::Solid));
+    s.quads.push(Quad::new(r, radius, Color::hex(0xffffff, 0.075), QuadKind::Solid));
+}
+fn glyph_circle(s: &mut Surface, cx: f32, cy: f32, d: f32, icon: &str, on: bool) {
+    let r = Rect::new(cx - d / 2.0, cy - d / 2.0, d, d);
+    s.quads.push(Quad::new(Rect::new(r.x, r.y + 1.5, d, d), d / 2.0, Color::hex(0x000000, 0.25), QuadKind::Dot));
+    s.quads.push(Quad::new(r, d / 2.0, if on { Color::hex(0xf4f3ee, 1.0) } else { Color::hex(0xffffff, 0.14) }, QuadKind::Dot));
+    let g = d * 0.58;
+    let tint = if on { Color::hex(0x5f7d55, 1.0) } else { Color::hex(0xf4f3ee, 0.92) };
+    s.icons.push(IconItem::new(Rect::new(cx - g / 2.0, cy - g / 2.0, g, g), owned_icon(icon)).tinted(tint).headroom(2.0));
+}
 
-/// Control center 420x428, layout straight from surfaces-core.
+/// Control center: macOS/iOS pill modules, glyph-in-circle state,
+/// media card, thick slider pills, circles, Edit Controls.
 pub fn control_center(cc: &ControlCenter, solid: bool) -> Surface {
     let l = layout();
-    let mut s = panel_surface(l.panel.w, l.panel.h, solid, 24.0);
-    for ((tile, r), icon_r) in l.tiles.iter().zip(&l.tile_icons) {
-        let r = Rect::new(r.x, r.y, r.w, r.h);
+    let mut s = panel_surface(l.panel.w, l.panel.h, solid, 28.0);
+    for (tile, gr) in &l.tiles {
+        let r = Rect::new(gr.x, gr.y, gr.w, gr.h);
+        module(&mut s, r, 36.0);
         let on = cc.is_on(*tile);
-        let fill = if on {
-            accent().with_alpha(0.85)
-        } else {
-            Color::hex(0xffffff, 0.06)
-        };
-        s.quads.push(Quad::new(r, 18.0, fill, QuadKind::Solid));
-        let icon = Rect::new(icon_r.x, icon_r.y, icon_r.w, icon_r.h);
-        s.icons.push(IconItem::new(icon, tile_icon(*tile)).headroom(1.4));
-        let label_color = if on { Color::hex(0x1c2018, 1.0) } else { primary() };
-        s.texts.push(TextItem::new(r.x, r.y + 54.0, r.w, tile.label(), 12.5, label_color)
-            .weight(500).center());
+        glyph_circle(&mut s, r.x + 36.0, r.y + 36.0, 48.0,
+                     tile_icon(*tile).file_name().unwrap().to_str().unwrap(), on);
+        s.texts.push(TextItem::new(r.x + 72.0, r.y + 16.0, r.w - 80.0, tile.label(), 15.0, primary()).weight(600));
+        s.texts.push(TextItem::new(r.x + 72.0, r.y + 39.0, r.w - 80.0, tile_state(cc, *tile), 12.5, secondary()));
     }
+    // Media card
+    let m = Rect::new(l.media_card.x, l.media_card.y, l.media_card.w, l.media_card.h);
+    module(&mut s, m, 28.0);
+    s.quads.push(Quad::new(Rect::new(m.x + 16.0, m.y + 16.0, 56.0, 56.0), 14.0, Color::hex(0x8a4a3a, 1.0), QuadKind::Solid));
+    s.quads.push(Quad::new(Rect::new(m.x + 16.0, m.y + 44.0, 56.0, 28.0), 14.0, Color::hex(0x2c2f2a, 0.85), QuadKind::Solid));
+    s.icons.push(IconItem::new(Rect::new(m.x + 32.0, m.y + 32.0, 24.0, 24.0), owned_icon("cc-media.svg")).tinted(Color::hex(0xf4f3ee, 0.9)).headroom(2.0));
+    s.texts.push(TextItem::new(m.x + 84.0, m.y + 20.0, 88.0, "Nothing", 14.0, primary()).weight(600));
+    s.texts.push(TextItem::new(m.x + 84.0, m.y + 42.0, 88.0, "playing", 14.0, primary()).weight(600));
+    s.texts.push(TextItem::new(m.x + 16.0, m.y + 84.0, m.w - 32.0, &trunc(&cc.sound_output_name, 24), 12.0, secondary()));
+    for (i, icon) in ["cc-prev.svg", "cc-media.svg", "cc-next.svg"].iter().enumerate() {
+        let cx = m.x + 48.0 + i as f32 * 48.0;
+        if i == 1 { glyph_circle(&mut s, cx, m.y + 124.0, 40.0, icon, true); }
+        else { s.icons.push(IconItem::new(Rect::new(cx - 11.0, m.y + 113.0, 22.0, 22.0), owned_icon(icon)).tinted(secondary()).headroom(2.0)); }
+    }
+    // Slider pills: label, glyph, thick track, white thumb
     let slider = |s: &mut Surface, card: surfaces_core::geometry::Rect,
-                  track: surfaces_core::geometry::Rect, label: &str, value: f32| {
+                  track: surfaces_core::geometry::Rect, label: &str, icon: &str, value: f32| {
         let card = Rect::new(card.x, card.y, card.w, card.h);
-        s.quads.push(Quad::new(card, 18.0, Color::hex(0xffffff, 0.06), QuadKind::Solid));
-        s.texts.push(TextItem::new(card.x + 16.0, card.y + 10.0, 160.0, label, 12.5,
-                                   secondary()).weight(500));
-        let track = Rect::new(track.x, track.y + 8.0, track.w, track.h);
-        s.quads.push(Quad::new(track, 3.0, Color::hex(0xffffff, 0.14), QuadKind::Solid));
-        let fill = slider_fill(
-            surfaces_core::geometry::Rect::new(track.x, track.y, track.w, track.h), value);
-        if fill.w > 0.0 {
-            s.quads.push(Quad::new(Rect::new(fill.x, fill.y, fill.w, fill.h), 3.0,
-                                   accent(), QuadKind::Solid));
-        }
+        module(s, card, 36.0);
+        s.texts.push(TextItem::new(card.x + 20.0, card.y + 12.0, 160.0, label, 14.0, primary()).weight(600));
         let pct = format!("{}%", (value * 100.0).round() as i32);
-        s.texts.push(TextItem::new(card.right() - 64.0, card.y + 24.0, 48.0, &pct, 13.0,
-                                   primary()).mono().right());
+        s.texts.push(TextItem::new(card.right() - 68.0, card.y + 12.0, 48.0, &pct, 12.5, secondary()).mono().right());
+        s.icons.push(IconItem::new(Rect::new(card.x + 18.0, card.y + 38.0, 22.0, 22.0), owned_icon(icon)).tinted(primary()).headroom(2.0));
+        let track = Rect::new(track.x, track.y, track.w, track.h);
+        s.quads.push(Quad::new(track, 3.0, Color::hex(0xffffff, 0.16), QuadKind::Solid));
+        let fill = slider_fill(surfaces_core::geometry::Rect::new(track.x, track.y, track.w, track.h), value);
+        if fill.w > 0.0 {
+            s.quads.push(Quad::new(Rect::new(fill.x, fill.y, fill.w, fill.h), 3.0, accent(), QuadKind::Solid));
+        }
+        let tx = track.x + track.w * value.clamp(0.0, 1.0);
+        s.quads.push(Quad::new(Rect::new(tx - 11.0, track.y - 8.0, 22.0, 22.0), 11.0, Color::hex(0xf4f3ee, 1.0), QuadKind::Dot));
     };
-    slider(&mut s, l.brightness_card, l.brightness_track, "Brightness", cc.brightness);
-    slider(&mut s, l.volume_card, l.volume_track, "Volume", cc.effective_volume());
-    let row = Rect::new(l.sound_row.x, l.sound_row.y, l.sound_row.w, l.sound_row.h);
-    s.quads.push(Quad::new(row, 18.0, Color::hex(0xffffff, 0.06), QuadKind::Solid));
-    s.icons.push(IconItem::new(Rect::new(row.x + 14.0, row.y + 14.0, 28.0, 28.0),
-                               owned_icon("settings-sound.svg")).headroom(1.4));
-    s.texts.push(TextItem::new(row.x + 54.0, row.y + 10.0, 200.0, "Sound", 14.0, primary())
-        .weight(500));
-    s.texts.push(TextItem::new(row.x + 54.0, row.y + 30.0, 260.0,
-                               &trunc(&cc.sound_output_name, 34), 12.0, secondary()));
-    s.texts.push(TextItem::new(row.right() - 36.0, row.y + 16.0, 20.0, "›", 18.0, secondary())
-        .center());
+    slider(&mut s, l.brightness_card, l.brightness_track, "Display", "cc-display.svg", cc.brightness);
+    slider(&mut s, l.volume_card, l.volume_track, "Sound", "cc-sound.svg", cc.effective_volume());
+    // Keyboard pill (visual; backlight model owed) + LocalSend pill
+    let k = Rect::new(l.keyboard_card.x, l.keyboard_card.y, l.keyboard_card.w, l.keyboard_card.h);
+    module(&mut s, k, 36.0);
+    glyph_circle(&mut s, k.x + 36.0, k.y + 36.0, 48.0, "cc-keyboard.svg", false);
+    s.texts.push(TextItem::new(k.x + 72.0, k.y + 16.0, 110.0, "Keyboard", 15.0, primary()).weight(600));
+    s.texts.push(TextItem::new(k.x + 72.0, k.y + 39.0, 110.0, "Backlight", 12.5, secondary()));
+    // Circles row + LocalSend wide pill beside it
+    for (i, gr) in l.circles.iter().enumerate() {
+        let r = Rect::new(gr.x, gr.y, gr.w, gr.h);
+        module(&mut s, r, 36.0);
+        let icon = ["cc-edit.svg", "cc-personal.svg", "cc-dark.svg", "cc-localsend.svg"][i];
+        s.icons.push(IconItem::new(Rect::new(r.x + 22.0, r.y + 22.0, 28.0, 28.0), owned_icon(icon))
+            .tinted(if i == 2 { primary() } else { secondary() }).headroom(2.0));
+    }
+    let e = Rect::new(l.edit_pill.x, l.edit_pill.y, l.edit_pill.w, l.edit_pill.h);
+    module(&mut s, e, 18.0);
+    s.texts.push(TextItem::new(e.x, e.y + 9.0, e.w, "Edit Controls", 12.5, secondary()).weight(500).center());
     s
 }
 
@@ -179,15 +216,27 @@ pub fn settings(win: &SettingsWindow, selected: usize, query: &str, solid: bool)
     let mut side = glass_color(solid);
     side.3 = win.sidebar_opacity();
     s.quads.push(Quad::new(Rect::new(0.0, 0.0, sidebar_w, h), 16.0, side, QuadKind::Glass));
-    s.texts.push(TextItem::new(20.0, 20.0, 200.0, "Settings", 17.0, primary()).weight(600));
-    let mut y = 64.0;
+    for (i, c) in [0xe0655a, 0xe8b84b, 0x7fae6a].iter().enumerate() {
+        s.quads.push(Quad::new(Rect::new(20.0 + i as f32 * 22.0, 18.0, 13.0, 13.0), 6.5, Color::hex(*c, 1.0), QuadKind::Dot));
+    }
+    s.quads.push(Quad::new(Rect::new(16.0, 46.0, sidebar_w - 32.0, 34.0), 17.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+    s.icons.push(IconItem::new(Rect::new(28.0, 54.0, 18.0, 18.0), owned_icon("launcher-search.svg")).tinted(secondary()).headroom(2.0));
+    s.texts.push(TextItem::new(54.0, 54.0, 160.0, "Search", 13.5, secondary()));
+    s.quads.push(Quad::new(Rect::new(20.0, 96.0, 40.0, 40.0), 20.0, accent(), QuadKind::Dot));
+    s.texts.push(TextItem::new(20.0, 106.0, 40.0, "B", 16.0, Color::hex(0x1c2018, 1.0)).weight(600).center());
+    s.texts.push(TextItem::new(72.0, 98.0, 160.0, "Brayan", 14.5, primary()).weight(600));
+    s.texts.push(TextItem::new(72.0, 118.0, 160.0, "Matcha Shell", 12.0, secondary()));
+    let mut y = 156.0;
     for page in registry::PAGES {
         let row = Rect::new(12.0, y, sidebar_w - 24.0, 40.0);
         if page.id == win.page {
             s.quads.push(Quad::new(row, 10.0, Color::hex(0xffffff, 0.10), QuadKind::Selection));
         }
-        let icon = match page.tile {
+        let icon = match page.id {
             "appearance" => owned_icon("settings-appearance.svg"),
+            "wallpaper" => owned_icon("settings-displays.svg"),
+            "launcher" => owned_icon("launcher.svg"),
+            "plugins" => owned_icon("settings-privacy.svg"),
             _ => owned_icon("settings.svg"),
         };
         s.icons.push(IconItem::new(Rect::new(row.x + 10.0, row.y + 6.0, 28.0, 28.0), icon)
@@ -199,18 +248,21 @@ pub fn settings(win: &SettingsWindow, selected: usize, query: &str, solid: bool)
     let cx = sidebar_w + 36.0;
     let cw = w - cx - 36.0;
     let page_title = registry::page(win.page).map(|p| p.title).unwrap_or("Settings");
-    s.texts.push(TextItem::new(cx, 24.0, cw, page_title, 20.0, primary()).weight(600));
+    s.quads.push(Quad::new(Rect::new(cx - 12.0, 20.0, cw + 24.0, 118.0), 18.0, Color::hex(0xffffff, 0.045), QuadKind::Solid));
+    s.icons.push(IconItem::new(Rect::new(cx + cw / 2.0 - 24.0, 32.0, 48.0, 48.0), owned_icon(match win.page { "appearance" => "settings-appearance.svg", "wallpaper" => "settings-displays.svg", "launcher" => "launcher.svg", _ => "settings.svg" })).headroom(2.0));
+    s.texts.push(TextItem::new(cx, 86.0, cw, page_title, 22.0, primary()).weight(600).center());
+    s.texts.push(TextItem::new(cx, 112.0, cw, "Matcha Shell settings, searchable and grouped", 12.5, secondary()).center());
     // Search field: typing lands on the exact control (model::search).
-    s.quads.push(Quad::new(Rect::new(cx, 60.0, cw, 40.0), 12.0,
+    s.quads.push(Quad::new(Rect::new(cx, 150.0, cw, 40.0), 12.0,
                            Color::hex(0xffffff, 0.06), QuadKind::Solid));
     if query.is_empty() {
-        s.texts.push(TextItem::new(cx + 16.0, 71.0, cw - 32.0, "Search settings", 14.0,
+        s.texts.push(TextItem::new(cx + 16.0, 161.0, cw - 32.0, "Search settings", 14.0,
                                    secondary().with_alpha(0.85)));
     } else {
-        s.texts.push(TextItem::new(cx + 16.0, 71.0, cw - 32.0, query, 14.0, primary()));
+        s.texts.push(TextItem::new(cx + 16.0, 161.0, cw - 32.0, query, 14.0, primary()));
     }
     let controls = registry::controls_on(win.page);
-    let mut y = 120.0;
+    let mut y = 206.0;
     for (i, c) in controls.iter().enumerate() {
         if y + 54.0 > h - 24.0 { break; }
         let row = Rect::new(cx - 12.0, y, cw + 24.0, 54.0);
@@ -449,34 +501,47 @@ pub fn overview(windows: &[WindowInfo], workspace: u32, source: &str,
 /// Mod+K actions menu card, drawn over the panel's bottom-right.
 /// Coordinates are panel-local; caller composites.
 pub fn modk_menu(actions: &[Action], selected: usize, panel_w: f32, panel_h: f32, solid: bool) -> Surface {
-    let w = 340.0;
-    let row_h = 38.0;
-    let h = actions.len() as f32 * row_h + 16.0;
-    let mut s = panel_surface(w, h, solid, 16.0);
+    // Layered glass level 2 over launcher: lighter fill, bright edge,
+    // context header, action rows with shortcut pills, search footer.
+    // Animation spec (shell-ui): spring fade+scale 0.97->1, 160ms,
+    // origin bottom-right; selection pill slides 100ms. No bounce.
+    let w = 380.0;
+    let row_h = 44.0;
+    let shown = actions.len().min(5); let h = shown as f32 * row_h + 96.0;
+    let mut s = panel_surface(w, h, solid, 20.0);
     s.logical_size = (panel_w, panel_h);
-    // Re-anchor: panel_surface drew at origin; shift everything.
     let dx = panel_w - w - 16.0;
-    let dy = panel_h - h - 52.0;
+    let dy = panel_h - h - 16.0;
     s.offset(dx, dy);
     s.input_regions = vec![Rect::new(dx, dy, w, h)];
     s.blur_regions = if solid { vec![] } else { vec![Rect::new(dx + 3.0, dy + 3.0, w - 6.0, h - 6.0)] };
-    let mut y = dy + 8.0;
-    for (i, a) in actions.iter().enumerate() {
+    s.quads.push(Quad::new(Rect::new(dx, dy, w, h), 20.0, Color::hex(0xffffff, 0.045), QuadKind::Solid));
+    s.texts.push(TextItem::new(dx + 20.0, dy + 14.0, w - 40.0, "Actions", 12.5, secondary()).weight(500));
+    let mut y = dy + 42.0;
+    for (i, a) in actions.iter().take(5).enumerate() {
         if a.separator_before && i > 0 {
-            s.quads.push(Quad::new(Rect::new(dx + 12.0, y - 1.0, w - 24.0, 1.0), 0.0,
-                                   edge_color().with_alpha(0.35), QuadKind::Hairline));
+            s.quads.push(Quad::new(Rect::new(dx + 16.0, y - 2.0, w - 32.0, 1.0), 0.0,
+                                   edge_color().with_alpha(0.3), QuadKind::Hairline));
         }
         if i == selected {
-            s.quads.push(Quad::new(Rect::new(dx + 8.0, y, w - 16.0, row_h - 4.0), 10.0,
-                                   Color::hex(0xffffff, 0.10), QuadKind::Selection));
+            s.quads.push(Quad::new(Rect::new(dx + 10.0, y, w - 20.0, row_h - 4.0), 11.0,
+                                   Color::hex(0xffffff, 0.11), QuadKind::Selection));
         }
-        s.texts.push(TextItem::new(dx + 20.0, y + 9.0, w - 130.0,
-                                   &trunc(&a.label, 34), 13.5, primary()));
+        s.icons.push(IconItem::new(Rect::new(dx + 22.0, y + 10.0, 20.0, 20.0),
+                                   owned_icon("launcher-command.svg")).tinted(primary()).headroom(2.0));
+        s.texts.push(TextItem::new(dx + 54.0, y + 11.0, w - 170.0,
+                                   &trunc(&a.label, 32), 14.0, primary()).weight(500));
         if let Some(shortcut) = a.shortcut {
-            s.texts.push(TextItem::new(dx + w - 124.0, y + 10.0, 104.0, shortcut, 11.5,
-                                       secondary()).mono().right());
+            let pill = Rect::new(dx + w - 104.0, y + 8.0, 84.0, 24.0);
+            s.quads.push(Quad::new(pill, 7.0, Color::hex(0xffffff, 0.07), QuadKind::Solid));
+            s.texts.push(TextItem::new(pill.x, pill.y + 5.0, pill.w, shortcut, 11.0,
+                                       secondary()).mono().center());
         }
         y += row_h;
     }
+    s.quads.push(Quad::new(Rect::new(dx, dy + h - 48.0, w, 1.0), 0.0,
+                           edge_color().with_alpha(0.3), QuadKind::Hairline));
+    s.texts.push(TextItem::new(dx + 20.0, dy + h - 34.0, w - 40.0,
+                               "Search for actions...", 13.5, secondary().with_alpha(0.8)));
     s
 }

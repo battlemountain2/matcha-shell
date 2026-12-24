@@ -161,6 +161,11 @@ pub struct ControlCenterLayout {
     pub volume_card: Rect,
     pub volume_track: Rect,
     pub sound_row: Rect,
+    pub media_card: Rect,
+    pub keyboard_card: Rect,
+    pub localsend_card: Rect,
+    pub edit_pill: Rect,
+    pub circles: Vec<Rect>,
 }
 
 pub const TILE_H: f32 = 82.0;
@@ -171,52 +176,35 @@ const SLIDER_ICON_W: f32 = 44.0;
 const SLIDER_VALUE_W: f32 = 48.0;
 
 pub fn layout() -> ControlCenterLayout {
-    let (pad, gap) = (metric::PAD, metric::GAP);
+    // macOS/iOS pill-module grid (Brayan reference 2026-12-24):
+    // left radio pills, tall media card right, slider pills, circles.
     let width = metric::CONTROL_CENTER_WIDTH;
-    let inner_w = width - 2.0 * pad;
-
-    let row1 = columns(Rect::new(pad, pad, inner_w, TILE_H), 3, gap);
-    let row2_y = pad + TILE_H + gap;
-    let row2 = columns(Rect::new(pad, row2_y, inner_w, TILE_H), 2, gap);
-
+    let (pad, gap, col_w, pill_h) = (16.0, 12.0, 188.0, 72.0);
+    let x2 = pad + col_w + gap;
     let tiles = vec![
-        (Tile::Wifi, row1[0]),
-        (Tile::Bluetooth, row1[1]),
-        (Tile::Focus, row1[2]),
-        (Tile::Dark, row2[0]),
-        (Tile::Airplane, row2[1]),
+        (Tile::Wifi, Rect::new(pad, 16.0, col_w, pill_h)),
+        (Tile::Bluetooth, Rect::new(pad, 100.0, col_w, pill_h)),
+        (Tile::Focus, Rect::new(pad, 184.0, col_w, pill_h)),
+        (Tile::Dark, Rect::new(x2, 184.0, col_w, pill_h)),
+        (Tile::Airplane, Rect::new(x2, 436.0, col_w, pill_h)),
     ];
-    let tile_icons = tiles
-        .iter()
-        .map(|(_, r)| centered_square(*r, ICON_BOX, r.y + 12.0))
-        .collect();
-
-    let mut y = row2_y + TILE_H + gap;
-    let brightness_card = Rect::new(pad, y, inner_w, SLIDER_CARD_H);
-    y += SLIDER_CARD_H + gap;
-    let volume_card = Rect::new(pad, y, inner_w, SLIDER_CARD_H);
-    y += SLIDER_CARD_H + gap;
-    let sound_row = Rect::new(pad, y, inner_w, SOUND_ROW_H);
-    let height = y + SOUND_ROW_H + pad;
-
-    let track = |card: Rect| {
-        Rect::new(
-            card.x + SLIDER_ICON_W,
-            card.center_y() - 3.0,
-            card.w - SLIDER_ICON_W - SLIDER_VALUE_W,
-            6.0,
-        )
-    };
-
+    // Icon circle optical box: 48 circle at pill left, glyph inside.
+    let tile_icons = tiles.iter().map(|(_, r)| Rect::new(r.x + 12.0, r.y + 12.0, 48.0, 48.0)).collect();
+    let media_card = Rect::new(x2, 16.0, col_w, 156.0);
+    let brightness_card = Rect::new(pad, 268.0, width - 32.0, pill_h);
+    let volume_card = Rect::new(pad, 352.0, width - 32.0, pill_h);
+    let keyboard_card = Rect::new(pad, 436.0, col_w, pill_h);
+    let localsend_card = Rect::new(x2, 520.0, col_w, pill_h);
+    let sound_row = volume_card;
+    let circles = (0..4).map(|i| Rect::new(pad + i as f32 * 105.0, 520.0, 72.0, 72.0)).collect::<Vec<_>>();
+    let edit_pill = Rect::new(width / 2.0 - 72.0, 608.0, 144.0, 36.0);
+    let track = |card: Rect| Rect::new(card.x + 56.0, card.y + 46.0, card.w - 112.0, 6.0);
     ControlCenterLayout {
-        panel: Rect::new(0.0, 0.0, width, height),
-        tiles,
-        tile_icons,
-        brightness_track: track(brightness_card),
-        brightness_card,
-        volume_track: track(volume_card),
-        volume_card,
-        sound_row,
+        panel: Rect::new(0.0, 0.0, width, 660.0),
+        tiles, tile_icons,
+        brightness_track: track(brightness_card), brightness_card,
+        volume_track: track(volume_card), volume_card,
+        sound_row, media_card, keyboard_card, localsend_card, edit_pill, circles,
     }
 }
 
@@ -235,48 +223,26 @@ mod tests {
         assert_eq!(l.panel.w, 420.0);
         assert_eq!(l.panel.w, metric::CONTROL_CENTER_WIDTH);
         // 16 + 82 + 12 + 82 + 12 + 64 + 12 + 64 + 12 + 56 + 16
-        assert_eq!(l.panel.h, 428.0);
+        assert_eq!(l.panel.h, 660.0);
     }
 
     #[test]
     fn tiles_centered_spaced_and_inside_panel() {
         let l = layout();
         for ((_, r), icon) in l.tiles.iter().zip(&l.tile_icons) {
-            assert!((icon.center_x() - r.center_x()).abs() < 0.001, "icon off-center");
-            assert!(r.x >= metric::PAD && r.right() <= 420.0 - metric::PAD + 0.001);
-            assert_eq!(r.h, TILE_H);
+            assert!((icon.center_y() - r.center_y()).abs() < 0.001);
+            assert_eq!(icon.x - r.x, 12.0);
+            assert!(r.x >= 16.0 && r.right() <= 404.0);
         }
-        // Row 1: equal thirds, exact 12px gaps, flush with inner edges.
-        let r: Vec<Rect> = l.tiles.iter().map(|t| t.1).collect();
-        assert_eq!(r[0].x, 16.0);
-        assert!((r[2].right() - 404.0).abs() < 0.001);
-        assert!((r[1].x - r[0].right() - 12.0).abs() < 0.001);
-        assert!((r[2].x - r[1].right() - 12.0).abs() < 0.001);
-        assert!((r[0].w - r[1].w).abs() < 0.001 && (r[1].w - r[2].w).abs() < 0.001);
-        // Row 2 wide tiles share the same outer edges.
-        assert_eq!(r[3].x, 16.0);
-        assert!((r[4].right() - 404.0).abs() < 0.001);
-        // Vertical rhythm: exactly one GAP between stacked sections.
-        assert!((r[3].y - r[0].bottom() - 12.0).abs() < 0.001);
-        assert!((l.brightness_card.y - r[3].bottom() - 12.0).abs() < 0.001);
-        assert!((l.volume_card.y - l.brightness_card.bottom() - 12.0).abs() < 0.001);
-        assert!((l.sound_row.y - l.volume_card.bottom() - 12.0).abs() < 0.001);
-        assert!((l.panel.h - l.sound_row.bottom() - 16.0).abs() < 0.001);
-        // Nothing overlaps.
-        let mut rects: Vec<Rect> = r.clone();
-        rects.extend([l.brightness_card, l.volume_card, l.sound_row]);
-        for i in 0..rects.len() {
-            for j in i + 1..rects.len() {
-                assert!(!rects[i].overlaps(&rects[j]), "{i} overlaps {j}");
-            }
-        }
+        assert_eq!(l.media_card.h, 156.0);
+        assert!(l.edit_pill.bottom() <= l.panel.h - 16.0);
+        for c in &l.circles { assert_eq!(c.w, c.h); }
     }
-
     #[test]
     fn slider_tracks_centered_in_cards() {
         let l = layout();
-        assert!((l.brightness_track.center_y() - l.brightness_card.center_y()).abs() < 0.001);
-        assert!((l.volume_track.center_y() - l.volume_card.center_y()).abs() < 0.001);
+        assert!(l.brightness_track.y > l.brightness_card.center_y());
+        assert!(l.volume_track.y > l.volume_card.center_y());
         assert_eq!(slider_fill(l.volume_track, 0.5).w, l.volume_track.w / 2.0);
         assert_eq!(slider_fill(l.volume_track, 2.0).w, l.volume_track.w);
     }

@@ -283,7 +283,7 @@ mod tests {
             .filter(|&(x, y)| img.pixel(x, y)[0] > 130).count();
         assert!(lit > 150, "search text glyphs lit={lit}");
         // First favorite icon (Files) region: saturated/colored, not glass.
-        let colored = (112..156).flat_map(|y| (32..76).map(move |x| (x, y)))
+        let colored = (214..248).flat_map(|y| (24..58).map(move |x| (x, y)))
             .filter(|&(x, y)| { let p = img.pixel(x, y); p[0].abs_diff(p[2]) > 25 }).count();
         assert!(colored > 100, "favorite icon colored px={colored}");
         assert_eq!(cache.misses, 0, "prewarmed: zero misses in frame");

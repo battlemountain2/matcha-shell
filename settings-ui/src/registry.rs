@@ -170,6 +170,27 @@ pub const CONTROLS: &[Control] = &[
     c("launcher.favorites_limit", "launcher", "Layout", "Favorites shown",
       "How many pinned apps fit in the row",
       &["pinned", "count", "limit"], Kind::Stepper),
+    c("launcher.sensitivity", "launcher", "Search", "Root Search Sensitivity",
+      "High shows fewer, tighter results; Low shows more matches",
+      &["sensitivity", "results", "matching", "fuzzy"], Kind::Segmented),
+    c("launcher.widgets", "launcher", "Layout", "Show widgets",
+      "CPU, calendar, weather, and media cards on the root screen",
+      &["widgets", "cpu", "weather", "calendar", "media"], Kind::Toggle),
+    c("launcher.include_files", "launcher", "Customize Search", "Include Files in Root Search",
+      "Files appear beside apps and commands",
+      &["files", "search", "root"], Kind::Toggle),
+    c("launcher.include_file_content", "launcher", "Customize Search", "Include File Content in Root Search",
+      "Search inside documents; Personal is always excluded",
+      &["content", "full text", "documents"], Kind::Toggle),
+    c("launcher.include_contacts", "launcher", "Customize Search", "Include Contacts in Root Search",
+      "People appear beside apps and commands",
+      &["contacts", "people"], Kind::Toggle),
+    c("launcher.history_reset", "launcher", "Search", "Search History",
+      "Clear recent searches restored with the up arrow",
+      &["history", "reset", "clear", "recent"], Kind::Action),
+    c("launcher.fallbacks", "launcher", "Fallback Commands", "Fallback Commands",
+      "Add, remove, and reorder fallback commands",
+      &["fallback", "web search", "define", "snippets"], Kind::Action),
     c("launcher.shortcut", "launcher", "Keyboard", "Open launcher",
       "Mod is the Super key",
       &["shortcut", "hotkey", "mod+k", "keybind", "super"], Kind::Info),
@@ -248,10 +269,10 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn exactly_28_controls_unique_ids() {
-        assert_eq!(CONTROLS.len(), 28);
+    fn exactly_35_controls_unique_ids() {
+        assert_eq!(CONTROLS.len(), 35);
         let ids: HashSet<_> = CONTROLS.iter().map(|c| c.id).collect();
-        assert_eq!(ids.len(), 28);
+        assert_eq!(ids.len(), 35);
     }
 
     #[test]

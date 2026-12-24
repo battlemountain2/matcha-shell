@@ -19,6 +19,7 @@
 //!   ([`wallpaper`]).
 //! - Lock screen holds a dot count, never password characters ([`lock`]).
 
+pub mod launcher_settings;
 pub mod layout;
 pub mod lock;
 pub mod model;

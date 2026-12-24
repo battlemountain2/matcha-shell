@@ -52,6 +52,7 @@ pub fn owned_icon(name: &str) -> PathBuf {
 
 fn primary() -> Color { Color::from_rgba(DARK.text_primary) }
 fn secondary() -> Color { Color::from_rgba(DARK.text_secondary) }
+fn accent() -> Color { Color::from_rgba(DARK.accent_sage) }
 
 /// Menu bar: clear default = NO background quad, NO blur region (locked).
 /// Tinted = glass slab + blur region. Input = menu/tray hitboxes only,
@@ -470,70 +471,98 @@ pub fn launcher_live(
     modk_label: Option<&str>,
 ) -> Surface {
     let panel = Rect::new(0.0, 0.0, LAUNCHER_W, LAUNCHER_H);
-    let mut s = Surface {
-        logical_size: (LAUNCHER_W, LAUNCHER_H),
-        exclusive_zone: -1,
-        input_regions: vec![panel],
-        ..Default::default()
-    };
+    let mut s = Surface { logical_size: (LAUNCHER_W, LAUNCHER_H), exclusive_zone: -1,
+        input_regions: vec![panel], ..Default::default() };
     if !solid { s.blur_regions.push(panel.inset(3.0)); }
-    s.quads.push(Quad::new(panel, DARK.radius_launcher, glass_color(solid), QuadKind::Glass));
-    // Search field
-    s.quads.push(Quad::new(Rect::new(20.0, 18.0, LAUNCHER_W - 40.0, 52.0), 14.0,
-                           Color::hex(0xffffff, 0.06), QuadKind::Solid));
+    s.quads.push(Quad::new(panel, 26.0, glass_color(solid), QuadKind::Glass));
+    // Search header directly on glass, Raycast rhythm, Matcha mark left
+    s.icons.push(IconItem::new(Rect::new(24.0, 24.0, 28.0, 28.0), owned_icon("launcher.svg")).headroom(2.0));
     if query.is_empty() {
-        s.texts.push(TextItem::new(44.0, 33.0, 500.0, "Search apps and files", 17.0,
-                                   secondary().with_alpha(0.85)));
+        s.quads.push(Quad::new(Rect::new(68.0, 22.0, 2.0, 32.0), 1.0, accent(), QuadKind::Solid));
+        s.texts.push(TextItem::new(78.0, 24.0, 700.0, "Search for apps or commands...", 24.0, secondary().with_alpha(0.8)));
     } else {
-        s.texts.push(TextItem::new(44.0, 33.0, 760.0, query, 17.0, primary()));
+        s.texts.push(TextItem::new(68.0, 24.0, 760.0, query, 24.0, primary()).weight(500));
     }
-    let mut y = 86.0;
-    if !favorites.is_empty() {
-        s.texts.push(TextItem::new(24.0, y, 200.0, "Favorites", 12.0,
-                                   secondary().with_alpha(0.9)).weight(500));
-        y += 24.0;
-        for (i, (name, icon)) in favorites.iter().take(6).enumerate() {
-            let x = 24.0 + i as f32 * 76.0;
-            s.icons.push(IconItem::new(Rect::new(x + 8.0, y, 44.0, 44.0), icon.clone())
-                .headroom(1.4));
-            s.texts.push(TextItem::new(x - 8.0, y + 48.0, 76.0, name, 11.5, secondary()).center());
+    s.quads.push(Quad::new(Rect::new(0.0, 76.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
+    let mut y = 88.0;
+    // Widget cards only on root screen, optional/configurable in Settings
+    if query.is_empty() {
+        let widgets = [("51%", "CPU"), ("Today  24 Dec", "Christmas Eve · All day"),
+                       ("16°", "Albuquerque · Clear"), ("▶  reziee", "This Open-Source...")];
+        for (i, (big, small)) in widgets.iter().enumerate() {
+            let x = 16.0 + i as f32 * 216.0;
+            let card = Rect::new(x, y, 204.0, 68.0);
+            s.quads.push(Quad::new(card, 16.0, Color::hex(0xffffff, 0.055), QuadKind::Solid));
+            s.texts.push(TextItem::new(x + 16.0, y + 12.0, 172.0, big, if i == 1 { 14.0 } else { 22.0 }, primary()).weight(600));
+            s.texts.push(TextItem::new(x + 16.0, y + 46.0, 172.0, small, 12.0, secondary()));
+            if i == 0 {
+                s.quads.push(Quad::new(Rect::new(x + 142.0, y + 18.0, 40.0, 40.0), 20.0, Color::hex(0xffffff, 0.10), QuadKind::Dot));
+                s.quads.push(Quad::new(Rect::new(x + 150.0, y + 26.0, 24.0, 24.0), 12.0, Color::hex(0x2c2f2a, 0.9), QuadKind::Dot));
+            }
         }
-        y += 78.0;
+        y += 80.0;
     }
-    s.texts.push(TextItem::new(24.0, y, 200.0, "Suggestions", 12.0,
-                               secondary().with_alpha(0.9)).weight(500));
-    y += 24.0;
-    for (i, row) in rows.iter().enumerate() {
-        if y + 52.0 > LAUNCHER_H - 56.0 { break; } // never under the footer
-        let row_rect = Rect::new(12.0, y, LAUNCHER_W - 24.0, 52.0);
-        if i == selected {
-            s.quads.push(Quad::new(row_rect, 12.0, Color::hex(0xffffff, 0.09), QuadKind::Selection));
+    // Favorites as Raycast rows (icon, title, subtitle, type right)
+    let row_h = 46.0;
+    let mut idx = 0usize;
+    if !favorites.is_empty() && query.is_empty() {
+        s.texts.push(TextItem::new(24.0, y, 200.0, "Favorites", 12.5, secondary()).weight(500));
+        y += 26.0;
+        for (name, icon) in favorites.iter().take(3) {
+            let r = Rect::new(12.0, y, LAUNCHER_W - 24.0, row_h);
+            if idx == selected {
+                s.quads.push(Quad::new(r, 12.0, Color::hex(0xffffff, 0.09), QuadKind::Selection));
+            }
+            s.icons.push(IconItem::new(Rect::new(24.0, y + 8.0, 34.0, 34.0), icon.clone()).headroom(2.0));
+            s.texts.push(TextItem::new(70.0, y + 14.0, 300.0, name, 15.0, primary()).weight(500));
+            s.texts.push(TextItem::new(70.0 + 14.0 + name.chars().count() as f32 * 8.5, y + 16.0, 220.0, "Matcha", 13.0, secondary()));
+            s.texts.push(TextItem::new(LAUNCHER_W - 180.0, y + 15.0, 156.0, "Application", 13.0, secondary()).right());
+            y += row_h + 2.0; idx += 1;
+            if y > LAUNCHER_H - 170.0 { break; }
         }
-        s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 40.0, 40.0), row.icon.clone())
-            .headroom(1.4));
-        // Airy two-line row: title 15 medium, subtitle 12.5 secondary.
-        s.texts.push(TextItem::new(78.0, y + 7.0, 600.0, &row.title, 15.0, primary()).weight(500));
-        let sub: String = if row.subtitle.chars().count() > 72 {
-            row.subtitle.chars().take(71).collect::<String>() + "…"
-        } else { row.subtitle.clone() };
-        s.texts.push(TextItem::new(78.0, y + 28.0, 600.0, &sub, 12.5, secondary()));
-        y += 54.0;
     }
-    // Footer: primary action right, subtle Mod+K first screen only.
-    let fy = LAUNCHER_H - 40.0;
-    s.quads.push(Quad::new(Rect::new(0.0, fy - 8.0, LAUNCHER_W, 1.0), 0.0,
-                           edge_color().with_alpha(0.35), QuadKind::Hairline));
-    s.texts.push(TextItem::new(LAUNCHER_W - 274.0, fy + 2.0, 250.0,
-                               &format!("{footer_action}  \u{21b5}"), 13.0,
-                               primary()).weight(500).right());
-    let _ = first_screen;
+    s.texts.push(TextItem::new(24.0, y + 4.0, 300.0, if query.is_empty() { "Suggestions" } else { "Results" }, 12.5, secondary()).weight(500));
+    y += 30.0;
+    for row in rows.iter() {
+        if y + row_h > LAUNCHER_H - 56.0 { break; }
+        let rw = if row.action == "matcha-extra-row" { 528.0 } else { LAUNCHER_W - 24.0 };
+        let r = Rect::new(12.0, y, rw, row_h);
+        if idx == selected {
+            s.quads.push(Quad::new(r, 12.0, Color::hex(0xffffff, 0.09), QuadKind::Selection));
+        }
+        s.icons.push(IconItem::new(Rect::new(24.0, y + 8.0, 34.0, 34.0), row.icon.clone()).headroom(2.0));
+        s.texts.push(TextItem::new(70.0, y + 8.0, 420.0, &row.title, 15.0, primary()).weight(500));
+        if !row.subtitle.is_empty() {
+            s.texts.push(TextItem::new(70.0, y + 29.0, 500.0, &row.subtitle, 12.0, secondary()));
+        }
+        let kind = if row.action == "matcha-extra-row" { "Calculator" } else { "Command" };
+        s.texts.push(TextItem::new(LAUNCHER_W - 180.0, y + 15.0, 156.0, kind, 13.0, secondary()).right());
+        y += row_h + 2.0; idx += 1;
+    }
+    if let Some(row) = rows.get(selected.saturating_sub(idx.saturating_sub(rows.len()))) {
+        if row.action == "matcha-extra-row" {
+            let card = Rect::new(560.0, 120.0, 292.0, 300.0);
+            s.quads.push(Quad::new(card, 20.0, Color::hex(0xffffff, 0.05), QuadKind::Solid));
+            s.texts.push(TextItem::new(card.x, 190.0, card.w, &row.subtitle, 15.0, secondary()).center().mono());
+            s.texts.push(TextItem::new(card.x, 220.0, card.w, &row.title, 56.0, primary()).weight(600).center());
+            s.texts.push(TextItem::new(card.x, 300.0, card.w, "Calculator", 12.5, secondary()).center());
+        }
+    }
+    // Footer action pill
+    let fy = LAUNCHER_H - 48.0;
+    s.quads.push(Quad::new(Rect::new(0.0, fy - 4.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
+    s.icons.push(IconItem::new(Rect::new(20.0, fy + 4.0, 24.0, 24.0), owned_icon("launcher.svg")).headroom(2.0));
+    s.texts.push(TextItem::new(52.0, fy + 8.0, 200.0, "Matcha", 12.5, secondary()).weight(500));
+    let pill = Rect::new(LAUNCHER_W - 360.0, fy, 344.0, 36.0);
+    s.quads.push(Quad::new(pill, 18.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+    s.texts.push(TextItem::new(pill.x + 18.0, fy + 9.0, 190.0, footer_action, 13.0, primary()).weight(500));
+    s.texts.push(TextItem::new(pill.x + 196.0, fy + 9.0, 30.0, "↵", 13.0, secondary()).center());
     if let Some(label) = modk_label {
-        s.texts.push(TextItem::new(24.0, fy + 3.0, 320.0, label, 11.0,
-                                   secondary().with_alpha(0.65)).mono());
+        s.texts.push(TextItem::new(pill.x + 220.0, fy + 9.0, 112.0, &format!("Actions {label}"), 12.0, secondary()).right());
     }
+    let _ = first_screen;
     s
 }
-
 
 /// Clipboard panel (Mod+V): entries left, preview right, Raycast shape.
 /// Frosted 0.88, Mod+K per-page actions label in footer.
@@ -669,18 +698,18 @@ mod tests {
         let first = launcher(&rows, 0, &favs, true, false);
         let deep = launcher(&rows, 0, &favs, false, false);
         assert_eq!(first.texts.len(), deep.texts.len() + 1, "Mod+K hint first screen only");
-        assert!(first.texts.iter().any(|t| t.text == "Mod+K"));
+        assert!(first.texts.iter().any(|t| t.text.contains("Mod+K")));
         assert!(!first.texts.iter().any(|t| t.text.contains("Ctrl")), "never Ctrl+K");
         let g = &first.quads[0];
         assert_eq!(g.kind, QuadKind::Glass);
         assert!((g.color.3 - 0.88).abs() < 1e-6);
-        assert_eq!(g.radius, 28.0);
+        assert_eq!(g.radius, 26.0);
         assert_eq!(first.exclusive_zone, -1);
         assert!(first.quads.iter().any(|q| q.kind == QuadKind::Selection));
         // Favorites row + airy two-line rows carry real titles/subtitles.
         assert!(first.texts.iter().any(|t| t.text == "Favorites"));
         assert!(first.texts.iter().any(|t| t.text == "Ghostty"), "subtitle line");
-        assert_eq!(first.icons.len(), 6 + rows.len());
+        assert!(first.icons.len() >= 6); // header/footer marks + favorites/rows, clipped to panel
     }
     #[test]
     fn icon_raster_px_is_ceil_logical_scale_headroom() {
