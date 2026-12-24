@@ -20,8 +20,8 @@ fn main() {
     let mut s = Surface { logical_size: (1800.0, 1500.0), ..Default::default() };
     bg(&mut s, 1800.0, 1500.0);
     s.texts.push(TextItem::new(60.0, 44.0, 1400.0, "Launcher mark directions (original Matcha)", 34.0, prim()).weight(600));
-    let opts = [("launcher-mark2-a.svg", "A  Chasen Fan"), ("launcher-mark2-b.svg", "B  Diamond Facet"),
-                ("launcher-mark2-c.svg", "C  Whisk M (picked)"), ("launcher-mark2-d.svg", "D  Tine Bars"),
+    let opts = [("launcher-mark2-a.svg", "A  Chasen Fan"), ("launcher-mark2-b.svg", "B  Diamond Facet (picked)"),
+                ("launcher-mark2-c.svg", "C  Whisk M"), ("launcher-mark2-d.svg", "D  Tine Bars"),
                 ("launcher-mark2-e.svg", "E  Bowl + Whisk"), ("launcher-mark2-f.svg", "F  Bowl Arc"),
                 ("launcher-mark2-g.svg", "G  Leaf Circle"), ("launcher-mark2-h.svg", "H  Tine M")];
     for (i, (f, title)) in opts.iter().enumerate() {
@@ -35,6 +35,28 @@ fn main() {
         s.texts.push(TextItem::new(x + 36.0, y + 470.0, 340.0, title, 28.0, prim()).weight(600));
     }
     write("proof-launcher-marks.png", &s, &mut icons, &mut text);
+    // Diamond Facet final: color + grey 96/64/32/16, launcher + dock scale
+    let mut s = Surface { logical_size: (1600.0, 1000.0), ..Default::default() };
+    bg(&mut s, 1600.0, 1000.0);
+    s.texts.push(TextItem::new(60.0, 44.0, 1400.0, "Diamond Facet — launcher mark", 34.0, prim()).weight(600));
+    for (row, (f, label)) in [("launcher.svg", "Color"), ("launcher-grey.svg", "Grey")].iter().enumerate() {
+        let y = 130.0 + row as f32 * 330.0;
+        s.quads.push(Quad::new(Rect::new(60.0, y, 1480.0, 300.0), 36.0, Color::hex(0x232529, 1.0), QuadKind::Solid));
+        s.texts.push(TextItem::new(96.0, y + 36.0, 200.0, label, 26.0, prim()).weight(600));
+        let mut x = 320.0;
+        for sz in [192.0, 96.0, 64.0, 32.0, 16.0] {
+            s.icons.push(IconItem::new(Rect::new(x, y + 150.0 - sz / 2.0, sz, sz), owned_icon(f)).headroom(2.0));
+            s.texts.push(TextItem::new(x - (48.0 - sz).max(0.0) / 2.0, y + 262.0, sz.max(48.0), &format!("{}", sz as i32), 18.0, sec()).center());
+            x += sz + 72.0;
+        }
+    }
+    // Dock strip at real scale
+    let y = 820.0;
+    s.quads.push(Quad::new(Rect::new(430.0, y, 740.0, 96.0), 28.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+    for (i, f) in ["launcher-files.svg", "launcher-terminal.svg", "launcher.svg", "launcher-browser.svg", "launcher-settings.svg"].iter().enumerate() {
+        s.icons.push(IconItem::new(Rect::new(512.0 + i as f32 * 128.0, y + 16.0, 64.0, 64.0), owned_icon(f)).headroom(2.0));
+    }
+    write("proof-diamond-facet.png", &s, &mut icons, &mut text);
     // Edit Controls catalog
     let catalog = [("cc-airplane.svg","Airplane"),("cc-vpn.svg","VPN"),("cc-night-light.svg","Night Light"),
         ("cc-screenshot.svg","Screenshot"),("cc-screen-record.svg","Screen Record"),("cc-mic.svg","Microphone"),

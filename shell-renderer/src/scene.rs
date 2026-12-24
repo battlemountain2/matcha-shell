@@ -505,18 +505,21 @@ pub fn launcher_live(
     let mut y = 88.0;
     // Widget cards only on root screen, optional/configurable in Settings
     if query.is_empty() {
-        let widgets = [("51%", "CPU"), ("Today  24 Dec", "Christmas Eve · All day"),
-                       ("16°", "Albuquerque · Clear"), ("▶  reziee", "This Open-Source...")];
-        for (i, (big, small)) in widgets.iter().enumerate() {
+        // Strong Matcha artwork per card (owned SVG), text on left rail.
+        let widgets = [("51%", "CPU load", "widget-cpu.svg", 0x2e4234u32),
+                       ("Christmas Eve", "Today · All day", "widget-calendar.svg", 0x3d332a),
+                       ("16°", "ABQ · Clear", "widget-weather.svg", 0x2c4148),
+                       ("reziee", "Now playing", "widget-media.svg", 0x352f42)];
+        for (i, (big, small, art, tint)) in widgets.iter().enumerate() {
             let x = 24.0 + i as f32 * 212.0;
             let card = Rect::new(x, y, 196.0, 72.0);
-            s.quads.push(Quad::new(card, 16.0, Color::hex(0xffffff, 0.04), QuadKind::Solid));
-            s.texts.push(TextItem::new(x + 16.0, y + 14.0, 164.0, big, 17.0, primary()).weight(600));
-            s.texts.push(TextItem::new(x + 16.0, y + 48.0, 164.0, small, 12.0, secondary()));
-            if i == 0 {
-                s.quads.push(Quad::new(Rect::new(x + 140.0, y + 16.0, 40.0, 40.0), 20.0, Color::hex(0xffffff, 0.10), QuadKind::Dot));
-                s.quads.push(Quad::new(Rect::new(x + 148.0, y + 24.0, 24.0, 24.0), 12.0, Color::hex(0x2c2f2a, 0.9), QuadKind::Dot));
-            }
+            s.quads.push(Quad::new(card, 16.0, Color::hex(*tint, 0.88), QuadKind::Solid));
+            s.icons.push(IconItem::new(Rect::new(x + 128.0, y + 8.0, 56.0, 56.0),
+                                       owned_icon(art)).headroom(2.0));
+            let big_size = if big.chars().count() > 10 { 15.0 } else { 19.0 };
+            s.texts.push(TextItem::new(x + 16.0, y + 13.0, 112.0, big, big_size, primary()).weight(600));
+            s.texts.push(TextItem::new(x + 16.0, y + 42.0, 112.0, small, 12.0,
+                                       Color::hex(0xf2efe9, 0.78)));
         }
         y += 84.0;
     }

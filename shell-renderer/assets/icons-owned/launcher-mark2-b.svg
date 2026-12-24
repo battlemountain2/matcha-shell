@@ -1,1 +1,19 @@
-<svg viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg"><rect x="10" y="10" width="108" height="108" rx="28" fill="#1a201b"/><rect x="11" y="11" width="106" height="106" rx="27" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="2"/><path d="M64 22 L106 64 L64 106 L22 64 Z" fill="#eef3ee"/><path d="M64 22 L106 64 L64 64 Z" fill="#9db89a"/><path d="M64 64 L64 106 L22 64 Z" fill="#5a6e5c"/><path d="M40 88 L88 40" stroke="#1a201b" stroke-width="5" stroke-linecap="round"/></svg>
+<svg viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg">
+<defs>
+<linearGradient id="plate" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a332b"/><stop offset="0.55" stop-color="#1b221c"/><stop offset="1" stop-color="#111611"/></linearGradient>
+<linearGradient id="nw" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e9f0e4"/></linearGradient>
+<linearGradient id="ne" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#a9c2a2"/><stop offset="1" stop-color="#7f9c7d"/></linearGradient>
+<linearGradient id="sw" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5d7560"/><stop offset="1" stop-color="#42563f"/></linearGradient>
+<linearGradient id="se" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#c4d4ba"/><stop offset="1" stop-color="#9db493"/></linearGradient>
+<clipPath id="dia"><path d="M64 20 L108 64 L64 108 L20 64 Z"/></clipPath>
+</defs>
+<rect x="10" y="10" width="108" height="108" rx="28" fill="url(#plate)"/>
+<path d="M64 20 L108 64 L64 108 L20 64 Z" fill="#000000" opacity="0.30" transform="translate(0 3)"/>
+<path d="M64 20 L20 64 L64 64 Z" fill="url(#nw)"/>
+<path d="M64 20 L108 64 L64 64 Z" fill="url(#ne)"/>
+<path d="M64 108 L20 64 L64 64 Z" fill="url(#sw)"/>
+<path d="M64 108 L108 64 L64 64 Z" fill="url(#se)"/>
+<g clip-path="url(#dia)"><path d="M40 88 L88 40" stroke="#141a15" stroke-width="6" stroke-linecap="butt"/></g>
+<path d="M64 20 L108 64 L64 108 L20 64 Z" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1.5" stroke-linejoin="round"/>
+<rect x="11" y="11" width="106" height="106" rx="27" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="2"/>
+</svg>
