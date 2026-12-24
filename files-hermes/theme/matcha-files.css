@@ -198,7 +198,7 @@ button:focus-visible, entry:focus-visible, row:focus-visible,
   outline-offset: -2px;
 }
 
-/* ---------- tags OPTIONAL (show_tags setting, default on):
+/* ---------- tags OPTIONAL (show_tags setting, default OFF):
    off hides Tags section, chips, tag drop targets ---------- */
 window.tags-off .tags-section, window.tags-off .tag-chip { display: none; }
 .tag-chip {
@@ -222,15 +222,6 @@ window.tags-off .tags-section, window.tags-off .tag-chip { display: none; }
 }
 .tag-chip-overflow { color: @matcha_dim_text; }
 
-/* ---------- folder color variants: custom Matcha SVGs
-   (files-hermes/icons/matcha-folder-*.svg), no Breeze ---------- */
-.folder-matcha image { color: @matcha_folder_matcha; }
-.folder-sage   image { color: @matcha_folder_sage; }
-.folder-clay   image { color: @matcha_folder_clay; }
-.folder-sand   image { color: @matcha_folder_sand; }
-.folder-slate  image { color: @matcha_folder_slate; }
-.folder-rose   image { color: @matcha_folder_rose; }
-.folder-stone  image { color: @matcha_folder_stone; }
 
 /* ---------- Quick Look: one Open, two quiet secondaries ---------- */
 .quicklook-panel {
@@ -272,12 +263,13 @@ window.matcha-solid .quicklook-panel { background: @matcha_surface; }
 }
 
 /* ---------- sidebar place icons + folder icon picker ----------
-   Custom Matcha place SVGs (matcha-place-*), never Breeze,
-   never placeholder tiles. 22px in 28px optical box, centered. */
+   Hermes line icons (Lucide geometry, one accent stroke,
+   theme-recolored), never Breeze, never rainbow folders.
+   20px in 24px optical box, centered, no plate/shadow. */
 .sidebar-row image, .sidebar-place image {
-  -gtk-icon-size: 22px;
-  min-width: 28px; min-height: 28px;
-  filter: drop-shadow(0 1px 2px alpha(black, 0.45));
+  -gtk-icon-size: 20px;
+  min-width: 24px; min-height: 24px;
+  color: @matcha_accent;
 }
 .folder-icon-picker {
   background: @matcha_header_tint;
@@ -289,7 +281,7 @@ window.matcha-solid .quicklook-panel { background: @matcha_surface; }
   min-width: 56px; min-height: 56px; border-radius: 12px;
   background: alpha(white, 0.05); border: 2px solid transparent;
 }
-.folder-icon-picker .tile image { -gtk-icon-size: 40px; }
+.folder-icon-picker .tile image { -gtk-icon-size: 32px; color: @matcha_accent; }
 .folder-icon-picker .tile:hover { background: alpha(white, 0.10); }
 .folder-icon-picker .tile.picked {
   border-color: @matcha_accent; background: alpha(@matcha_accent, 0.18);

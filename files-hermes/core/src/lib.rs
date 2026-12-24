@@ -109,18 +109,19 @@ pub fn visible_chips(tags: &[String], active: &[String]) -> (Vec<String>, usize)
     (ordered, overflow)
 }
 /// Tags optional (Brayan 2026-12-24): toggle hides sidebar Tags
-/// section + row chips + tag drop targets. Default ON preserves
-/// existing Hermes behavior; persisted `show_tags = true|false`.
+/// section + row chips + tag drop targets. Default OFF (Brayan
+/// 2026-12-24); persisted `show_tags = true|false`, explicit
+/// true opts in, missing/garbage stays off.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FilesSettings { pub show_tags: bool }
-impl Default for FilesSettings { fn default() -> Self { Self { show_tags: true } } }
+impl Default for FilesSettings { fn default() -> Self { Self { show_tags: false } } }
 impl FilesSettings {
     pub fn serialize(&self) -> String { format!("show_tags = {}\n", self.show_tags) }
     pub fn parse(raw: &str) -> Self {
         for line in raw.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 if k.trim() == "show_tags" {
-                    return Self { show_tags: v.trim() != "false" };
+                    return Self { show_tags: v.trim() == "true" };
                 }
             }
         }
@@ -316,37 +317,38 @@ pub const KEYMAP: &[(&str, &[&str])] = &[
 ];
 
 // ------------------------------------------------- folder icons + picker
-// Brayan 2026-12-24: NO Breeze in Hermes Files. Custom high-res
-// owned SVGs only (files-hermes/icons/matcha-*.svg, 256 masters),
+// Brayan 2026-12-24: NO Breeze, NO rainbow folders. Hermes line
+// icons (Lucide geometry, one accent, files-hermes/icons/).
 // Hermes identity/featureset kept and expanded. Resolution:
 // per-folder override > standard place > Matcha default folder.
-pub const DEFAULT_FOLDER_ICON: &str = "matcha-folder-matcha";
+pub const DEFAULT_FOLDER_ICON: &str = "matcha-folder";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IconCategory { Places, Colors, Work, Media }
+pub enum IconCategory { Places, Folders, Work, Media }
 #[derive(Clone, Copy, Debug)]
 pub struct FolderIconChoice { pub icon: &'static str, pub label: &'static str,
                               pub category: IconCategory }
 const fn c(icon: &'static str, label: &'static str, category: IconCategory)
     -> FolderIconChoice { FolderIconChoice { icon, label, category } }
 use IconCategory::*;
-/// Picker catalog: custom Matcha/Hermes SVG names only. Every name
-/// has a shipped master at files-hermes/icons/<name>.svg; optical
-/// sizes 16/24/32/48/64 rasterize from the 256 master.
+/// Picker catalog: Hermes line icons only. One accent stroke,
+/// Lucide geometry (Hermes strata), NO color/rainbow variants
+/// (Brayan 2026-12-24). Every name ships at
+/// files-hermes/icons/<name>.svg, 24 viewBox stroke 2.
 pub const FOLDER_ICON_CATALOG: &[FolderIconChoice] = &[
-    c("matcha-place-home", "Home", Places), c("matcha-place-desktop", "Desktop", Places),
+    c("matcha-place-home", "Home", Places), c("matcha-place-trash", "Trash", Places),
+    c("matcha-place-desktop", "Desktop", Places),
     c("matcha-place-documents", "Documents", Places),
     c("matcha-place-downloads", "Downloads", Places),
+    c("matcha-place-music", "Music", Places),
     c("matcha-place-pictures", "Pictures", Places),
-    c("matcha-place-music", "Music", Places), c("matcha-place-videos", "Videos", Places),
+    c("matcha-place-videos", "Videos", Places),
+    c("matcha-place-storage", "Storage", Places),
     c("matcha-place-favorites", "Favorites", Places),
     c("matcha-place-recent", "Recent", Places), c("matcha-place-cloud", "Cloud", Places),
-    c("matcha-folder-matcha", "Matcha", Colors), c("matcha-folder-sage", "Sage", Colors),
-    c("matcha-folder-blue", "Blue", Colors), c("matcha-folder-cyan", "Cyan", Colors),
-    c("matcha-folder-magenta", "Magenta", Colors),
-    c("matcha-folder-orange", "Orange", Colors), c("matcha-folder-red", "Red", Colors),
-    c("matcha-folder-grey", "Grey", Colors), c("matcha-folder-graphite", "Graphite", Colors),
-    c("matcha-folder-sand", "Sand", Colors), c("matcha-folder-clay", "Clay", Colors),
+    c("matcha-folder", "Folder", Folders),
+    c("matcha-folder-lines", "Folder lines", Folders),
     c("matcha-folder-development", "Development", Work),
+    c("matcha-folder-terminal", "Terminal", Work),
     c("matcha-folder-git", "Git", Work), c("matcha-folder-database", "Database", Work),
     c("matcha-folder-design", "Design", Work), c("matcha-folder-notes", "Notes", Work),
     c("matcha-folder-books", "Books", Work), c("matcha-folder-charts", "Charts", Work),
@@ -387,10 +389,12 @@ pub fn migrate_legacy_icon(name: &str) -> Option<&'static str> {
         "folder-pictures" => "matcha-place-pictures",
         "folder-music" => "matcha-place-music", "folder-video" => "matcha-place-videos",
         "user-trash" => "matcha-place-trash",
-        "folder-green" => "matcha-folder-matcha", "folder-blue" => "matcha-folder-blue",
-        "folder-cyan" => "matcha-folder-cyan", "folder-magenta" => "matcha-folder-magenta",
-        "folder-orange" => "matcha-folder-orange", "folder-red" => "matcha-folder-red",
-        "folder-grey" => "matcha-folder-grey", "folder-black" => "matcha-folder-graphite",
+        "folder-green" | "folder-blue" | "folder-cyan" | "folder-magenta"
+        | "folder-orange" | "folder-red" | "folder-grey" | "folder-black"
+        | "matcha-folder-matcha" | "matcha-folder-sage" | "matcha-folder-blue"
+        | "matcha-folder-cyan" | "matcha-folder-magenta" | "matcha-folder-orange"
+        | "matcha-folder-red" | "matcha-folder-grey" | "matcha-folder-graphite"
+        | "matcha-folder-sand" | "matcha-folder-clay" => DEFAULT_FOLDER_ICON,
         "folder-development" => "matcha-folder-development",
         "folder-git" => "matcha-folder-git", "folder-database" => "matcha-folder-database",
         "folder-design" => "matcha-folder-design", "folder-notes" => "matcha-folder-notes",
@@ -546,7 +550,7 @@ mod tests {
         assert_eq!(f.icon_for("/home/bry/GIS", "GIS"), DEFAULT_FOLDER_ICON);
         assert!(FOLDER_ICON_CATALOG.iter().all(|x| x.icon.starts_with("matcha-")));
         assert_eq!(search_folder_icons("pic").len(), 1);
-        assert!(search_folder_icons("").len() >= 30);
+        assert!(search_folder_icons("").len() >= 32);
     }
     #[test] fn folder_icon_picker_override_persist_reset() {
         let mut f = FolderIcons::default();
@@ -558,20 +562,21 @@ mod tests {
         // Stale/unknown config lines dropped, row never blanks.
         let stale = FolderIcons::parse("/x = nope\n/y = folder-blue\n"); // legacy migrates
         assert_eq!(stale.icon_for("/x", "X"), DEFAULT_FOLDER_ICON);
-        assert_eq!(stale.icon_for("/y", "Y"), "matcha-folder-blue");
+        assert_eq!(stale.icon_for("/y", "Y"), DEFAULT_FOLDER_ICON); // rainbow retired
         f.reset("/home/bry/GIS");
         assert_eq!(f.icon_for("/home/bry/GIS", "GIS"), DEFAULT_FOLDER_ICON);
     }
-    #[test] fn tags_optional_toggle_persist() {
-        let on = FilesSettings::default();
-        assert!(on.show_tags && on.tag_drops_enabled());
-        assert_eq!(on.sidebar_sections(), vec!["Favorites", "Tags", "Locations"]);
-        let off = FilesSettings::parse("show_tags = false\n");
+    #[test] fn tags_optional_default_off_persist() {
+        let off = FilesSettings::default(); // Brayan: default off
         assert!(!off.show_tags && !off.tag_drops_enabled());
         assert_eq!(off.sidebar_sections(), vec!["Favorites", "Locations"]);
+        assert_eq!(FilesSettings::parse("garbage"), off);
+        let on = FilesSettings::parse("show_tags = true\n");
+        assert!(on.show_tags && on.tag_drops_enabled());
+        assert_eq!(on.sidebar_sections(), vec!["Favorites", "Tags", "Locations"]);
         let tags: Vec<String> = vec!["gis".into()];
         assert_eq!(off.chips(&tags, &[]), (Vec::<String>::new(), 0));
+        assert_eq!(FilesSettings::parse(&on.serialize()), on);
         assert_eq!(FilesSettings::parse(&off.serialize()), off);
-        assert_eq!(FilesSettings::parse("garbage"), on);
     }
 }
