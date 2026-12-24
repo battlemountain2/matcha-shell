@@ -1,0 +1,13 @@
+[package]
+name = "matcha-launcher"
+version = "0.1.0"
+edition = "2021"
+description = "Matcha launcher live logic: providers, ranking, favorites, Mod+K actions, keyboard model. Std-only."
+
+[lib]
+name = "matcha_launcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "matcha-launcher-demo"
+path = "src/main.rs"
