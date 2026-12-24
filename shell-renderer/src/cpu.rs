@@ -44,6 +44,30 @@ fn sd_round_box(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) ->
     }
 }
 
+fn sd_ring(lx: f32, ly: f32, hw: f32, hh: f32, thickness: f32, progress: f32, is_arc: bool) -> f32 {
+    let half_t = thickness * 0.5;
+    let r = hw.min(hh) - half_t;
+    let dist_ring = ((lx * lx + ly * ly).sqrt() - r).abs() - half_t;
+    if !is_arc || progress >= 0.999 {
+        return dist_ring;
+    }
+    if progress <= 0.001 {
+        return 1e5;
+    }
+    let tau = std::f32::consts::TAU;
+    let sweep = progress.clamp(0.0, 1.0) * tau;
+    let mut ang = lx.atan2(-ly);
+    if ang < 0.0 { ang += tau; }
+    if ang <= sweep {
+        return dist_ring;
+    }
+    let d0 = (lx * lx + (ly + r) * (ly + r)).sqrt();
+    let cx1 = sweep.sin() * r;
+    let cy1 = -sweep.cos() * r;
+    let d1 = ((lx - cx1) * (lx - cx1) + (ly - cy1) * (ly - cy1)).sqrt();
+    d0.min(d1) - half_t
+}
+
 /// Deterministic wallpaper stand-in: diagonal gradient + soft bands.
 /// Sharp on purpose: blur 52 is Umbriel's, never faked here, so the proof
 /// shows exactly how much the 0.88 glass lets through unblurred.
@@ -123,9 +147,14 @@ fn render_inner(
         // fully covered, no SDF (most of a big glass panel).
         let (ix0, iy0) = (cx - hw + r, cy - hh + r);
         let (ix1, iy1) = (cx + hw - r, cy + hh - r);
+        let is_ring = matches!(q.kind, QuadKind::RingTrack | QuadKind::RingArc);
+        let is_arc = q.kind == QuadKind::RingArc;
+        let thick = q.thickness * scale;
         for y in y0..y1 { for x in x0..x1 {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let cover = if px >= ix0 && px <= ix1 && py >= iy0 && py <= iy1 {
+            let cover = if is_ring {
+                (0.5 - sd_ring(px - cx, py - cy, hw, hh, thick, q.progress, is_arc)).clamp(0.0, 1.0)
+            } else if px >= ix0 && px <= ix1 && py >= iy0 && py <= iy1 {
                 1.0
             } else {
                 (0.5 - sd_round_box(px, py, cx, cy, hw, hh, r)).clamp(0.0, 1.0)

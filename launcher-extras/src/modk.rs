@@ -13,6 +13,7 @@ pub enum Page {
     Clipboard,
     Files,
     Translate,
+    Notifications,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,11 +40,16 @@ impl Action {
     fn new(id: &'static str, label: impl Into<String>, shortcut: Option<&'static str>) -> Self {
         Action { id, label: label.into(), shortcut, safety: Safety::Normal, separator_before: false }
     }
-    fn sep(mut self) -> Self {
+    /// Constructor for page action sets built outside this module
+    /// (pages::page_actions); same truthfulness rules apply.
+    pub fn simple(id: &'static str, label: impl Into<String>, shortcut: Option<&'static str>) -> Self {
+        Action::new(id, label, shortcut)
+    }
+    pub fn sep(mut self) -> Self {
         self.separator_before = true;
         self
     }
-    fn safety(mut self, s: Safety) -> Self {
+    pub fn safety(mut self, s: Safety) -> Self {
         self.safety = s;
         self
     }
@@ -60,6 +66,21 @@ pub struct ActionContext {
     pub has_copy_text: bool,
     pub is_pinned_clip: bool,
     pub has_file_path: bool,
+    /// Command ids disabled in `PageStore` (e.g. `page:calculator`, `fn:settings`).
+    /// Extensions (`page:extensions`) is never filtered out so recovery stays open.
+    pub disabled: Vec<String>,
+}
+
+fn is_cmd_available(ctx: &ActionContext, id: &str) -> bool {
+    if id == "page:extensions" {
+        return true;
+    }
+    let check_id = match id {
+        "app-grid" => "tool:app-grid",
+        "settings" => "fn:settings",
+        other => other,
+    };
+    !ctx.disabled.iter().any(|d| d == check_id)
 }
 
 /// Action set for a page + selection. Primary action first (Enter),
@@ -77,21 +98,35 @@ pub fn actions_for(page: Page, ctx: &ActionContext) -> Vec<Action> {
                     out.push(Action::new("favorite", "Add to Favorites", Some("Ctrl P")));
                 }
                 // Favorites full + not a favorite: no dead pin row.
-                // Shell toasts why; menu stays truthful.
-                out.push(Action::new("reveal", "Show in Files", None));
             } else if ctx.has_copy_text {
-                // Calculator / translate answer row.
+                // Calculator / translate answer row (copy-only; no real paste).
                 out.push(Action::new("copy", "Copy Answer", Some("Enter")));
-                out.push(Action::new("paste", "Paste Answer", Some("Ctrl Enter")));
+                out.push(Action::new("copy-keep-open", "Copy and Keep Open", Some("Ctrl Enter")));
             }
-            out.push(Action::new("app-grid", "Open App Grid", None).sep());
-            out.push(Action::new("clipboard", "Clipboard History", None));
-            out.push(Action::new("density", "Toggle Density", None));
-            out.push(Action::new("settings", "Launcher Settings", None));
+            let page_items = [
+                ("app-grid", "Open App Grid"),
+                ("page:clipboard", "Clipboard History"),
+                ("page:emoji", "Emoji & Symbols"),
+                ("page:calculator", "Calculator"),
+                ("page:snippets", "Snippets"),
+                ("page:quicklinks", "Quicklinks"),
+                ("page:windows", "Switch Windows"),
+                ("page:extensions", "Extensions"),
+                ("page:tools", "Tools"),
+                ("page:functions", "Functions"),
+                ("settings", "Open Settings"),
+            ];
+            let mut first_sep = true;
+            for (id, label) in page_items {
+                if !is_cmd_available(ctx, id) {
+                    continue;
+                }
+                let a = Action::new(id, label, None);
+                out.push(if first_sep { first_sep = false; a.sep() } else { a });
+            }
         }
         Page::Clipboard => {
-            out.push(Action::new("paste", "Paste", Some("Enter")));
-            out.push(Action::new("copy", "Copy", Some("Ctrl C")));
+            out.push(Action::new("copy", "Copy", Some("Enter")));
             if ctx.is_pinned_clip {
                 out.push(Action::new("unpin", "Unpin", Some("Ctrl P")));
             } else {
@@ -101,7 +136,6 @@ pub fn actions_for(page: Page, ctx: &ActionContext) -> Vec<Action> {
                 Action::new("delete-clip", "Delete", Some("Ctrl ⌫")).safety(Safety::Undo),
             );
             out.push(Action::new("clear-history", "Clear History", None).sep().safety(Safety::Confirm));
-            out.push(Action::new("clipboard-settings", "Clipboard Settings", None));
         }
         Page::Files => {
             let name = ctx.item_title.as_deref().unwrap_or("File");
@@ -109,22 +143,62 @@ pub fn actions_for(page: Page, ctx: &ActionContext) -> Vec<Action> {
             out.push(Action::new("quick-look", "Quick Look", Some("Space")));
             if ctx.has_file_path {
                 out.push(Action::new("copy-path", "Copy Path", Some("Ctrl C")));
-                out.push(Action::new("reveal", "Show in Files", None));
             }
-            out.push(Action::new("share", "Share via LocalSend", None).sep());
-            out.push(Action::new("files-settings", "Files Settings", None));
         }
         Page::Translate => {
             if ctx.has_copy_text {
                 out.push(Action::new("copy", "Copy Translation", Some("Enter")));
-                out.push(Action::new("paste", "Paste Translation", Some("Ctrl Enter")));
+                out.push(Action::new("copy-keep-open", "Copy and Keep Open", Some("Ctrl Enter")));
             }
-            // Translate miss: no copy/paste rows at all.
+            // Translate miss: no copy rows at all.
             out.push(Action::new("swap", "Swap Languages", Some("Ctrl S")).sep());
-            out.push(Action::new("offline-note", "Offline Dictionary", None));
+        }
+        Page::Notifications => {
+            if ctx.has_copy_text {
+                out.push(Action::new("copy-notification", "Copy", Some("Ctrl C")));
+                out.push(Action::new("dismiss-notification", "Dismiss", Some("Delete")));
+            }
+            if ctx.has_file_path || ctx.has_copy_text {
+                out.push(
+                    Action::new("clear-notifications", "Clear All", None)
+                        .sep()
+                        .safety(Safety::Confirm),
+                );
+            }
         }
     }
     out
+}
+
+/// Supported keyboard shortcut chords mapped to menu action IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutChord {
+    CtrlP,
+    CtrlC,
+    CtrlS,
+    CtrlEnter,
+    CtrlBackspace,
+    Delete,
+}
+
+impl ShortcutChord {
+    pub fn label(self) -> &'static str {
+        match self {
+            ShortcutChord::CtrlP => "Ctrl P",
+            ShortcutChord::CtrlC => "Ctrl C",
+            ShortcutChord::CtrlS => "Ctrl S",
+            ShortcutChord::CtrlEnter => "Ctrl Enter",
+            ShortcutChord::CtrlBackspace => "Ctrl ⌫",
+            ShortcutChord::Delete => "Delete",
+        }
+    }
+}
+
+/// Resolve a pressed shortcut chord against the currently available action set.
+/// Ensures keyboard shortcuts obey the exact same gating as the Mod+K menu.
+pub fn shortcut_action_id(actions: &[Action], chord: ShortcutChord) -> Option<&'static str> {
+    let want = chord.label();
+    actions.iter().find(|a| a.shortcut == Some(want)).map(|a| a.id)
 }
 
 /// First-screen hint state. The `Mod K` hint shows only on the first
@@ -193,6 +267,13 @@ impl ActionsMenu {
     pub fn open(page: Page, ctx: &ActionContext, hint: &mut HintState) -> Self {
         hint.on_modk_open();
         ActionsMenu { page, actions: actions_for(page, ctx), selected: 0 }
+    }
+    /// Open with a caller-built action set (launcher pages). The
+    /// legacy `page` field stays Launcher; refresh() is not used for
+    /// these menus, the shell rebuilds actions on every Mod+K open.
+    pub fn open_actions(actions: Vec<Action>, hint: &mut HintState) -> Self {
+        hint.on_modk_open();
+        ActionsMenu { page: Page::Launcher, actions, selected: 0 }
     }
     pub fn selected_action(&self) -> Option<&Action> {
         self.actions.get(self.selected)

@@ -28,8 +28,12 @@ use matcha_render::text::TextEngine;
 use matcha_render::gpu::{GpuRenderer, PresentOutcome, PresentTarget};
 use matcha_render::{cpu, Surface};
 use matcha_launcher_extras::grid::{AppEntry, AppGrid, GridEffect, GridKey};
-use matcha_launcher_extras::modk::{ActionContext, ActionsMenu, HintState, MenuEffect, MenuKey, Page as ModkPage};
-use matcha_launcher_extras::rows::Today;
+use matcha_launcher_extras::modk::{
+    shortcut_action_id, Action, ActionContext, ActionsMenu, HintState, MenuEffect, MenuKey,
+    Page as ModkPage, ShortcutChord,
+};
+use matcha_launcher_extras::rows::{RowKind, Today};
+use matcha_launcher_extras::pages::{self as pg, ClipEntry, PageData, PageId, PageRow, PageStore, WindowEntry};
 use matcha_settings_ui::lock::LockScreen;
 use matcha_settings_ui::model::SettingsWindow;
 use matcha_settings_ui::wallpaper::{self as wp_catalog, Picker};
@@ -105,6 +109,36 @@ struct Surf {
     img: cpu::Image,
 }
 
+struct WlrWindowEntry {
+    gen_id: u64,
+    handle: zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
+    info: WindowInfo,
+}
+
+#[derive(Clone, Debug)]
+enum ModkTarget {
+    App(String),
+    Window { gen_id: String, title: String },
+    Notification { id: u64, app: String, title: String },
+    Row(PageRow),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyOutcome {
+    SystemAndHistory,
+    SystemOnly,
+    HistoryOnly,
+    Failed,
+}
+impl CopyOutcome {
+    fn delivered_to_clipboard(self) -> bool {
+        matches!(self, CopyOutcome::SystemAndHistory | CopyOutcome::SystemOnly)
+    }
+}
+
+fn installed_app_ids(apps: &[DesktopApp]) -> Vec<String> {
+    apps.iter().map(|a| a.id.clone()).collect()
+}
 struct App {
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -119,7 +153,20 @@ struct App {
     state: ShellState,
     apps: Vec<DesktopApp>,
     dock_apps: Vec<DockApp>,
-    clipboard: Vec<(String, bool)>,
+    clipboard: Vec<ClipEntry>,
+    page: PageId,
+    filter_idx: usize,
+    store: PageStore,
+    capture: Option<Capture>,
+    undo: Option<ScopedUndo>,
+    store_readonly: bool,
+    status_msg: Option<(String, Instant)>,
+    modk_target: Option<ModkTarget>,
+    cpu_sampler: CpuSampler,
+    cached_cpu: Option<u8>,
+    cached_date: String,
+    last_widget_tick: Instant,
+    last_panel: Panel,
     clock: String,
     solid: bool,
     exit: bool,
@@ -148,9 +195,11 @@ struct App {
     workspace: u32,
     // Compositor window truth.
     windows: Vec<WindowInfo>,
+    wlr_window_ids: Vec<String>,
     window_source: WindowSource,
     ext_toplevels: ForeignToplevelList,
-    wlr_handles: HashMap<ObjectId, (zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, WindowInfo)>,
+    wlr_handles: HashMap<ObjectId, WlrWindowEntry>,
+    next_window_gen: u64,
     focused_app: String,
     last_dock: Instant,
     last_clock_check: Instant,
@@ -452,10 +501,365 @@ fn launcher_rows(apps: &[DesktopApp], query: &str, icon_paths: &HashMap<String, 
     }).collect()
 }
 
-fn favorites(apps: &[DesktopApp], icon_paths: &HashMap<String, PathBuf>) -> Vec<(String, PathBuf)> {
+/// Reads `/proc/stat` for real live CPU utilization (delta-based).
+#[derive(Default)]
+struct CpuSampler {
+    prev_total: u64,
+    prev_idle: u64,
+    last_pct: Option<u8>,
+    last_sample: Option<Instant>,
+}
+impl CpuSampler {
+    fn sample(&mut self) -> Option<u8> {
+        let should_read = self.last_sample
+            .map(|t| t.elapsed() >= Duration::from_millis(800))
+            .unwrap_or(true);
+        if !should_read {
+            return self.last_pct;
+        }
+        self.last_sample = Some(Instant::now());
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let line = stat.lines().next()?;
+        let mut nums = line.split_whitespace().skip(1).filter_map(|s| s.parse::<u64>().ok());
+        let user = nums.next()?;
+        let nice = nums.next()?;
+        let system = nums.next()?;
+        let idle = nums.next()?;
+        let iowait = nums.next().unwrap_or(0);
+        let irq = nums.next().unwrap_or(0);
+        let softirq = nums.next().unwrap_or(0);
+        let steal = nums.next().unwrap_or(0);
+        let idle_all = idle.saturating_add(iowait);
+        let total = user.saturating_add(nice).saturating_add(system)
+            .saturating_add(idle_all).saturating_add(irq)
+            .saturating_add(softirq).saturating_add(steal);
+        if self.prev_total > 0 && total > self.prev_total {
+            let dt = total - self.prev_total;
+            let di = idle_all.saturating_sub(self.prev_idle);
+            let busy = dt.saturating_sub(di);
+            self.last_pct = Some(((busy * 100) / dt).min(100) as u8);
+        }
+        self.prev_total = total;
+        self.prev_idle = idle_all;
+        self.last_pct
+    }
+}
+
+fn calendar_date_label() -> String {
+    unsafe {
+        let mut t: libc::time_t = 0;
+        libc::time(&mut t);
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        let mut buf = [0u8; 32];
+        let fmt = b"%-d %b\0";
+        let n = libc::strftime(buf.as_mut_ptr() as *mut libc::c_char,
+                               buf.len(), fmt.as_ptr() as *const libc::c_char, &tm);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+}
+
+fn favorite_entries(apps: &[DesktopApp], fav_ids: &[String],
+                    icon_paths: &HashMap<String, PathBuf>) -> Vec<(String, String, PathBuf)> {
     let by_id: HashMap<&str, &DesktopApp> = apps.iter().map(|a| (a.id.as_str(), a)).collect();
-    PINNED_DESKTOP_IDS.iter().filter_map(|id| by_id.get(id))
-        .take(6).map(|a| (a.name.clone(), icon_paths.get(&a.id).cloned().unwrap_or_else(|| icon_path(&a.icon, &a.name)))).collect()
+    fav_ids.iter()
+        .filter_map(|id| by_id.get(id.as_str()))
+        .take(pg::MAX_FAVORITES)
+        .map(|a| {
+            let icon = icon_paths.get(&a.id).cloned()
+                .unwrap_or_else(|| icon_path(&a.icon, &a.name));
+            (a.id.clone(), a.name.clone(), icon)
+        })
+        .collect()
+}
+
+/// Pure reconciliation: keep selected stable ID when it survives; otherwise
+/// clamp to nearest surviving index in the displayed list.
+fn shortcut_chord_for_key(ctrl: bool, keysym: Keysym) -> Option<ShortcutChord> {
+    if ctrl {
+        match keysym {
+            Keysym::p => Some(ShortcutChord::CtrlP),
+            Keysym::c => Some(ShortcutChord::CtrlC),
+            Keysym::s => Some(ShortcutChord::CtrlS),
+            Keysym::Return | Keysym::KP_Enter => Some(ShortcutChord::CtrlEnter),
+            Keysym::BackSpace => Some(ShortcutChord::CtrlBackspace),
+            _ => None,
+        }
+    } else if keysym == Keysym::Delete {
+        Some(ShortcutChord::Delete)
+    } else {
+        None
+    }
+}
+
+fn strip_suffix_ci<'a>(s: &'a str, suffix_lower: &str) -> Option<&'a str> {
+    let want: Vec<char> = suffix_lower.chars().collect();
+    let mut it = s.char_indices().rev();
+    let mut cut = s.len();
+    for &wc in want.iter().rev() {
+        let (idx, ch) = it.next()?;
+        let mut lc = ch.to_lowercase();
+        if lc.next() != Some(wc) || lc.next().is_some() {
+            return None;
+        }
+        cut = idx;
+    }
+    Some(&s[..cut])
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix_lower: &str) -> Option<&'a str> {
+    let mut it = s.char_indices();
+    let mut cut = 0;
+    for wc in prefix_lower.chars() {
+        let (idx, ch) = it.next()?;
+        let mut lc = ch.to_lowercase();
+        if lc.next() != Some(wc) || lc.next().is_some() {
+            return None;
+        }
+        cut = idx + ch.len_utf8();
+    }
+    Some(&s[cut..])
+}
+
+fn swap_translate_query(query: &str) -> String {
+    let q = query.trim();
+    if let Some(p) = strip_suffix_ci(q, " in spanish") {
+        format!("{} in english", p.trim())
+    } else if let Some(p) = strip_suffix_ci(q, " in english") {
+        format!("{} in spanish", p.trim())
+    } else if let Some(p) = strip_suffix_ci(q, " en espanol") {
+        format!("{} en ingles", p.trim())
+    } else if let Some(p) = strip_suffix_ci(q, " en español") {
+        format!("{} en inglés", p.trim())
+    } else if let Some(p) = strip_suffix_ci(q, " en ingles") {
+        format!("{} en espanol", p.trim())
+    } else if let Some(p) = strip_suffix_ci(q, " en inglés") {
+        format!("{} en español", p.trim())
+    } else if let Some(row) = matcha_launcher_extras::rows::translate_row(q) {
+        let to_es = row.subtitle.starts_with("Spanish");
+        let (is_traduce, phrase) = if let Some(p) = strip_prefix_ci(q, "translate ") {
+            (false, p.trim())
+        } else if let Some(p) = strip_prefix_ci(q, "traduce ") {
+            (true, p.trim())
+        } else {
+            return q.to_string();
+        };
+        if phrase.is_empty() {
+            return q.to_string();
+        }
+        match (is_traduce, to_es) {
+            (false, true) => format!("{phrase} in english"),
+            (false, false) => format!("{phrase} in spanish"),
+            (true, true) => format!("{phrase} en ingles"),
+            (true, false) => format!("{phrase} en espanol"),
+        }
+    } else {
+        q.to_string()
+    }
+}
+
+fn window_entries_from_snapshot(
+    source: WindowSource,
+    windows: &[WindowInfo],
+    wlr_ids: &[String],
+) -> Vec<WindowEntry> {
+    if source == WindowSource::WlrForeignToplevel {
+        windows.iter().zip(wlr_ids.iter()).map(|(w, gid)| WindowEntry {
+            handle_id: Some(gid.clone()),
+            app_id: w.app_id.clone(),
+            title: w.title.clone(),
+            minimized: w.minimized,
+            activated: w.activated,
+            fullscreen: w.fullscreen,
+        }).collect()
+    } else {
+        windows.iter().map(|w| WindowEntry {
+            handle_id: None,
+            app_id: w.app_id.clone(),
+            title: w.title.clone(),
+            minimized: w.minimized,
+            activated: w.activated,
+            fullscreen: w.fullscreen,
+        }).collect()
+    }
+}
+
+fn sort_wlr_snapshot(mut entries: Vec<(u64, WindowInfo)>) -> (Vec<String>, Vec<WindowInfo>) {
+    entries.sort_by(|a, b| a.1.title.cmp(&b.1.title)
+        .then(a.1.app_id.cmp(&b.1.app_id))
+        .then(a.0.cmp(&b.0)));
+    let ids = entries.iter().map(|(gid, _)| gid.to_string()).collect();
+    let infos = entries.into_iter().map(|(_, info)| info).collect();
+    (ids, infos)
+}
+
+fn selected_window_row_id(
+    page: PageId,
+    panel: Panel,
+    query: &str,
+    filter: &str,
+    store: &PageStore,
+    today: Today,
+    selected: usize,
+    windows: &[WindowInfo],
+    wlr_ids: &[String],
+) -> Option<String> {
+    if page == PageId::Windows {
+        let data = PageData {
+            clipboard: Vec::new(),
+            windows: window_entries_from_snapshot(WindowSource::WlrForeignToplevel, windows, wlr_ids),
+        };
+        pg::rows_for(PageId::Windows, query, filter, store, &data, today)
+            .into_iter()
+            .nth(selected)
+            .map(|r| r.id)
+    } else if panel == Panel::Overview {
+        wlr_ids.get(selected).map(|id| format!("window:{id}"))
+    } else {
+        None
+    }
+}
+
+fn reconcile_wlr_selection(
+    page: PageId,
+    panel: Panel,
+    query: &str,
+    filter: &str,
+    store: &PageStore,
+    today: Today,
+    prev_selected: usize,
+    prev_windows: &[WindowInfo],
+    prev_wlr_ids: &[String],
+    next_windows: &[WindowInfo],
+    next_wlr_ids: &[String],
+) -> usize {
+    if page != PageId::Windows && panel != Panel::Overview {
+        return prev_selected;
+    }
+    let prev_id = selected_window_row_id(
+        page, panel, query, filter, store, today, prev_selected, prev_windows, prev_wlr_ids,
+    );
+    let next_ids: Vec<String> = if page == PageId::Windows {
+        let data = PageData {
+            clipboard: Vec::new(),
+            windows: window_entries_from_snapshot(WindowSource::WlrForeignToplevel, next_windows, next_wlr_ids),
+        };
+        pg::rows_for(PageId::Windows, query, filter, store, &data, today)
+            .into_iter()
+            .map(|r| r.id)
+            .collect()
+    } else {
+        next_wlr_ids.iter().map(|id| format!("window:{id}")).collect()
+    };
+    reconcile_selection(prev_id.as_deref(), &next_ids, prev_selected)
+}
+
+fn reconcile_selection(prev_id: Option<&str>, new_ids: &[String], prev_idx: usize) -> usize {
+    if new_ids.is_empty() { return 0; }
+    if let Some(id) = prev_id {
+        if let Some(pos) = new_ids.iter().position(|x| x == id) {
+            return pos;
+        }
+    }
+    prev_idx.min(new_ids.len() - 1)
+}
+
+/// Pure root builder shared between live root and `proof-page-root.png`.
+fn build_root_entries(
+    apps: &[DesktopApp],
+    store: &PageStore,
+    data: &PageData,
+    icon_paths: &HashMap<String, PathBuf>,
+    raw_query: &str,
+    today: Today,
+) -> (Vec<(String, String, PathBuf)>, Vec<RootEntry>) {
+    let query = raw_query.trim();
+    let page_row = |r: &PageRow, footer: &'static str| {
+        let mut lr = LauncherRow::new(&r.title, &r.subtitle, owned_icon(&r.icon));
+        lr.action = r.id.clone();
+        lr.alias = r.alias.clone();
+        lr.kind = r.kind.clone();
+        RootEntry { row: lr, action: RootAction::Row(r.clone()), footer }
+    };
+    if query.is_empty() {
+        let favs = favorite_entries(apps, &store.favorites, icon_paths);
+        let mut entries: Vec<RootEntry> = Vec::new();
+        for (id, name, icon) in favs.iter().take(3) {
+            let mut lr = LauncherRow::new(name, "", icon.clone());
+            lr.action = id.clone();
+            entries.push(RootEntry { row: lr,
+                action: RootAction::App(id.clone()), footer: "Open" });
+        }
+        let mut cmds = pg::root_command_rows("", store);
+        cmds.sort_by_key(|r| !r.id.starts_with("page:"));
+        for r in cmds.into_iter().take(7) {
+            entries.push(page_row(&r, "Open"));
+        }
+        return (favs, entries);
+    }
+    // Sort tuple: (tier, score, neg_title, neg_id) -> higher tier/score wins, then alpha.
+    let mut scored: Vec<(u8, i32, RootEntry)> = Vec::new();
+    if let Some((extra, row)) = panels::extra_launcher_row(query, today) {
+        let allowed = match row.kind {
+            RowKind::Calculator | RowKind::Unit | RowKind::Date => store.is_enabled("page:calculator"),
+            RowKind::Translate | RowKind::TranslateMiss => store.is_enabled("tool:translate"),
+        };
+        if allowed {
+            let (tier, score, footer) = if row.kind == RowKind::TranslateMiss {
+                (pg::TIER_FUZZY, row.score, "")
+            } else {
+                (pg::TIER_CALC_CLAIM, row.score + 10000, "Copy")
+            };
+            let mut lr = extra;
+            lr.kind = match row.kind {
+                RowKind::Calculator => "Calculator".into(),
+                RowKind::Unit => "Unit".into(),
+                RowKind::Date => "Date".into(),
+                RowKind::Translate => "Translate".into(),
+                RowKind::TranslateMiss => "No match".into(),
+            };
+            scored.push((tier, score, RootEntry {
+                row: lr, action: RootAction::Extra(row.copy_text.is_some()), footer }));
+        }
+    }
+    for app in apps {
+        if let Some(s) = fuzzy_score(query, &app.name) {
+            let mut lr = LauncherRow::new(&app.name,
+                if app.comment.is_empty() { app.generic_name.clone() }
+                else { app.comment.clone() },
+                icon_paths.get(&app.id).cloned()
+                    .unwrap_or_else(|| icon_path(&app.icon, &app.name)));
+            lr.action = app.id.clone();
+            lr.kind = "Application".into();
+            scored.push((pg::TIER_FUZZY, s + 200, RootEntry { row: lr,
+                action: RootAction::App(app.id.clone()), footer: "Open" }));
+        }
+    }
+    for r in pg::root_command_rows(query, store) {
+        scored.push((r.match_tier, r.score + 120, page_row(&r, "Open")));
+    }
+    // Snippets/quicklinks surface in root only when their page is enabled.
+    for (page, footer) in [(PageId::Snippets, "Copy Snippet"),
+                           (PageId::Quicklinks, "Open Link")] {
+        if !store.is_enabled(&format!("page:{}", page.slug())) { continue; }
+        let cap = pg::spec(page).root_cap;
+        let rows = pg::rows_for(page, query, "All", store, data, today);
+        for r in rows.into_iter()
+            .filter(|r| page != PageId::Quicklinks || {
+                let qid = r.id.trim_start_matches("quicklink:");
+                !store.quicklink(qid).map(|q| q.hidden_root).unwrap_or(false)
+            })
+            .take(cap)
+        {
+            scored.push((r.match_tier, r.score + 100, page_row(&r, footer)));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0)
+        .then(b.1.cmp(&a.1))
+        .then(a.2.row.title.cmp(&b.2.row.title))
+        .then(a.2.row.action.cmp(&b.2.row.action)));
+    scored.truncate(7);
+    (Vec::new(), scored.into_iter().map(|(_, _, e)| e).collect())
 }
 
 enum DaemonControl {
@@ -482,34 +886,59 @@ impl App {
         let solid = self.solid;
         let mut scene = match panel {
             Panel::Launcher => {
-                // Rows/favorites cached per query: sorting apps and
-                // resolving icons is not per-frame work. Calculator /
-                // translate row claims the top slot when it applies.
-                let stale = self.rows_cache.as_ref()
-                    .map(|(q, _, _)| q != &self.state.query).unwrap_or(true);
-                if stale {
-                    let rows = launcher_rows(&self.apps, &self.state.query, &self.icon_paths);
-                    let favs = if self.state.query.is_empty() {
-                        favorites(&self.apps, &self.icon_paths)
-                    } else { Vec::new() };
-                    self.rows_cache = Some((self.state.query.clone(), rows, favs));
+                if self.page != PageId::Root {
+                    let rows = self.page_rows();
+                    let prompt = self.capture_prompt();
+                    let status = self.active_status_msg();
+                    panels::launcher_page_with_prompt(
+                        self.page, &rows, self.state.selected,
+                        &self.state.query, self.filter_idx, solid, prompt, status)
+                } else {
+                    // Root: real CPU + date widgets (weather/media hidden when no source),
+                    // favorites + suggestions/results from one normalized layout.
+                    let (favs, entries) = self.root_entries();
+                    let query_empty = self.state.query.trim().is_empty();
+                    let fav_shown = if query_empty {
+                        entries.iter().take_while(|e| matches!(e.action, RootAction::App(_))).count()
+                    } else { 0 };
+                    let rows: Vec<LauncherRow> = entries.iter().skip(fav_shown)
+                        .map(|e| e.row.clone()).collect();
+                    let fav_display: Vec<(String, PathBuf)> = favs.into_iter()
+                        .map(|(_, name, icon)| (name, icon)).collect();
+                    let footer = entries.get(self.state.selected)
+                        .map(|e| e.footer).unwrap_or("");
+                    let widgets = WidgetSnapshot {
+                        cpu: self.cached_cpu.map(|p| CpuWidget { percent: p }),
+                        calendar: Some(CalendarWidget {
+                            date_label: self.cached_date.clone(),
+                            events: Vec::new(),
+                        }),
+                        weather: None,
+                        media: None,
+                    };
+                    let prompt = self.capture_prompt();
+                    let status = self.active_status_msg();
+                    launcher_live_with_prompt(&rows, self.state.selected, &fav_display,
+                                              query_empty, solid, &self.state.query, query_empty,
+                                              footer, self.state.modk_label(),
+                                              Some(&widgets), prompt, status)
                 }
-                let (_, rows, favs) = self.rows_cache.as_ref().unwrap();
-                let mut rows = rows.clone();
-                let mut footer = "Open";
-                if let Some((extra, _)) = panels::extra_launcher_row(&self.state.query, today()) {
-                    rows.insert(0, extra);
-                    rows.truncate(7);
-                    footer = "Copy";
-                }
-                launcher_live(&rows, self.state.selected, favs,
-                              self.state.query.is_empty(), solid, &self.state.query,
-                              footer, self.state.modk_label())
             }
-            Panel::Clipboard => clipboard(&self.clipboard, self.state.selected, solid),
+            Panel::Clipboard => {
+                let rows = self.page_rows();
+                let prompt = self.capture_prompt();
+                let status = self.active_status_msg();
+                panels::launcher_page_with_prompt(
+                    PageId::Clipboard, &rows, self.state.selected,
+                    &self.state.query, self.filter_idx, solid, prompt, status)
+            }
             Panel::ControlCenter => panels::control_center(&self.cc, solid),
-            Panel::Notifications => panels::notifications(
-                &self.notifications, self.dnd, self.state.selected, solid),
+            Panel::Notifications => {
+                let prompt = self.capture_prompt();
+                let status = self.active_status_msg();
+                panels::notifications_with_prompt(
+                    &self.notifications, self.dnd, self.state.selected, solid, prompt, status)
+            }
             Panel::Settings => panels::settings(
                 &self.settings_win, self.state.selected, &self.settings_query, solid),
             Panel::Wallpaper => panels::wallpaper(&self.picker, self.wallpaper_sel, solid),
@@ -517,12 +946,13 @@ impl App {
             Panel::AppGrid => {
                 let icon_paths = &self.icon_paths;
                 let apps = &self.apps;
-                panels::app_grid(&self.grid, &|id| {
+                let status = self.active_status_msg();
+                panels::app_grid_with_status(&self.grid, &|id| {
                     icon_paths.get(id).cloned().unwrap_or_else(||
                         apps.iter().find(|a| a.id == id)
                             .map(|a| icon_path(&a.icon, &a.name))
                             .unwrap_or_else(|| owned_icon("launcher.svg")))
-                }, solid)
+                }, solid, status)
             }
             Panel::Overview => panels::overview(
                 &self.windows, self.workspace, self.window_source.label(),
@@ -531,10 +961,10 @@ impl App {
         };
         let (pw, ph) = panel.size();
         if let Some(menu) = &self.modk {
-            let overlay = panels::modk_menu(&menu.actions, menu.selected, pw, ph, solid);
-            scene.quads.extend(overlay.quads);
-            scene.texts.extend(overlay.texts);
-            scene.icons.extend(overlay.icons);
+            let heading = self.modk_heading();
+            let overlay = panels::modk_menu_titled(
+                &menu.actions, menu.selected, pw, ph, solid, heading.as_deref());
+            panels::composite_overlay(&mut scene, overlay);
         }
         let (x, y, _, _) = panel.rect_in(surf_w, surf_h);
         scene.offset(x, y);
@@ -644,19 +1074,28 @@ impl App {
     fn sync_panels(&mut self, qh: &QueueHandle<Self>) {
         let want = self.state.panel;
         self.surfaces.retain(|s| s.kind.panel().is_none() || s.kind.panel() == Some(want));
-        if want != Panel::None {
-            self.on_panel_show(want);
-            self.make_surface(qh, Kind::Panel(want));
-        } else {
+        if want != self.last_panel {
+            // Reset all transient modal/undo state on every panel identity change.
             self.modk = None;
+            self.capture = None;
+            self.undo = None;
+            self.modk_target = None;
+            self.status_msg = None;
+            if want != Panel::None {
+                self.on_panel_show(want);
+            }
         }
+        if want != Panel::None {
+            self.make_surface(qh, Kind::Panel(want));
+        }
+        self.last_panel = want;
         self.mark_panel_dirty();
     }
 
     /// Refresh panel data once on show, never per frame.
     fn on_panel_show(&mut self, panel: Panel) {
         match panel {
-            Panel::Clipboard => self.refresh_clipboard(),
+            Panel::Clipboard => self.enter_page(PageId::Clipboard),
             Panel::Notifications => self.refresh_notifications(),
             Panel::ControlCenter => {
                 // Real system state on show: daemon snapshot (live
@@ -687,7 +1126,13 @@ impl App {
                     }
                 }
             }
-            Panel::Launcher => self.hint.on_open(),
+            Panel::Launcher => {
+                self.hint.on_open();
+                self.cached_cpu = self.cpu_sampler.sample();
+                self.cached_date = calendar_date_label();
+                self.last_widget_tick = Instant::now();
+                self.enter_page(PageId::Root);
+            }
             Panel::Lock => {
                 self.lock_screen.minutes = minutes_now();
                 self.lock_screen.clear();
@@ -970,6 +1415,24 @@ impl App {
     /// Panel state arrives by subscribe event, never by polling.
     fn tick(&mut self, qh: &QueueHandle<Self>) {
         self.ensure_subscribe(qh);
+        if let Some((_, exp)) = &self.status_msg {
+            if Instant::now() >= *exp {
+                self.status_msg = None;
+                self.mark_panel_dirty();
+            }
+        }
+        if self.state.panel == Panel::Launcher && self.page == PageId::Root
+            && self.last_widget_tick.elapsed() >= Duration::from_secs(1)
+        {
+            self.last_widget_tick = Instant::now();
+            let cpu = self.cpu_sampler.sample();
+            let date = calendar_date_label();
+            if cpu != self.cached_cpu || date != self.cached_date {
+                self.cached_cpu = cpu;
+                self.cached_date = date;
+                self.mark_panel_dirty();
+            }
+        }
         if self.last_clock_check.elapsed() >= Duration::from_secs(1) {
             self.last_clock_check = Instant::now();
             let c = clock_string();
@@ -1028,6 +1491,7 @@ impl App {
             }
         }
         self.rebuild_dock();
+        if self.page == PageId::Windows { self.mark_panel_dirty(); }
         if self.state.panel == Panel::Overview {
             self.mark_panel_dirty();
         }
@@ -1048,13 +1512,13 @@ impl App {
 
     fn refresh_clipboard(&mut self) {
         self.clipboard.clear();
-        if let Some(fields) = self.daemon(&["clipboard", "list", "0", "20"]) {
+        if let Some(fields) = self.daemon(&["clipboard", "list", "0", "50"]) {
             for f in fields {
                 let mut parts = f.splitn(3, ' ');
-                let _id = parts.next();
+                let id = parts.next().unwrap_or("").to_string();
                 let pinned = parts.next() == Some("pinned");
                 if let Some(text) = parts.next() {
-                    self.clipboard.push((text.to_string(), pinned));
+                    self.clipboard.push(ClipEntry { id, text: text.to_string(), pinned });
                 }
             }
         }
@@ -1359,23 +1823,53 @@ impl App {
     fn activate_selected(&mut self, qh: &QueueHandle<Self>) {
         match self.state.panel {
             Panel::Launcher => {
-                if let Some((_, row)) = panels::extra_launcher_row(&self.state.query, today()) {
-                    if self.state.selected == 0 {
-                        if let Some(copy) = &row.copy_text {
-                            let _ = self.daemon(&["clipboard", "add", copy]);
+                if self.page != PageId::Root {
+                    if let Some(row) = self.selected_row() {
+                        self.activate_row(&row, qh);
+                    }
+                    return;
+                }
+                let (_, entries) = self.root_entries();
+                if let Some(entry) = entries.into_iter().nth(self.state.selected) {
+                    match entry.action {
+                        RootAction::App(id) => {
+                            self.launch_app(&id);
+                            self.hide_panel(qh);
                         }
-                        self.hide_panel(qh);
-                        return;
+                        RootAction::Row(row) => self.activate_row(&row, qh),
+                        RootAction::Extra(activatable) => {
+                            if !activatable {
+                                // Translate miss: not activatable.
+                                return;
+                            }
+                            if let Some((_, row)) =
+                                panels::extra_launcher_row(&self.state.query, today())
+                            {
+                                if let Some(copy) = &row.copy_text {
+                                    let outcome = self.copy_text(copy);
+                                    if matches!(row.kind, RowKind::Calculator | RowKind::Unit | RowKind::Date) {
+                                        let expr = row.subtitle.clone();
+                                        let res = copy.clone();
+                                        let _ = self.mutate_store(|s| {
+                                            s.calc.record(&expr, &res);
+                                            Ok(())
+                                        });
+                                    }
+                                    if !outcome.delivered_to_clipboard() {
+                                        return;
+                                    }
+                                }
+                            }
+                            self.hide_panel(qh);
+                        }
                     }
                 }
-                let rows = launcher_rows(&self.apps, &self.state.query, &self.icon_paths);
-                let offset = if panels::extra_launcher_row(&self.state.query, today()).is_some() { 1 } else { 0 };
-                if let Some(row) = rows.get(self.state.selected.saturating_sub(offset)) {
-                    self.launch_app(&row.action.clone());
-                }
-                self.hide_panel(qh);
             }
-            Panel::Clipboard => self.hide_panel(qh),
+            Panel::Clipboard => {
+                if let Some(row) = self.selected_row() {
+                    self.activate_row(&row, qh);
+                }
+            }
             Panel::ControlCenter => {
                 if let Some(tile) = Tile::ALL.get(self.state.selected) {
                     self.toggle_tile(*tile);
@@ -1431,117 +1925,1338 @@ impl App {
         }
     }
 
+    fn resolve_wlr_handle(&self, gen_id: &str)
+        -> Option<&zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1>
+    {
+        self.wlr_handles.values()
+            .find(|entry| entry.gen_id.to_string() == gen_id)
+            .map(|entry| &entry.handle)
+    }
+
+    fn activate_window_by_handle(&mut self, gen_id: &str) -> bool {
+        let Some(seat) = self.seat_state.seats().next() else { return false };
+        let Some(handle) = self.resolve_wlr_handle(gen_id) else {
+            self.set_status("Window no longer available");
+            return false;
+        };
+        handle.activate(&seat);
+        true
+    }
+
     fn activate_window(&mut self, index: usize) {
-        // wlr handles can activate; ext list cannot (no request in
-        // protocol), so there this is a no-op beyond hiding overview.
-        let Some(win) = self.windows.get(index).cloned() else { return };
-        let seat = self.seat_state.seats().next();
-        if let Some(seat) = seat {
-            for (handle, info) in self.wlr_handles.values() {
-                if info.app_id == win.app_id && info.title == win.title {
-                    handle.activate(&seat);
-                    break;
-                }
-            }
+        if self.window_source != WindowSource::WlrForeignToplevel { return; }
+        let gen_id = self.wlr_window_ids.get(index).cloned();
+        if let Some(gid) = gen_id {
+            self.activate_window_by_handle(&gid);
         }
     }
 
-    fn modk_page(&self) -> Option<ModkPage> {
+    fn modk_heading(&self) -> Option<String> {
+        if let Some(target) = &self.modk_target {
+            return match target {
+                ModkTarget::App(app_id) => self.apps.iter().find(|a| &a.id == app_id).map(|a| a.name.clone()),
+                ModkTarget::Window { title, .. } => Some(title.clone()),
+                ModkTarget::Notification { app, title, .. } => Some(format!("{app} · {title}")),
+                ModkTarget::Row(row) => Some(row.title.clone()),
+            };
+        }
+        self.current_page_row().map(|r| r.title)
+    }
+
+    fn current_action_set(&self) -> Vec<Action> {
+        let disabled = self.store.disabled_commands();
+        let installed = installed_app_ids(&self.apps);
         match self.state.panel {
-            Panel::Launcher => Some(ModkPage::Launcher),
-            Panel::Clipboard => Some(ModkPage::Clipboard),
-            Panel::AppGrid => Some(ModkPage::Launcher),
-            Panel::Notifications => Some(ModkPage::Clipboard),
+            Panel::Launcher if self.page == PageId::Root => {
+                let (_, entries) = self.root_entries();
+                match entries.get(self.state.selected) {
+                    Some(e) => match &e.action {
+                        RootAction::App(app_id) => {
+                            let ctx = ActionContext {
+                                item_title: Some(e.row.title.clone()),
+                                is_app: true,
+                                is_favorite: self.store.is_favorite(app_id),
+                                favorites_full: self.store.favorites_full_in(&installed),
+                                disabled,
+                                ..Default::default()
+                            };
+                            matcha_launcher_extras::modk::actions_for(ModkPage::Launcher, &ctx)
+                        }
+                        RootAction::Row(row) => pg::page_actions(PageId::Root, Some(row), &self.store),
+                        RootAction::Extra(activatable) => {
+                            if !*activatable {
+                                return Vec::new();
+                            }
+                            if let Some(extra) = matcha_launcher_extras::rows::extra_row(&self.state.query, today()) {
+                                match extra.kind {
+                                    RowKind::Translate => {
+                                        let ctx = ActionContext {
+                                            has_copy_text: extra.copy_text.is_some(),
+                                            disabled,
+                                            ..Default::default()
+                                        };
+                                        matcha_launcher_extras::modk::actions_for(ModkPage::Translate, &ctx)
+                                    }
+                                    RowKind::Calculator | RowKind::Unit | RowKind::Date => {
+                                        if let Some(row) = self.extra_page_row() {
+                                            pg::page_actions(PageId::Calculator, Some(&row), &self.store)
+                                        } else {
+                                            Vec::new()
+                                        }
+                                    }
+                                    RowKind::TranslateMiss => Vec::new(),
+                                }
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                    },
+                    None => pg::page_actions(PageId::Root, None, &self.store),
+                }
+            }
+            Panel::Launcher | Panel::Clipboard => {
+                pg::page_actions(self.page, self.selected_row().as_ref(), &self.store)
+            }
+            Panel::AppGrid => {
+                let target = self.grid.selected_app().map(|a| a.id.clone());
+                let is_fav = target.as_deref().map(|id| self.store.is_favorite(id)).unwrap_or(false);
+                let ctx = ActionContext {
+                    item_title: self.grid.selected_app().map(|a| a.name.clone()),
+                    is_app: target.is_some(),
+                    is_favorite: is_fav,
+                    favorites_full: self.store.favorites_full_in(&installed),
+                    disabled,
+                    ..Default::default()
+                };
+                matcha_launcher_extras::modk::actions_for(ModkPage::Launcher, &ctx)
+            }
+            Panel::Notifications => {
+                let has_item = self.notifications.get(self.state.selected).is_some();
+                let has_any = !self.notifications.is_empty();
+                let ctx = ActionContext {
+                    has_copy_text: has_item,
+                    has_file_path: has_any,
+                    disabled,
+                    ..Default::default()
+                };
+                matcha_launcher_extras::modk::actions_for(ModkPage::Notifications, &ctx)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn capture_modk_target(&self) -> Option<ModkTarget> {
+        match self.state.panel {
+            Panel::Launcher if self.page == PageId::Root => {
+                let (_, entries) = self.root_entries();
+                match entries.get(self.state.selected)? {
+                    e => match &e.action {
+                        RootAction::App(app_id) => Some(ModkTarget::App(app_id.clone())),
+                        RootAction::Row(row) => {
+                            if let Some(gid) = row.id.strip_prefix("window:") {
+                                Some(ModkTarget::Window {
+                                    gen_id: gid.to_string(),
+                                    title: row.title.clone(),
+                                })
+                            } else {
+                                Some(ModkTarget::Row(row.clone()))
+                            }
+                        }
+                        RootAction::Extra(true) => self.extra_page_row().map(ModkTarget::Row),
+                        RootAction::Extra(false) => None,
+                    },
+                }
+            }
+            Panel::Launcher | Panel::Clipboard => {
+                let row = self.selected_row()?;
+                if let Some(gid) = row.id.strip_prefix("window:") {
+                    Some(ModkTarget::Window {
+                        gen_id: gid.to_string(),
+                        title: row.title,
+                    })
+                } else {
+                    Some(ModkTarget::Row(row))
+                }
+            }
+            Panel::AppGrid => self.grid.selected_app().map(|a| ModkTarget::App(a.id.clone())),
+            Panel::Notifications => {
+                let (id, app, title) = self.notifications.get(self.state.selected)?.clone();
+                Some(ModkTarget::Notification { id, app, title })
+            }
             _ => None,
         }
     }
 
     fn open_modk(&mut self) {
-        let Some(page) = self.modk_page() else { return };
-        let ctx = match self.state.panel {
-            Panel::Launcher => {
-                let extra = panels::extra_launcher_row(&self.state.query, today());
-                if extra.is_some() && self.state.selected == 0 {
-                    ActionContext {
-                        has_copy_text: extra.as_ref()
-                            .map(|(_, r)| r.copy_text.is_some()).unwrap_or(false),
-                        ..Default::default()
-                    }
-                } else {
-                    let rows = launcher_rows(&self.apps, &self.state.query, &self.icon_paths);
-                    let offset = if extra.is_some() { 1 } else { 0 };
-                    let row = rows.get(self.state.selected.saturating_sub(offset));
-                    ActionContext {
-                        item_title: row.map(|r| r.title.clone()),
-                        is_app: row.is_some(),
-                        is_favorite: row.map(|r|
-                            PINNED_DESKTOP_IDS.contains(&r.action.as_str())).unwrap_or(false),
-                        ..Default::default()
-                    }
-                }
-            }
-            Panel::Clipboard => ActionContext {
-                is_pinned_clip: self.clipboard.get(self.state.selected)
-                    .map(|(_, pinned)| *pinned).unwrap_or(false),
-                has_copy_text: true,
-                ..Default::default()
-            },
-            Panel::AppGrid => ActionContext {
-                item_title: self.grid.selected_app().map(|a| a.name.clone()),
-                is_app: self.grid.selected_app().is_some(),
-                is_favorite: self.grid.selected_app()
-                    .map(|a| self.grid.is_favorite(&a.id)).unwrap_or(false),
-                ..Default::default()
-            },
-            Panel::Notifications => ActionContext {
-                is_pinned_clip: false, has_copy_text: true, ..Default::default()
-            },
-            _ => ActionContext::default(),
-        };
+        let actions = self.current_action_set();
+        if actions.is_empty() {
+            self.set_status("No actions available for this item");
+            return;
+        }
+        self.modk_target = self.capture_modk_target();
         self.state.modk_used = true;
-        self.modk = Some(ActionsMenu::open(page, &ctx, &mut self.hint));
+        self.modk = Some(ActionsMenu::open_actions(actions, &mut self.hint));
         self.mark_panel_dirty();
     }
 
-    fn run_modk_action(&mut self, id: &str, qh: &QueueHandle<Self>) {
-        match id {
-            "open" | "paste" | "copy" => self.activate_selected(qh),
-            "app-grid" => { let _ = self.daemon(&["app-grid", "show"]); }
-            "clipboard" => { let _ = self.daemon(&["clipboard", "show"]); }
-            "settings" | "clipboard-settings" | "files-settings" => {
-                let _ = self.daemon(&["settings", "show"]);
+    fn toggle_favorite_id(&mut self, app_id: &str) {
+        let installed = installed_app_ids(&self.apps);
+        let id = app_id.to_string();
+        match self.mutate_store(|s| s.toggle_favorite_in(&id, &installed).map_err(|e| e.to_string())) {
+            Ok(added) => {
+                self.grid.set_favorites(self.store.favorites.clone());
+                self.reconcile_current_selection(None);
+                self.set_status(if added { "Added to Favorites" } else { "Removed from Favorites" });
             }
-            "pin" | "unpin" | "delete-clip" => {
-                let verb = if id == "delete-clip" { "remove" } else { id };
-                if self.state.panel == Panel::Notifications {
-                    if let Some((nid, _, _)) = self.notifications.get(self.state.selected).cloned() {
-                        let _ = self.daemon(&["notifications", "dismiss", &nid.to_string()]);
-                    }
-                    self.refresh_notifications();
-                } else if let Some(fields) = self.daemon(&["clipboard", "list", "0", "20"]) {
-                    if let Some(entry_id) = fields.get(self.state.selected)
-                        .and_then(|f| f.split_whitespace().next().map(String::from)) {
-                        let _ = self.daemon(&["clipboard", verb, &entry_id]);
-                    }
-                    self.refresh_clipboard();
+            Err(msg) => {
+                if self.status_msg.is_none() || !msg.is_empty() {
+                    self.set_status(msg);
                 }
+            }
+        }
+    }
+
+    fn run_modk_action(&mut self, id: &str, qh: &QueueHandle<Self>) {
+        let target = self.modk_target.take();
+        if id == "copy-notification" {
+            if let Some(ModkTarget::Notification { app, title, .. }) = target {
+                let text = if title.is_empty() { app } else { format!("{app}: {title}") };
+                let _ = self.copy_text(&text);
                 self.mark_panel_dirty();
             }
-            "clear-history" => {
-                if self.state.panel == Panel::Notifications {
-                    let _ = self.daemon(&["notifications", "clear"]);
+            return;
+        }
+        if id == "dismiss-notification" {
+            if let Some(ModkTarget::Notification { id: nid, .. }) = target {
+                if self.daemon(&["notifications", "dismiss", &nid.to_string()]).is_some() {
                     self.refresh_notifications();
                 } else {
-                    let _ = self.daemon(&["clipboard", "clear"]);
-                    self.refresh_clipboard();
+                    self.set_status("Dismiss failed (daemon unavailable)");
                 }
                 self.mark_panel_dirty();
             }
-            "favorite" | "unfavorite" => {
-                if let Some(app) = self.grid.selected_app().cloned() {
-                    let _ = self.grid.toggle_favorite(&app.id);
+            return;
+        }
+        if id == "clear-notifications" {
+            self.capture = Some(Capture {
+                prompt: "Clear all notifications?".into(),
+                buffer: String::new(),
+                kind: CaptureKind::Confirm("clear-notifications"),
+            });
+            self.mark_panel_dirty();
+            return;
+        }
+        if id == "swap" {
+            self.state.query = swap_translate_query(&self.state.query);
+            self.state.selected = 0;
+            self.mark_panel_dirty();
+            return;
+        }
+        if matches!(self.state.panel, Panel::Launcher | Panel::Clipboard)
+            && !matches!(id, "open" | "settings" | "app-grid" | "favorite" | "unfavorite")
+        {
+            self.run_page_action_with_target(id, target, qh);
+            return;
+        }
+        match id {
+            "open" => {
+                if let Some(ModkTarget::App(app_id)) = target {
+                    self.launch_app(&app_id);
+                    self.hide_panel(qh);
+                } else {
+                    self.activate_selected(qh);
+                }
+            }
+            "copy" => {
+                let text = target.and_then(|t| match t {
+                    ModkTarget::Row(r) => r.copy_text,
+                    _ => None,
+                });
+                if let Some(t) = text {
+                    if self.copy_text(&t).delivered_to_clipboard() {
+                        self.hide_panel(qh);
+                    }
+                }
+            }
+            "copy-keep-open" => {
+                let text = target.and_then(|t| match t {
+                    ModkTarget::Row(r) => r.copy_text,
+                    _ => None,
+                });
+                if let Some(t) = text {
+                    let _ = self.copy_text(&t);
                 }
                 self.mark_panel_dirty();
+            }
+            "app-grid" => self.run_command_id("tool:app-grid", qh),
+            "settings" => self.run_command_id("fn:settings", qh),
+            "favorite" | "unfavorite" => {
+                let app_id = target.and_then(|t| match t {
+                    ModkTarget::App(a) => Some(a),
+                    _ => None,
+                }).or_else(|| {
+                    if self.state.panel == Panel::AppGrid {
+                        self.grid.selected_app().map(|a| a.id.clone())
+                    } else { None }
+                });
+                if let Some(aid) = app_id {
+                    self.toggle_favorite_id(&aid);
+                }
+                self.mark_panel_dirty();
+            }
+            _ => self.mark_panel_dirty(),
+        }
+    }
+}
+
+
+// ---------------------------------------------------------- launcher pages
+/// Inline single-line input inside a launcher page: create/edit
+/// snippet or quicklink, set alias/hotkey/keyword, quicklink argument,
+/// save-clip-as-snippet, and destructive-action confirmation. One
+/// mechanism for every page (Vicinae forms, reduced to the field that
+/// matters); Esc cancels, Enter commits, nothing runs on type.
+#[derive(Clone, Debug)]
+enum CaptureKind {
+    Alias(String),
+    CreateSnippetName,
+    CreateSnippetBody(String),
+    EditSnippet(String),
+    CreateQuicklinkName,
+    CreateQuicklinkTemplate(String),
+    EditQuicklink(String),
+    QuicklinkArg(String),
+    SaveSnippet(String),
+    Confirm(&'static str),
+    ConfirmCloseWindow(String),
+}
+#[derive(Clone, Debug)]
+struct Capture { prompt: String, buffer: String, kind: CaptureKind }
+
+#[derive(Clone, Debug)]
+enum Undo {
+    Snippet(pg::SnippetEntry, usize),
+    Quicklink(pg::QuicklinkEntry, usize),
+    Clip { text: String, pinned: bool },
+}
+#[derive(Clone, Debug)]
+struct ScopedUndo {
+    kind: Undo,
+    page: PageId,
+    expires_at: Instant,
+}
+
+enum RootAction {
+    App(String),
+    Row(PageRow),
+    Extra(bool),
+}
+struct RootEntry {
+    row: LauncherRow,
+    action: RootAction,
+    footer: &'static str,
+}
+
+fn store_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() { return PathBuf::from(xdg).join("matcha/launcher-pages.txt"); }
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    PathBuf::from(home).join(".config/matcha/launcher-pages.txt")
+}
+
+/// Returns `(store, readonly)`. Only `ErrorKind::NotFound` seeds a writable
+/// default store; unreadable/unsupported/warning-laden files are preserved
+/// read-only so we never overwrite recoverable user data.
+fn load_store_from(path: &std::path::Path) -> (PageStore, bool) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match PageStore::parse_checked(&text) {
+            Ok((store, warnings)) => {
+                if !warnings.is_empty() {
+                    for w in &warnings {
+                        eprintln!("launcher-pages store warning ({}): {w}", path.display());
+                    }
+                    eprintln!("launcher-pages store opened read-only to preserve unrecognized records");
+                    (store, true)
+                } else {
+                    (store, false)
+                }
+            }
+            Err(e) => {
+                eprintln!("launcher-pages store unreadable ({}): {e}; preserving file read-only", path.display());
+                (PageStore::default(), true)
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (PageStore::default(), false)
+        }
+        Err(e) => {
+            eprintln!("launcher-pages store read failed ({}): {e}; preserving file read-only", path.display());
+            (PageStore::default(), true)
+        }
+    }
+}
+
+fn load_store() -> (PageStore, bool) {
+    load_store_from(&store_path())
+}
+
+fn save_store_to(path: &std::path::Path, store: &PageStore, readonly: bool) -> Result<(), String> {
+    if readonly {
+        eprintln!("launcher-pages store is read-only; refusing to overwrite {}", path.display());
+        return Err("Store is read-only (check stderr)".into());
+    }
+    if let Some(dir) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("launcher-pages mkdir failed ({}): {e}", dir.display());
+            return Err("Could not save launcher store".into());
+        }
+    }
+    let tmp = path.with_extension("txt.tmp");
+    if let Err(e) = std::fs::write(&tmp, store.serialize()) {
+        eprintln!("launcher-pages write failed ({}): {e}", tmp.display());
+        return Err("Could not save launcher store".into());
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("launcher-pages rename failed ({} -> {}): {e}", tmp.display(), path.display());
+        return Err("Could not save launcher store".into());
+    }
+    Ok(())
+}
+
+fn apply_store_mutation_to<T, F>(
+    path: &std::path::Path,
+    store: &mut PageStore,
+    readonly: bool,
+    f: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&mut PageStore) -> Result<T, String>,
+{
+    if readonly {
+        return Err("Store is read-only (check stderr)".into());
+    }
+    let snapshot = store.clone();
+    let val = match f(store) {
+        Ok(v) => v,
+        Err(e) => {
+            *store = snapshot;
+            return Err(e);
+        }
+    };
+    if let Err(e) = save_store_to(path, store, readonly) {
+        *store = snapshot;
+        return Err(e);
+    }
+    Ok(val)
+}
+
+impl App {
+    fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_msg = Some((msg.into(), Instant::now() + Duration::from_secs(4)));
+        self.mark_panel_dirty();
+    }
+    fn active_status_msg(&self) -> Option<&str> {
+        let (msg, exp) = self.status_msg.as_ref()?;
+        if Instant::now() < *exp {
+            Some(msg.as_str())
+        } else {
+            None
+        }
+    }
+    fn capture_prompt(&self) -> Option<HeaderPrompt<'_>> {
+        let cap = self.capture.as_ref()?;
+        match cap.kind {
+            CaptureKind::Confirm(_) | CaptureKind::ConfirmCloseWindow(_) => {
+                Some(HeaderPrompt::Confirm(&cap.prompt))
+            }
+            _ => Some(HeaderPrompt::Edit(&cap.prompt, &cap.buffer)),
+        }
+    }
+    fn mutate_store<T, F>(&mut self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut PageStore) -> Result<T, String>,
+    {
+        let res = apply_store_mutation_to(&store_path(), &mut self.store, self.store_readonly, f);
+        if let Err(ref e) = res {
+            self.set_status(e.clone());
+        }
+        res
+    }
+    fn page_data(&self) -> PageData {
+        PageData {
+            clipboard: self.clipboard.clone(),
+            windows: window_entries_from_snapshot(
+                self.window_source,
+                &self.windows,
+                &self.wlr_window_ids,
+            ),
+        }
+    }
+    fn current_filter(&self) -> &'static str {
+        let filters = pg::spec(self.page).filters;
+        filters.get(self.filter_idx).copied().unwrap_or("All")
+    }
+    fn page_rows(&self) -> Vec<PageRow> {
+        pg::rows_for(self.page, &self.state.query, self.current_filter(),
+                     &self.store, &self.page_data(), today())
+    }
+    fn selected_row(&self) -> Option<PageRow> {
+        self.page_rows().into_iter().nth(self.state.selected)
+    }
+    fn current_selected_id(&self) -> Option<String> {
+        if self.page == PageId::Root && self.state.panel == Panel::Launcher {
+            let (_, entries) = self.root_entries();
+            entries.get(self.state.selected).map(|e| e.row.action.clone())
+        } else {
+            self.selected_row().map(|r| r.id)
+        }
+    }
+    fn reconcile_current_selection(&mut self, prev_id: Option<&str>) {
+        if self.page == PageId::Root && self.state.panel == Panel::Launcher {
+            let ids: Vec<String> = self.root_entries().1.into_iter()
+                .map(|e| e.row.action).collect();
+            self.state.selected = reconcile_selection(prev_id, &ids, self.state.selected);
+            let vis = self.root_visible_len();
+            if self.state.selected >= vis {
+                self.state.selected = vis.saturating_sub(1);
+            }
+        } else {
+            let ids: Vec<String> = self.page_rows().into_iter().map(|r| r.id).collect();
+            self.state.selected = reconcile_selection(prev_id, &ids, self.state.selected);
+        }
+    }
+    fn enter_page(&mut self, page: PageId) {
+        self.page = page;
+        self.filter_idx = 0;
+        self.capture = None;
+        self.undo = None;
+        self.modk = None;
+        self.modk_target = None;
+        self.state.query.clear();
+        self.state.selected = 0;
+        self.rows_cache = None;
+        if page == PageId::Clipboard { self.refresh_clipboard(); }
+        self.mark_panel_dirty();
+    }
+    /// Copy = daemon history + wl-copy when present (real system
+    /// clipboard on matcha). Returns exact delivery outcome so callers
+    /// keep the panel visible on clipboard-delivery failure.
+    fn copy_text(&mut self, text: &str) -> CopyOutcome {
+        let daemon_ok = self.daemon(&["clipboard", "add", text]).is_some();
+        let wl_ok = match Command::new("wl-copy")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                let wrote = if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    stdin.write_all(text.as_bytes()).is_ok()
+                } else {
+                    false
+                };
+                let status_ok = child.wait().map(|s| s.success()).unwrap_or(false);
+                wrote && status_ok
+            }
+            Err(_) => false,
+        };
+        let outcome = match (wl_ok, daemon_ok) {
+            (true, true) => CopyOutcome::SystemAndHistory,
+            (true, false) => CopyOutcome::SystemOnly,
+            (false, true) => CopyOutcome::HistoryOnly,
+            (false, false) => CopyOutcome::Failed,
+        };
+        if !outcome.delivered_to_clipboard() {
+            eprintln!("copy_text: wl-copy failed or unavailable (daemon_ok={daemon_ok})");
+            self.set_status(if daemon_ok {
+                "Saved to history only (wl-copy unavailable)"
+            } else {
+                "Copy failed (daemon and wl-copy unavailable)"
+            });
+        }
+        outcome
+    }
+    fn expand_snippet_entry(&mut self, sn: &pg::SnippetEntry) -> String {
+        if sn.body.contains("{clipboard}") {
+            self.refresh_clipboard();
+        }
+        let clip = self.clipboard.first().map(|c| c.text.clone()).unwrap_or_default();
+        let t = today();
+        let date = format!("{:04}-{:02}-{:02}", t.year, t.month, t.day);
+        pg::expand_snippet(&sn.body, &date, &clip)
+    }
+    fn run_command_id(&mut self, id: &str, qh: &QueueHandle<Self>) {
+        if !self.store.is_enabled(id) {
+            self.set_status("Command is disabled (re-enable in Extensions)");
+            return;
+        }
+        if let Some(slug) = id.strip_prefix("page:") {
+            if let Some(page) = PageId::from_slug(slug) {
+                if self.state.panel == Panel::Clipboard && page != PageId::Clipboard {
+                    let _ = self.daemon(&["launcher", "show"]);
+                }
+                self.enter_page(page);
+                return;
+            }
+        }
+        match id {
+            "tool:translate" => {
+                self.enter_page(PageId::Root);
+                self.state.query = "translate ".into();
+            }
+            "tool:app-grid" => { let _ = self.daemon(&["app-grid", "show"]); }
+            "tool:wallpaper" => { let _ = self.daemon(&["wallpaper", "show"]); }
+            "tool:files" => {
+                let home = std::env::var("HOME").unwrap_or_default();
+                let _ = Command::new("xdg-open").arg(home).spawn();
+                self.hide_panel(qh);
+            }
+            "fn:settings" => { let _ = self.daemon(&["settings", "show"]); }
+            "fn:control-center" => { let _ = self.daemon(&["control-center", "show"]); }
+            "fn:overview" => { let _ = self.daemon(&["overview", "show"]); }
+            "fn:notifications" => { let _ = self.daemon(&["notifications", "show"]); }
+            "fn:wallpaper-next" => {
+                let _ = self.daemon(&["wallpaper", "next"]);
+                self.hide_panel(qh);
+            }
+            "fn:focus-toggle" => {
+                let _ = self.daemon(&["notifications", "dnd", "toggle"]);
+                self.hide_panel(qh);
+            }
+            "fn:dock-toggle" => {
+                let _ = self.daemon(&["dock", "toggle"]);
+                self.hide_panel(qh);
+            }
+            "fn:clear-notifications" => {
+                self.capture = Some(Capture {
+                    prompt: "Clear all notifications? Enter confirms".into(),
+                    buffer: String::new(),
+                    kind: CaptureKind::Confirm("clear-notifications"),
+                });
+                self.mark_panel_dirty();
+            }
+            _ => self.mark_panel_dirty(),
+        }
+    }
+    fn extra_page_row(&self) -> Option<PageRow> {
+        let extra = matcha_launcher_extras::rows::extra_row(&self.state.query, today())?;
+        let allowed = match extra.kind {
+            RowKind::Calculator | RowKind::Unit | RowKind::Date => self.store.is_enabled("page:calculator"),
+            RowKind::Translate => self.store.is_enabled("tool:translate"),
+            RowKind::TranslateMiss => false,
+        };
+        if !allowed { return None; }
+        let copy_text = extra.copy_text.clone()?;
+        let kind = match extra.kind {
+            RowKind::Calculator => "Calculator",
+            RowKind::Unit => "Unit",
+            RowKind::Date => "Date",
+            RowKind::Translate => "Translate",
+            RowKind::TranslateMiss => return None,
+        };
+        Some(PageRow {
+            id: format!("calc:{}", extra.subtitle),
+            title: extra.title.clone(),
+            subtitle: extra.subtitle.clone(),
+            kind: kind.into(),
+            icon: if extra.kind == RowKind::Translate { "launcher-translate.svg" } else { "launcher-calc.svg" }.into(),
+            alias: None,
+            copy_text: Some(copy_text),
+            pinned: false,
+            controllable: false,
+            match_tier: pg::TIER_CALC_CLAIM,
+            detail: vec![("Expression".into(), extra.subtitle), ("Type".into(), kind.into())],
+            score: extra.score,
+        })
+    }
+    fn current_page_row(&self) -> Option<PageRow> {
+        if self.page == PageId::Root {
+            match self.root_entries().1.into_iter().nth(self.state.selected)?.action {
+                RootAction::Row(r) => Some(r),
+                RootAction::Extra(true) => self.extra_page_row(),
+                RootAction::Extra(false) | RootAction::App(_) => None,
+            }
+        } else {
+            self.selected_row()
+        }
+    }
+    fn activate_row(&mut self, row: &PageRow, qh: &QueueHandle<Self>) {
+        let id = row.id.as_str();
+        if self.page == PageId::Extensions && (id.starts_with("page:") || id.starts_with("tool:") || id.starts_with("fn:")) {
+            let current = self.store.overlay(id)
+                .and_then(|o| o.alias.clone()).unwrap_or_default();
+            self.capture = Some(Capture {
+                prompt: format!("Alias for {}", row.title), buffer: current,
+                kind: CaptureKind::Alias(id.to_string()),
+            });
+            self.mark_panel_dirty();
+            return;
+        }
+        if id.starts_with("page:") || id.starts_with("tool:") || id.starts_with("fn:") {
+            self.run_command_id(id, qh);
+        } else if let Some(glyph) = id.strip_prefix("emoji:") {
+            if self.copy_text(glyph).delivered_to_clipboard() {
+                self.hide_panel(qh);
+            }
+        } else if id.starts_with("clip:") {
+            if let Some(text) = &row.copy_text {
+                if self.copy_text(text).delivered_to_clipboard() {
+                    self.hide_panel(qh);
+                }
+            }
+        } else if id.starts_with("calc:") {
+            if let Some(result) = &row.copy_text {
+                let outcome = self.copy_text(result);
+                let expr = row.subtitle.clone();
+                let res = result.clone();
+                let _ = self.mutate_store(|s| {
+                    s.calc.record(&expr, &res);
+                    Ok(())
+                });
+                if outcome.delivered_to_clipboard() {
+                    self.hide_panel(qh);
+                }
+            }
+        } else if let Some(sid) = id.strip_prefix("snippet:") {
+            if let Some(sn) = self.store.snippet(sid).cloned() {
+                let expanded = self.expand_snippet_entry(&sn);
+                if self.copy_text(&expanded).delivered_to_clipboard() {
+                    self.hide_panel(qh);
+                }
+            }
+        } else if let Some(qid) = id.strip_prefix("quicklink:") {
+            if let Some(q) = self.store.quicklink(qid).cloned() {
+                if q.template.contains("{query}") {
+                    self.capture = Some(Capture {
+                        prompt: format!("Search {}", q.name), buffer: String::new(),
+                        kind: CaptureKind::QuicklinkArg(qid.to_string()),
+                    });
+                    self.mark_panel_dirty();
+                } else {
+                    let _ = Command::new("xdg-open").arg(&q.template).spawn();
+                    self.hide_panel(qh);
+                }
+            }
+        } else if let Some(handle_id) = id.strip_prefix("window:") {
+            if self.activate_window_by_handle(handle_id) {
+                self.hide_panel(qh);
+            }
+        } else if id.starts_with("window-ro:") {
+            self.set_status("Window controls unavailable on ext-toplevel");
+        }
+    }
+    /// Unified root selection using the shared pure `build_root_entries`.
+    fn root_entries(&self) -> (Vec<(String, String, PathBuf)>, Vec<RootEntry>) {
+        build_root_entries(&self.apps, &self.store, &self.page_data(),
+                           &self.icon_paths, &self.state.query, today())
+    }
+    /// Shared `RootLayout` matching `launcher_live_full` pixel-for-pixel.
+    fn root_layout_info(&self) -> matcha_render::scene::RootLayout {
+        let (favs, entries) = self.root_entries();
+        let query_empty = self.state.query.trim().is_empty();
+        let fav_shown = if query_empty {
+            entries.iter().take_while(|e| matches!(e.action, RootAction::App(_))).count()
+        } else { 0 };
+        let row_count = entries.len().saturating_sub(fav_shown);
+        // Live root always shows at least the real calendar date card.
+        matcha_render::scene::root_layout(query_empty, true, favs.len(), row_count)
+    }
+    fn root_visible_len(&self) -> usize {
+        self.root_layout_info().total_visible
+    }
+    fn commit_capture(&mut self, qh: &QueueHandle<Self>) {
+        let Some(cap) = self.capture.take() else { return };
+        let text = cap.buffer.trim().to_string();
+        match cap.kind {
+            CaptureKind::Confirm(id) => self.run_confirmed(id, qh),
+            CaptureKind::ConfirmCloseWindow(handle_id) => {
+                if !self.window_op_by_handle(&handle_id, "close") {
+                    self.set_status("Window disappeared; close cancelled");
+                }
+            }
+            CaptureKind::Alias(target) => {
+                if !text.is_empty() {
+                    if let Some(conflict) = self.store.alias_conflict(&target, &text) {
+                        self.capture = Some(Capture {
+                            prompt: format!("'{text}' used by {conflict} — choose another"),
+                            buffer: text,
+                            kind: CaptureKind::Alias(target),
+                        });
+                        self.mark_panel_dirty();
+                        return;
+                    }
+                } else if let Some((builtin, owner)) = self.store.alias_conflict_if_cleared(&target) {
+                    self.capture = Some(Capture {
+                        prompt: format!("'{builtin}' used by {owner} — choose another"),
+                        buffer: String::new(),
+                        kind: CaptureKind::Alias(target),
+                    });
+                    self.mark_panel_dirty();
+                    return;
+                }
+                let prev = self.current_selected_id();
+                let new_alias = Some(text).filter(|t| !t.is_empty());
+                if self.mutate_store(|s| {
+                    s.overlay_mut(&target).alias = new_alias;
+                    Ok(())
+                }).is_ok() {
+                    self.reconcile_current_selection(prev.as_deref());
+                }
+            }
+            CaptureKind::CreateSnippetName => {
+                if !text.is_empty() {
+                    self.capture = Some(Capture { prompt: "Snippet text".into(),
+                        buffer: String::new(), kind: CaptureKind::CreateSnippetBody(text) });
+                }
+            }
+            CaptureKind::CreateSnippetBody(name) => {
+                // Preserve intentional leading/trailing whitespace in snippet bodies.
+                if !cap.buffer.is_empty() {
+                    let prev = self.current_selected_id();
+                    let keyword = name.to_lowercase().replace(' ', "-");
+                    let body = cap.buffer;
+                    if let Ok(new_id) = self.mutate_store(|s| {
+                        let id = s.next_snippet_id();
+                        s.snippets.push(pg::SnippetEntry::new(id.clone(), name, keyword, body, false));
+                        Ok(id)
+                    }) {
+                        let sel = format!("snippet:{new_id}");
+                        self.reconcile_current_selection(Some(&sel));
+                        if self.page != PageId::Snippets {
+                            self.reconcile_current_selection(prev.as_deref());
+                        }
+                    }
+                }
+            }
+            CaptureKind::EditSnippet(sid) => {
+                if !cap.buffer.is_empty() {
+                    let body = cap.buffer;
+                    let sel = format!("snippet:{sid}");
+                    if self.mutate_store(|s| {
+                        let sn = s.snippet_mut(&sid).ok_or("Snippet no longer exists")?;
+                        sn.body = body;
+                        Ok(())
+                    }).is_ok() {
+                        self.reconcile_current_selection(Some(&sel));
+                    }
+                }
+            }
+            CaptureKind::CreateQuicklinkName => {
+                if !text.is_empty() {
+                    self.capture = Some(Capture {
+                        prompt: "URL or path ({query} for search)".into(),
+                        buffer: String::new(), kind: CaptureKind::CreateQuicklinkTemplate(text) });
+                }
+            }
+            CaptureKind::CreateQuicklinkTemplate(name) => {
+                if !text.is_empty() {
+                    if let Ok(new_id) = self.mutate_store(|s| {
+                        let id = s.next_quicklink_id();
+                        s.quicklinks.push(pg::QuicklinkEntry::new(id.clone(), name, text, false, false));
+                        Ok(id)
+                    }) {
+                        let sel = format!("quicklink:{new_id}");
+                        self.reconcile_current_selection(Some(&sel));
+                    }
+                }
+            }
+            CaptureKind::EditQuicklink(qid) => {
+                if !text.is_empty() {
+                    let sel = format!("quicklink:{qid}");
+                    if self.mutate_store(|s| {
+                        let q = s.quicklink_mut(&qid).ok_or("Quicklink no longer exists")?;
+                        q.template = text;
+                        Ok(())
+                    }).is_ok() {
+                        self.reconcile_current_selection(Some(&sel));
+                    }
+                }
+            }
+            CaptureKind::QuicklinkArg(qid) => {
+                if let Some(q) = self.store.quicklink(&qid).cloned() {
+                    let url = pg::expand_quicklink(&q.template, &text);
+                    let _ = Command::new("xdg-open").arg(url).spawn();
+                    self.hide_panel(qh);
+                    return;
+                }
+            }
+            CaptureKind::SaveSnippet(body) => {
+                if !text.is_empty() {
+                    let keyword = text.to_lowercase().replace(' ', "-");
+                    if self.mutate_store(|s| {
+                        let id = s.next_snippet_id();
+                        s.snippets.push(pg::SnippetEntry::new(id, text, keyword, body, false));
+                        Ok(())
+                    }).is_ok() {
+                        self.set_status("Saved as snippet");
+                    }
+                }
+            }
+        }
+        self.mark_panel_dirty();
+    }
+    fn run_confirmed(&mut self, id: &str, qh: &QueueHandle<Self>) {
+        match id {
+            "clear-history" => {
+                if self.daemon(&["clipboard", "clear"]).is_some() {
+                    self.refresh_clipboard();
+                    self.reconcile_current_selection(None);
+                } else {
+                    self.set_status("Clear failed (daemon unavailable)");
+                }
+            }
+            "clear-calc" => {
+                if self.mutate_store(|s| {
+                    s.calc.entries.clear();
+                    Ok(())
+                }).is_ok() {
+                    self.reconcile_current_selection(None);
+                }
+            }
+            "clear-notifications" => {
+                if self.daemon(&["notifications", "clear"]).is_some() {
+                    self.refresh_notifications();
+                    self.state.selected = self.state.selected
+                        .min(self.notifications.len().saturating_sub(1));
+                    if self.state.panel == Panel::Launcher {
+                        self.hide_panel(qh);
+                    }
+                } else {
+                    self.set_status("Clear failed (daemon unavailable)");
+                }
+            }
+            _ => {}
+        }
+        self.mark_panel_dirty();
+    }
+    fn window_op_by_handle(&mut self, gen_id: &str, op: &str) -> bool {
+        let Some(handle) = self.resolve_wlr_handle(gen_id) else {
+            return false;
+        };
+        match op {
+            "close" => handle.close(),
+            "maximize" => handle.set_maximized(),
+            "minimize" => handle.set_minimized(),
+            "fullscreen" => handle.set_fullscreen(None),
+            _ => return false,
+        }
+        self.mark_panel_dirty();
+        true
+    }
+    fn undo_last(&mut self) {
+        let Some(scoped) = self.undo.take() else { return };
+        if Instant::now() >= scoped.expires_at || scoped.page != self.page {
+            self.set_status("Undo expired");
+            return;
+        }
+        let prev = self.current_selected_id();
+        match scoped.kind.clone() {
+            Undo::Snippet(sn, idx) => {
+                let restored_id = format!("snippet:{}", sn.id);
+                if self.mutate_store(|s| {
+                    let at = idx.min(s.snippets.len());
+                    s.snippets.insert(at, sn);
+                    Ok(())
+                }).is_ok() {
+                    self.reconcile_current_selection(Some(&restored_id));
+                } else {
+                    self.undo = Some(scoped);
+                }
+            }
+            Undo::Quicklink(q, idx) => {
+                let restored_id = format!("quicklink:{}", q.id);
+                if self.mutate_store(|s| {
+                    let at = idx.min(s.quicklinks.len());
+                    s.quicklinks.insert(at, q);
+                    Ok(())
+                }).is_ok() {
+                    self.reconcile_current_selection(Some(&restored_id));
+                } else {
+                    self.undo = Some(scoped);
+                }
+            }
+            Undo::Clip { text, pinned } => {
+                if let Some(reply) = self.daemon(&["clipboard", "add", &text]) {
+                    if pinned {
+                        if let Some(new_id) = reply.first() {
+                            let _ = self.daemon(&["clipboard", "pin", new_id]);
+                        }
+                    }
+                    self.refresh_clipboard();
+                    self.reconcile_current_selection(prev.as_deref());
+                } else {
+                    self.undo = Some(scoped);
+                    self.set_status("Undo failed (daemon unavailable)");
+                }
+            }
+        }
+        self.mark_panel_dirty();
+    }
+    /// Mod+K / shortcut action execution for launcher pages.
+    /// Uses a frozen `ModkTarget` when invoked from Mod+K so live updates
+    /// (e.g. window reordering) never retarget the action.
+    fn run_page_action(&mut self, id: &str, qh: &QueueHandle<Self>) {
+        self.run_page_action_with_target(id, None, qh);
+    }
+    fn run_page_action_with_target(&mut self, id: &str, target: Option<ModkTarget>, qh: &QueueHandle<Self>) {
+        if id.starts_with("page:") || id.starts_with("tool:") || id.starts_with("fn:") {
+            self.run_command_id(id, qh);
+            return;
+        }
+        let frozen_window = target.as_ref().and_then(|t| match t {
+            ModkTarget::Window { gen_id, title } => Some((gen_id.clone(), title.clone())),
+            _ => None,
+        });
+        let row = match target {
+            Some(ModkTarget::Row(r)) => Some(r),
+            Some(ModkTarget::Window { ref gen_id, ref title }) => Some(PageRow {
+                id: format!("window:{gen_id}"),
+                title: title.clone(),
+                subtitle: String::new(),
+                kind: "Window".into(),
+                icon: "launcher-window.svg".into(),
+                alias: None,
+                copy_text: None,
+                pinned: false,
+                controllable: true,
+                match_tier: 0,
+                detail: Vec::new(),
+                score: 0,
+            }),
+            Some(ModkTarget::App(_)) | Some(ModkTarget::Notification { .. }) => None,
+            None => self.current_page_row(),
+        };
+        let prev_id = row.as_ref().map(|r| r.id.clone());
+        match id {
+            "primary" => {
+                if let Some((gen_id, _)) = frozen_window {
+                    if self.activate_window_by_handle(&gen_id) {
+                        self.hide_panel(qh);
+                    }
+                } else if let Some(r) = &row {
+                    self.activate_row(r, qh);
+                } else {
+                    self.activate_selected(qh);
+                }
+            }
+            "copy" => {
+                if let Some(r) = &row {
+                    if r.id.starts_with("quicklink:") {
+                        self.run_page_action_with_target("copy-link", Some(ModkTarget::Row(r.clone())), qh);
+                        return;
+                    }
+                    if let Some(sid) = r.id.strip_prefix("snippet:") {
+                        if let Some(sn) = self.store.snippet(sid).cloned() {
+                            let expanded = self.expand_snippet_entry(&sn);
+                            if self.copy_text(&expanded).delivered_to_clipboard() {
+                                self.hide_panel(qh);
+                            }
+                        }
+                        return;
+                    }
+                    if let Some(text) = &r.copy_text {
+                        if self.copy_text(text).delivered_to_clipboard() {
+                            self.hide_panel(qh);
+                        }
+                    }
+                    // Noncopyable row: consume without dismissing.
+                }
+            }
+            "copy-keep-open" => {
+                if let Some(r) = &row {
+                    if let Some(sid) = r.id.strip_prefix("snippet:") {
+                        if let Some(sn) = self.store.snippet(sid).cloned() {
+                            let expanded = self.expand_snippet_entry(&sn);
+                            let _ = self.copy_text(&expanded);
+                        }
+                    } else if let Some(text) = &r.copy_text {
+                        let _ = self.copy_text(text);
+                    }
+                }
+                self.mark_panel_dirty();
+            }
+            "copy-expression" => {
+                if let Some(r) = &row {
+                    if !r.subtitle.is_empty() && self.copy_text(&r.subtitle).delivered_to_clipboard() {
+                        self.hide_panel(qh);
+                    }
+                }
+            }
+            "copy-link" => {
+                if let Some(r) = &row {
+                    if let Some(qid) = r.id.strip_prefix("quicklink:") {
+                        if let Some(q) = self.store.quicklink(qid).cloned() {
+                            // Keep `{query}` template verbatim instead of empty replacement.
+                            if self.copy_text(&q.template).delivered_to_clipboard() {
+                                self.hide_panel(qh);
+                            }
+                        }
+                    }
+                }
+            }
+            "pin" | "unpin" => {
+                let pin = id == "pin";
+                if let Some(r) = &row {
+                    if let Some(clip_id) = r.id.strip_prefix("clip:") {
+                        let _ = self.daemon(&["clipboard",
+                            if pin { "pin" } else { "unpin" }, clip_id]);
+                        self.refresh_clipboard();
+                    } else if let Some(glyph) = r.id.strip_prefix("emoji:") {
+                        let g = glyph.to_string();
+                        let _ = self.mutate_store(|s| {
+                            if pin {
+                                if !s.pinned_emoji.iter().any(|x| x == &g) {
+                                    s.pinned_emoji.push(g);
+                                }
+                            } else {
+                                s.pinned_emoji.retain(|x| x != &g);
+                            }
+                            Ok(())
+                        });
+                    } else if let Some(sid) = r.id.strip_prefix("snippet:") {
+                        let sid = sid.to_string();
+                        let _ = self.mutate_store(|s| {
+                            let sn = s.snippet_mut(&sid).ok_or("Snippet no longer exists")?;
+                            sn.pinned = pin;
+                            Ok(())
+                        });
+                    } else if let Some(qid) = r.id.strip_prefix("quicklink:") {
+                        let qid = qid.to_string();
+                        let _ = self.mutate_store(|s| {
+                            let q = s.quicklink_mut(&qid).ok_or("Quicklink no longer exists")?;
+                            q.pinned = pin;
+                            Ok(())
+                        });
+                    }
+                }
+                self.reconcile_current_selection(prev_id.as_deref());
+                self.mark_panel_dirty();
+            }
+            "delete" => {
+                if let Some(r) = &row {
+                    if let Some(clip_id) = r.id.strip_prefix("clip:") {
+                        // Register undo ONLY after daemon confirms successful removal.
+                        if self.daemon(&["clipboard", "remove", clip_id]).is_some() {
+                            if let Some(text) = r.copy_text.clone() {
+                                self.undo = Some(ScopedUndo {
+                                    kind: Undo::Clip { text, pinned: r.pinned },
+                                    page: self.page,
+                                    expires_at: Instant::now() + Duration::from_secs(15),
+                                });
+                                self.set_status("Deleted · Ctrl+Z to undo");
+                            }
+                            self.refresh_clipboard();
+                        } else {
+                            self.set_status("Delete failed (daemon error)");
+                        }
+                    } else if let Some(sid) = r.id.strip_prefix("snippet:") {
+                        let sid = sid.to_string();
+                        if let Ok(removed) = self.mutate_store(|s| {
+                            let idx = s.snippets.iter().position(|x| x.id == sid)
+                                .ok_or("Snippet no longer exists")?;
+                            Ok((s.snippets.remove(idx), idx))
+                        }) {
+                            self.undo = Some(ScopedUndo {
+                                kind: Undo::Snippet(removed.0, removed.1),
+                                page: self.page,
+                                expires_at: Instant::now() + Duration::from_secs(15),
+                            });
+                            self.set_status("Deleted · Ctrl+Z to undo");
+                        }
+                    } else if let Some(qid) = r.id.strip_prefix("quicklink:") {
+                        let qid = qid.to_string();
+                        if let Ok(removed) = self.mutate_store(|s| {
+                            let idx = s.quicklinks.iter().position(|x| x.id == qid)
+                                .ok_or("Quicklink no longer exists")?;
+                            Ok((s.quicklinks.remove(idx), idx))
+                        }) {
+                            self.undo = Some(ScopedUndo {
+                                kind: Undo::Quicklink(removed.0, removed.1),
+                                page: self.page,
+                                expires_at: Instant::now() + Duration::from_secs(15),
+                            });
+                            self.set_status("Deleted · Ctrl+Z to undo");
+                        }
+                    }
+                }
+                self.reconcile_current_selection(None);
+                self.mark_panel_dirty();
+            }
+            "save-snippet" => {
+                if let Some(text) = row.as_ref().and_then(|r| r.copy_text.clone()) {
+                    self.capture = Some(Capture { prompt: "Snippet name".into(),
+                        buffer: String::new(), kind: CaptureKind::SaveSnippet(text) });
+                }
+                self.mark_panel_dirty();
+            }
+            "clear-history" | "clear-calc" => {
+                let label = match id {
+                    "clear-history" => "Clear clipboard history?",
+                    _ => "Clear calculator history?",
+                };
+                self.capture = Some(Capture { prompt: label.into(), buffer: String::new(),
+                    kind: CaptureKind::Confirm(match id {
+                        "clear-history" => "clear-history",
+                        _ => "clear-calc",
+                    }) });
+                self.mark_panel_dirty();
+            }
+            "close-window" => {
+                if let Some((gen_id, title)) = frozen_window.or_else(|| {
+                    row.as_ref().and_then(|r| {
+                        r.id.strip_prefix("window:").map(|gid| (gid.to_string(), r.title.clone()))
+                    })
+                }) {
+                    if self.resolve_wlr_handle(&gen_id).is_none() {
+                        self.set_status("Window no longer available");
+                    } else {
+                        self.capture = Some(Capture {
+                            prompt: format!("Close {title}?"),
+                            buffer: String::new(),
+                            kind: CaptureKind::ConfirmCloseWindow(gen_id),
+                        });
+                    }
+                } else {
+                    self.set_status("Window controls unavailable");
+                }
+                self.mark_panel_dirty();
+            }
+            "create" => {
+                self.capture = Some(if self.page == PageId::Quicklinks {
+                    Capture { prompt: "Quicklink name".into(), buffer: String::new(),
+                              kind: CaptureKind::CreateQuicklinkName }
+                } else {
+                    Capture { prompt: "Snippet name".into(), buffer: String::new(),
+                              kind: CaptureKind::CreateSnippetName }
+                });
+                self.mark_panel_dirty();
+            }
+            "edit" => {
+                if let Some(r) = &row {
+                    if let Some(sid) = r.id.strip_prefix("snippet:") {
+                        if let Some(sn) = self.store.snippet(sid) {
+                            self.capture = Some(Capture { prompt: "Snippet text".into(),
+                                buffer: sn.body.clone(), kind: CaptureKind::EditSnippet(sid.to_string()) });
+                        }
+                    } else if let Some(qid) = r.id.strip_prefix("quicklink:") {
+                        if let Some(q) = self.store.quicklink(qid) {
+                            self.capture = Some(Capture { prompt: "URL or path".into(),
+                                buffer: q.template.clone(), kind: CaptureKind::EditQuicklink(qid.to_string()) });
+                        }
+                    }
+                }
+                self.mark_panel_dirty();
+            }
+            "duplicate" => {
+                if let Some(r) = &row {
+                    if let Some(sid) = r.id.strip_prefix("snippet:") {
+                        let sid = sid.to_string();
+                        if let Ok(new_id) = self.mutate_store(|s| {
+                            let idx = s.snippets.iter().position(|x| x.id == sid)
+                                .ok_or("Snippet no longer exists")?;
+                            let mut copy = s.snippets[idx].clone();
+                            copy.id = s.next_snippet_id();
+                            copy.name = format!("{} copy", copy.name);
+                            copy.keyword = format!("{}-copy", copy.keyword);
+                            let out = copy.id.clone();
+                            s.snippets.insert(idx + 1, copy);
+                            Ok(out)
+                        }) {
+                            let sel = format!("snippet:{new_id}");
+                            self.reconcile_current_selection(Some(&sel));
+                        }
+                    } else if let Some(qid) = r.id.strip_prefix("quicklink:") {
+                        let qid = qid.to_string();
+                        if let Ok(new_id) = self.mutate_store(|s| {
+                            let idx = s.quicklinks.iter().position(|x| x.id == qid)
+                                .ok_or("Quicklink no longer exists")?;
+                            let mut copy = s.quicklinks[idx].clone();
+                            copy.id = s.next_quicklink_id();
+                            copy.name = format!("{} copy", copy.name);
+                            let out = copy.id.clone();
+                            s.quicklinks.insert(idx + 1, copy);
+                            Ok(out)
+                        }) {
+                            let sel = format!("quicklink:{new_id}");
+                            self.reconcile_current_selection(Some(&sel));
+                        }
+                    }
+                }
+                self.mark_panel_dirty();
+            }
+            "hide-root" | "show-root" => {
+                if let Some(qid) = row.as_ref().and_then(|r| r.id.strip_prefix("quicklink:")).map(String::from) {
+                    let hide = id == "hide-root";
+                    let _ = self.mutate_store(|s| {
+                        let q = s.quicklink_mut(&qid).ok_or("Quicklink no longer exists")?;
+                        q.hidden_root = hide;
+                        Ok(())
+                    });
+                }
+                self.reconcile_current_selection(prev_id.as_deref());
+                self.mark_panel_dirty();
+            }
+            "set-alias" => {
+                if let Some(r) = &row {
+                    let current = self.store.overlay(&r.id)
+                        .and_then(|o| o.alias.clone()).unwrap_or_default();
+                    self.capture = Some(Capture {
+                        prompt: format!("Alias for {}", r.title), buffer: current,
+                        kind: CaptureKind::Alias(r.id.clone()) });
+                }
+                self.mark_panel_dirty();
+            }
+            "enable" | "disable" => {
+                if let Some(r) = &row {
+                    if r.id == "page:extensions" && id == "disable" {
+                        self.set_status("Extensions cannot be disabled");
+                    } else {
+                        let rid = r.id.clone();
+                        let enabled = id == "enable";
+                        let _ = self.mutate_store(|s| {
+                            s.overlay_mut(&rid).enabled = enabled;
+                            Ok(())
+                        });
+                        self.reconcile_current_selection(prev_id.as_deref());
+                    }
+                }
+                self.mark_panel_dirty();
+            }
+            "reset-overlay" => {
+                if let Some(r) = &row {
+                    let rid = r.id.clone();
+                    if self.mutate_store(|s| s.reset_alias(&rid)).is_ok() {
+                        self.reconcile_current_selection(prev_id.as_deref());
+                    }
+                }
+                self.mark_panel_dirty();
+            }
+            "configure" => {
+                if let Some(r) = &row {
+                    if r.id.starts_with("page:") || r.id.starts_with("tool:") || r.id.starts_with("fn:") {
+                        let title = r.title.clone();
+                        self.enter_page(PageId::Extensions);
+                        self.state.query = title;
+                        self.reconcile_current_selection(Some(&r.id));
+                    }
+                }
+                self.mark_panel_dirty();
+            }
+            "maximize" | "minimize" | "fullscreen" => {
+                if let Some((gen_id, _)) = frozen_window.or_else(|| {
+                    row.as_ref().and_then(|r| {
+                        r.id.strip_prefix("window:").map(|gid| (gid.to_string(), r.title.clone()))
+                    })
+                }) {
+                    if self.window_op_by_handle(&gen_id, id) {
+                        if id != "minimize" { self.hide_panel(qh); }
+                    } else {
+                        self.set_status("Window no longer available");
+                    }
+                }
             }
             _ => self.mark_panel_dirty(),
         }
@@ -1626,10 +3341,50 @@ impl KeyboardHandler for App {
              _: &wl_surface::WlSurface, _: u32) {}
     fn press_key(&mut self, _: &Connection, qh: &QueueHandle<Self>,
                  _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        let panel = self.state.panel;
+        if panel == Panel::None { return; }
+        // Modal stack order: Capture/Confirm > Mod+K > Panel.
+        if self.capture.is_some() {
+            if event.keysym == Keysym::Escape {
+                self.capture = None;
+                self.mark_panel_dirty();
+                self.draw_dirty(qh);
+                return;
+            }
+            let is_confirm = matches!(
+                self.capture.as_ref().map(|c| &c.kind),
+                Some(CaptureKind::Confirm(_) | CaptureKind::ConfirmCloseWindow(_))
+            );
+            match event.keysym {
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.commit_capture(qh);
+                    self.draw_dirty(qh);
+                    return;
+                }
+                Keysym::BackSpace if !is_confirm => {
+                    if let Some(cap) = &mut self.capture { cap.buffer.pop(); }
+                }
+                _ if !is_confirm => {
+                    if let Some(text) = event.utf8.as_ref()
+                        .filter(|_| !self.mods.ctrl && !self.mods.alt && !self.mods.logo)
+                        .filter(|t| t.chars().all(|c| !c.is_control()))
+                    {
+                        if let Some(cap) = &mut self.capture {
+                            cap.buffer.push_str(text);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.mark_panel_dirty();
+            self.draw_dirty(qh);
+            return;
+        }
         // Mod+K toggles the actions menu (layered: Esc closes menu first).
         if self.mods.logo && event.keysym == Keysym::k {
             if self.modk.is_some() {
                 self.modk = None;
+                self.modk_target = None;
                 self.mark_panel_dirty();
             } else {
                 self.open_modk();
@@ -1637,7 +3392,19 @@ impl KeyboardHandler for App {
             self.draw_dirty(qh);
             return;
         }
+        let chord = shortcut_chord_for_key(self.mods.ctrl, event.keysym);
         if self.modk.is_some() {
+            if let Some(c) = chord {
+                let matched = self.modk.as_ref()
+                    .and_then(|m| shortcut_action_id(&m.actions, c));
+                if let Some(action_id) = matched {
+                    self.modk = None;
+                    self.run_modk_action(action_id, qh);
+                }
+                self.mark_panel_dirty();
+                self.draw_dirty(qh);
+                return;
+            }
             let key = match event.keysym {
                 Keysym::Escape => Some(MenuKey::Escape),
                 Keysym::Down => Some(MenuKey::Down),
@@ -1650,7 +3417,10 @@ impl KeyboardHandler for App {
             if let Some(key) = key {
                 let effect = self.modk.as_mut().unwrap().handle_key(key);
                 match effect {
-                    MenuEffect::Close => self.modk = None,
+                    MenuEffect::Close => {
+                        self.modk = None;
+                        self.modk_target = None;
+                    }
                     MenuEffect::Run(id) => {
                         self.modk = None;
                         self.run_modk_action(id, qh);
@@ -1666,9 +3436,13 @@ impl KeyboardHandler for App {
             self.draw_dirty(qh);
             return;
         }
-        let panel = self.state.panel;
-        if panel == Panel::None { return; }
         if event.keysym == Keysym::Escape {
+            // Layered Esc: sub-page backs to root before hiding.
+            if panel == Panel::Launcher && self.page != PageId::Root {
+                self.enter_page(PageId::Root);
+                self.draw_dirty(qh);
+                return;
+            }
             // App grid Esc clears search first (model rule).
             if panel == Panel::AppGrid && !self.grid.query().is_empty() {
                 self.grid.set_query("");
@@ -1684,28 +3458,89 @@ impl KeyboardHandler for App {
             .filter(|t| t.chars().all(|c| !c.is_control()))
             .cloned();
         match panel {
-            Panel::Launcher => {
-                let extra = panels::extra_launcher_row(&self.state.query, today()).is_some();
-                let len = self.rows_cache.as_ref().map(|(_, r, _)| r.len()).unwrap_or(7)
-                    + extra as usize;
+            Panel::Launcher | Panel::Clipboard => {
+                let len = if self.page == PageId::Root
+                    && panel == Panel::Launcher
+                {
+                    self.root_visible_len()
+                } else {
+                    self.page_rows().len()
+                };
+                let cols = if self.page == PageId::Emoji {
+                    panels::EMOJI_COLS as i32
+                } else { 1 };
+                if self.mods.ctrl && event.keysym == Keysym::z {
+                    self.undo_last();
+                    self.mark_panel_dirty();
+                    self.draw_dirty(qh);
+                    return;
+                }
+                if let Some(c) = chord {
+                    if c != ShortcutChord::Delete || panel == Panel::Clipboard {
+                        let actions = self.current_action_set();
+                        if let Some(action_id) = shortcut_action_id(&actions, c) {
+                            self.modk_target = self.capture_modk_target();
+                            self.run_modk_action(action_id, qh);
+                            self.mark_panel_dirty();
+                            self.draw_dirty(qh);
+                            return;
+                        }
+                        if self.mods.ctrl {
+                            // Consume unavailable shortcut chords without dismissing.
+                            return;
+                        }
+                    }
+                }
                 match event.keysym {
-                    Keysym::Down => self.state.move_selection(1, len.min(7)),
-                    Keysym::Up => self.state.move_selection(-1, len.min(7)),
-                    Keysym::Return | Keysym::KP_Enter => { self.activate_selected(qh); return; }
-                    Keysym::BackSpace => { self.state.query.pop(); self.state.selected = 0; }
+                    Keysym::Down => self.state.move_selection(cols, len),
+                    Keysym::Up => self.state.move_selection(-cols, len),
+                    Keysym::Right if self.page == PageId::Emoji =>
+                        self.state.move_selection(1, len),
+                    Keysym::Left if self.page == PageId::Emoji =>
+                        self.state.move_selection(-1, len),
+                    Keysym::Page_Down => self.state.move_selection(
+                        panels::page_visible_rows(self.page) as i32, len),
+                    Keysym::Page_Up => self.state.move_selection(
+                        -(panels::page_visible_rows(self.page) as i32), len),
+                    Keysym::Home => self.state.selected = 0,
+                    Keysym::End => self.state.selected = len.saturating_sub(1),
+                    Keysym::Tab | Keysym::ISO_Left_Tab => {
+                        let n = pg::spec(self.page).filters.len();
+                        if n > 1 {
+                            let prev = self.current_selected_id();
+                            self.filter_idx = if event.keysym == Keysym::ISO_Left_Tab
+                                || self.mods.shift {
+                                (self.filter_idx + n - 1) % n
+                            } else {
+                                (self.filter_idx + 1) % n
+                            };
+                            self.reconcile_current_selection(prev.as_deref());
+                        }
+                    }
+                    Keysym::Return | Keysym::KP_Enter => {
+                        self.activate_selected(qh); return;
+                    }
+                    Keysym::BackSpace => {
+                        if self.state.query.pop().is_none()
+                            && self.page != PageId::Root
+                            && panel == Panel::Launcher
+                        {
+                            self.enter_page(PageId::Root);
+                        } else {
+                            self.state.selected = 0;
+                        }
+                    }
+                    Keysym::Delete if panel == Panel::Clipboard => {
+                        self.run_page_action("delete", qh);
+                        self.draw_dirty(qh);
+                        return;
+                    }
                     _ => if let Some(text) = typed {
                         self.state.query.push_str(&text);
                         self.state.selected = 0;
                     },
                 }
             }
-            Panel::Clipboard => match event.keysym {
-                Keysym::Down => self.state.move_selection(1, self.clipboard.len()),
-                Keysym::Up => self.state.move_selection(-1, self.clipboard.len()),
-                Keysym::Return | Keysym::KP_Enter => { self.activate_selected(qh); return; }
-                Keysym::Delete => self.run_modk_action("delete-clip", qh),
-                _ => {}
-            },
             Panel::ControlCenter => match event.keysym {
                 Keysym::Down | Keysym::Right => self.state.move_selection(1, Tile::ALL.len()),
                 Keysym::Up | Keysym::Left => self.state.move_selection(-1, Tile::ALL.len()),
@@ -1723,13 +3558,26 @@ impl KeyboardHandler for App {
                 Keysym::m => self.toggle_mute(),
                 _ => {}
             },
-            Panel::Notifications => match event.keysym {
-                Keysym::Down => self.state.move_selection(1, self.notifications.len()),
-                Keysym::Up => self.state.move_selection(-1, self.notifications.len()),
-                Keysym::Return | Keysym::KP_Enter | Keysym::Delete => {
-                    self.activate_selected(qh); return;
+            Panel::Notifications => {
+                if let Some(c) = chord {
+                    let actions = self.current_action_set();
+                    if let Some(action_id) = shortcut_action_id(&actions, c) {
+                        self.modk_target = self.capture_modk_target();
+                        self.run_modk_action(action_id, qh);
+                        self.mark_panel_dirty();
+                        self.draw_dirty(qh);
+                        return;
+                    }
+                    if self.mods.ctrl { return; }
                 }
-                _ => {}
+                match event.keysym {
+                    Keysym::Down => self.state.move_selection(1, self.notifications.len()),
+                    Keysym::Up => self.state.move_selection(-1, self.notifications.len()),
+                    Keysym::Return | Keysym::KP_Enter => {
+                        self.activate_selected(qh); return;
+                    }
+                    _ => {}
+                }
             },
             Panel::Settings => {
                 let controls = matcha_settings_ui::registry::controls_on(self.settings_win.page);
@@ -1779,6 +3627,17 @@ impl KeyboardHandler for App {
                 _ => if typed.is_some() { self.lock_screen.type_char(); },
             },
             Panel::AppGrid => {
+                if let Some(c) = chord {
+                    let actions = self.current_action_set();
+                    if let Some(action_id) = shortcut_action_id(&actions, c) {
+                        self.modk_target = self.capture_modk_target();
+                        self.run_modk_action(action_id, qh);
+                        self.mark_panel_dirty();
+                        self.draw_dirty(qh);
+                        return;
+                    }
+                    if self.mods.ctrl { return; }
+                }
                 let key = match event.keysym {
                     Keysym::Left => Some(GridKey::Left),
                     Keysym::Right => Some(GridKey::Right),
@@ -1900,7 +3759,20 @@ impl PointerHandler for App {
                         let (rx, ry, rw, rh) = panel.rect_in(surf_w, surf_h);
                         let inside = px >= rx && px < rx + rw && py >= ry && py < ry + rh;
                         if !inside {
-                            // Outside-click dismiss (catcher surface).
+                            // Outside-panel click routes through modal stack first.
+                            if self.capture.is_some() {
+                                self.capture = None;
+                                self.mark_panel_dirty();
+                                self.draw_dirty(qh);
+                                return;
+                            }
+                            if self.modk.is_some() {
+                                self.modk = None;
+                                self.modk_target = None;
+                                self.mark_panel_dirty();
+                                self.draw_dirty(qh);
+                                return;
+                            }
                             self.hide_panel(qh);
                             return;
                         }
@@ -1917,27 +3789,118 @@ impl PointerHandler for App {
 
 impl App {
     fn panel_click(&mut self, panel: Panel, lx: f32, ly: f32, qh: &QueueHandle<Self>) {
-        match panel {
-            Panel::Launcher => {
-                let top = if self.state.query.is_empty() { 212.0 } else { 110.0 };
-                if ly >= top {
-                    let idx = ((ly - top) / 54.0) as usize;
-                    if idx < 7 {
-                        self.state.selected = idx;
-                        self.activate_selected(qh);
-                        return;
+        // Modal pointer routing: topmost modal consumes click completely.
+        if self.capture.is_some() {
+            // Capture/confirm consumes pointer input without mutating selection/filters/rows.
+            return;
+        }
+        if let Some((pw, ph)) = self.modk.as_ref().map(|_| panel.size()) {
+            let hit = self.modk.as_ref().map(|menu| {
+                let lay = panels::modk_layout(&menu.actions, menu.selected, pw, ph);
+                if !panels::rect_contains(lay.rect, lx, ly) {
+                    None
+                } else {
+                    lay.row_rects.into_iter()
+                        .find(|(_, r)| panels::rect_contains(*r, lx, ly))
+                        .map(|(i, _)| (i, menu.actions[i].id))
+                }
+            }).unwrap_or(None);
+            match hit {
+                Some((i, id)) => {
+                    if let Some(m) = &mut self.modk { m.selected = i; }
+                    self.modk = None;
+                    self.run_modk_action(id, qh);
+                }
+                None => {
+                    // Outside click (or non-row menu area) dismisses without pass-through.
+                    let inside = self.modk.as_ref()
+                        .map(|m| panels::rect_contains(
+                            panels::modk_layout(&m.actions, m.selected, pw, ph).rect, lx, ly))
+                        .unwrap_or(false);
+                    if !inside {
+                        self.modk = None;
+                        self.modk_target = None;
                     }
                 }
             }
-            Panel::Clipboard => {
-                if ly >= 64.0 {
-                    let idx = ((ly - 64.0) / 54.0) as usize;
-                    if idx < self.clipboard.len() {
+            self.mark_panel_dirty();
+            self.draw_dirty(qh);
+            return;
+        }
+        match panel {
+            Panel::Launcher | Panel::Clipboard => {
+                if self.page != PageId::Root || panel == Panel::Clipboard {
+                    // Back button, filter chips, footer menu / primary / actions pills.
+                    if lx >= 24.0 && lx < 56.0 && ly >= 22.0 && ly < 54.0
+                        && panel == Panel::Launcher
+                    {
+                        self.enter_page(PageId::Root);
+                        self.draw_dirty(qh);
+                        return;
+                    }
+                    for (i, chip) in panels::chip_rects(self.page).iter().enumerate() {
+                        if panels::rect_contains(*chip, lx, ly) {
+                            let prev = self.current_selected_id();
+                            self.filter_idx = i;
+                            self.reconcile_current_selection(prev.as_deref());
+                            self.mark_panel_dirty();
+                            self.draw_dirty(qh);
+                            return;
+                        }
+                    }
+                    if panels::rect_contains(FOOTER_MENU_RECT, lx, ly)
+                        || panels::rect_contains(FOOTER_ACTIONS_RECT, lx, ly)
+                    {
+                        self.open_modk();
+                        self.draw_dirty(qh);
+                        return;
+                    }
+                    if panels::rect_contains(FOOTER_PRIMARY_RECT, lx, ly) {
+                        let can_act = if self.page == PageId::Root && panel == Panel::Launcher {
+                            self.root_entries().1.get(self.state.selected)
+                                .map(|e| !e.footer.is_empty()).unwrap_or(false)
+                        } else {
+                            self.selected_row()
+                                .map(|r| self.page != PageId::Windows || r.controllable)
+                                .unwrap_or(false)
+                        };
+                        if can_act {
+                            self.activate_selected(qh);
+                        }
+                        return;
+                    }
+                    let rows = self.page_rows();
+                    if let Some(idx) = panels::page_row_hit(
+                        self.page, rows.len(), self.state.selected, lx, ly)
+                    {
+                        self.state.selected = idx;
+                        self.activate_selected(qh);
+                        return;
+                    }
+                } else {
+                    if panels::rect_contains(FOOTER_MENU_RECT, lx, ly)
+                        || panels::rect_contains(FOOTER_ACTIONS_RECT, lx, ly)
+                    {
+                        self.open_modk();
+                        self.draw_dirty(qh);
+                        return;
+                    }
+                    if panels::rect_contains(FOOTER_PRIMARY_RECT, lx, ly) {
+                        let can_act = self.root_entries().1.get(self.state.selected)
+                            .map(|e| !e.footer.is_empty()).unwrap_or(false);
+                        if can_act {
+                            self.activate_selected(qh);
+                        }
+                        return;
+                    }
+                    let lay = self.root_layout_info();
+                    if let Some(idx) = panels::root_row_hit(&lay, lx, ly) {
                         self.state.selected = idx;
                         self.activate_selected(qh);
                         return;
                     }
                 }
+                self.mark_panel_dirty();
             }
             Panel::ControlCenter => {
                 let layout = surfaces_core::control_center::layout();
@@ -2148,7 +4111,26 @@ impl App {
     }
     fn refresh_wlr_windows(&mut self) {
         if self.window_source != WindowSource::WlrForeignToplevel { return; }
-        self.windows = self.wlr_handles.values().map(|(_, info)| info.clone()).collect();
+        let (next_ids, next_windows) = sort_wlr_snapshot(
+            self.wlr_handles.values()
+                .map(|e| (e.gen_id, e.info.clone()))
+                .collect(),
+        );
+        self.state.selected = reconcile_wlr_selection(
+            self.page,
+            self.state.panel,
+            &self.state.query,
+            self.current_filter(),
+            &self.store,
+            today(),
+            self.state.selected,
+            &self.windows,
+            &self.wlr_window_ids,
+            &next_windows,
+            &next_ids,
+        );
+        self.wlr_window_ids = next_ids;
+        self.windows = next_windows;
         self.windows_changed();
     }
 }
@@ -2181,19 +4163,32 @@ impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()> 
             }
             Event::Done => state.refresh_wlr_windows(),
             Event::Title { title } => {
+                let gen = &mut state.next_window_gen;
                 state.wlr_handles.entry(id)
-                    .or_insert_with(|| (handle.clone(), WindowInfo::default()))
-                    .1.title = title;
+                    .or_insert_with(|| {
+                        *gen += 1;
+                        WlrWindowEntry { gen_id: *gen, handle: handle.clone(), info: WindowInfo::default() }
+                    })
+                    .info.title = title;
             }
             Event::AppId { app_id } => {
+                let gen = &mut state.next_window_gen;
                 state.wlr_handles.entry(id)
-                    .or_insert_with(|| (handle.clone(), WindowInfo::default()))
-                    .1.app_id = app_id;
+                    .or_insert_with(|| {
+                        *gen += 1;
+                        WlrWindowEntry { gen_id: *gen, handle: handle.clone(), info: WindowInfo::default() }
+                    })
+                    .info.app_id = app_id;
             }
             Event::State { state: bytes } => {
                 // Enum: maximized=0 minimized=1 activated=2 fullscreen=3.
+                let gen = &mut state.next_window_gen;
                 let info = &mut state.wlr_handles.entry(id)
-                    .or_insert_with(|| (handle.clone(), WindowInfo::default())).1;
+                    .or_insert_with(|| {
+                        *gen += 1;
+                        WlrWindowEntry { gen_id: *gen, handle: handle.clone(), info: WindowInfo::default() }
+                    })
+                    .info;
                 info.minimized = bytes.contains(&1);
                 info.activated = bytes.contains(&2);
                 info.fullscreen = bytes.contains(&3);
@@ -2262,13 +4257,17 @@ fn main() {
     let ext_toplevels = ForeignToplevelList::new(&globals, &qh);
     println!("matcha-shell-ui: windows source={} (wlr={} ext={})",
              window_source.label(), has_wlr, has_ext);
+    let (mut store, store_readonly) = load_store();
+    let installed_ids = installed_app_ids(&apps);
+    if !store_readonly {
+        store.seed_installed_favorites(&PINNED_DESKTOP_IDS, &installed_ids);
+    }
     let grid_apps: Vec<AppEntry> = apps.iter().map(|a| AppEntry {
         id: a.id.clone(),
         name: a.name.clone(),
         icon: matcha_launcher_extras::grid::IconRef::Theme(a.name.clone()),
     }).collect();
-    let grid = AppGrid::new(grid_apps,
-        PINNED_DESKTOP_IDS.iter().map(|s| s.to_string()).collect());
+    let grid = AppGrid::with_capacity(grid_apps, store.favorites.clone(), pg::MAX_FAVORITES);
     let user = std::env::var("USER").unwrap_or_else(|_| "Matcha".into());
     let lock_wallpaper = wp_catalog::wallpaper("matcha-dusk").unwrap();
     let lock_screen = LockScreen::new(&user, minutes_now(),
@@ -2293,12 +4292,22 @@ fn main() {
         settings_query: String::new(),
         picker: Picker::default(), wallpaper_sel: 0,
         lock_screen, grid, modk: None, hint: HintState::default(),
+        page: PageId::Root, filter_idx: 0, store,
+        capture: None, undo: None, store_readonly,
+        status_msg: None, modk_target: None,
+        cpu_sampler: CpuSampler::default(),
+        cached_cpu: None,
+        cached_date: calendar_date_label(),
+        last_widget_tick: Instant::now() - Duration::from_secs(2),
+        last_panel: Panel::None,
         subscribe: None,
         frame_reader: matcha_daemon_ipc::FrameReader::new(),
         last_subscribe_try: Instant::now() - Duration::from_secs(10),
         revision: 0, workspace: 1,
-        windows: Vec::new(), window_source, ext_toplevels,
-        wlr_handles: HashMap::new(), focused_app: "Files".into(),
+        windows: Vec::new(), wlr_window_ids: Vec::new(),
+        window_source, ext_toplevels,
+        wlr_handles: HashMap::new(), next_window_gen: 0,
+        focused_app: "Files".into(),
         last_dock: Instant::now(),
         last_clock_check: Instant::now() - Duration::from_secs(2),
         dock_hide_at: None,
@@ -2377,11 +4386,18 @@ fn proof(dir: &std::path::Path) {
         matcha_render::Color::hex(0x2e3b33, 1.0), matcha_render::QuadKind::Solid));
     let bar = menu_bar_live(w, false, false, "Files", "Thu Dec 24  1:15 AM");
     s.quads.extend(bar.quads); s.texts.extend(bar.texts); s.icons.extend(bar.icons);
+    let proof_widgets = WidgetSnapshot::proof_fixtures();
     let rows = launcher_rows(&apps, "", &icon_paths);
     let rows = if rows.len() < 4 { proof_launcher_rows() } else { rows };
-    let favs = favorites(&apps, &icon_paths);
-    let favs = if favs.len() < 4 { proof_favorites() } else { favs };
-    let mut l = launcher_live(&rows, 0, &favs, true, false, "", "Open", Some("Mod+K"));
+    let fav_ids: Vec<String> = PINNED_DESKTOP_IDS.iter().map(|s| s.to_string()).collect();
+    let fav_tuples = favorite_entries(&apps, &fav_ids, &icon_paths);
+    let favs: Vec<(String, PathBuf)> = if fav_tuples.len() < 4 {
+        proof_favorites()
+    } else {
+        fav_tuples.into_iter().map(|(_, n, p)| (n, p)).collect()
+    };
+    let mut l = launcher_live_full(&rows, 0, &favs, true, false, "", true,
+                                   "Open", Some("Mod+K"), Some(&proof_widgets), None);
     l.offset((w - LAUNCHER_W) / 2.0, 90.0);
     s.quads.extend(l.quads); s.texts.extend(l.texts); s.icons.extend(l.icons);
     let mut d = dock(&dock_apps, Some(dock_width(&dock_apps) / 2.0), true, false, false);
@@ -2408,9 +4424,7 @@ fn proof(dir: &std::path::Path) {
     let mut scene = launcher_live(&proof_launcher_rows(), 0, &proof_favorites(),
                                   false, false, "", "Open", Some("Actions  Mod+K"));
     let overlay = panels::modk_menu(&menu.actions, 0, LAUNCHER_W, LAUNCHER_H, false);
-    scene.quads.extend(overlay.quads);
-    scene.texts.extend(overlay.texts);
-    scene.icons.extend(overlay.icons);
+    panels::composite_overlay(&mut scene, overlay);
     write("proof-modk.png", &scene, 1.0, &mut icons, &mut text);
     // Panels at full logical size.
     let cc = ControlCenter::default();
@@ -2478,20 +4492,97 @@ fn proof(dir: &std::path::Path) {
     let fs = file_search("matcha", &[("matcha-shell.rs", "word"), ("matcha-notes.md", "pdf"),
         ("matcha-dusk.heic", "photos"), ("matcha-assets", "files"), ("matcha-backup.zip", "archive")], 0, false);
     write("proof-file-search.png", &fs, 1.0, &mut icons, &mut text);
-    // Vicinae/Raycast page family proofs (unified page specs).
-    for (name, title, rows_data, action) in [
-        ("proof-page-emoji.png", "Emoji & Symbols", vec![("🍵  teacup", "matcha tea green", "emoji"), ("🔥  fire", "hot flame lit", "emoji"), ("🌿  herb", "leaf plant green", "emoji"), ("✨  sparkles", "star shine", "emoji")], "Paste"),
-        ("proof-page-snippets.png", "Snippets", vec![("Email signature", "Brayan Quinonez · UNM Geography", "snippet"), ("Meeting notes", "{date} · {cursor}", "snippet"), ("Address", "Albuquerque, NM", "snippet")], "Paste Snippet"),
-        ("proof-page-quicklinks.png", "Quicklinks", vec![("Search GitHub", "github.com/search?q={query}", "quicklink"), ("UNM Learn", "learn.unm.edu", "quicklink"), ("Maps", "maps · {query}", "quicklink")], "Open Link"),
-        ("proof-page-windows.png", "Switch Windows", vec![("Ghostty", "matcha-shell · workspace 2", "window"), ("Ardia", "Raycast manual · workspace 1", "window"), ("Zed", "scene.rs · workspace 2", "window")], "Focus Window"),
-        ("proof-page-extensions.png", "Extensions", vec![("Clipboard History", "alias clip · Mod+V", "command"), ("Emoji & Symbols", "alias emoji", "command"), ("Calculator", "root search", "command"), ("Switch Windows", "alias win", "command")], "Configure"),
+    let mut store = PageStore::default();
+    for (name, keyword, body) in [
+        ("Meeting notes", "meet", "{date} · Agenda and next steps"),
+        ("Signature", "sig", "Best wishes, Brayan"),
     ] {
-        let rows: Vec<LauncherRow> = rows_data.iter().map(|(t, sub, icon)| {
-            let mut r = LauncherRow::new(*t, *sub, owned_icon(&format!("launcher-{icon}.svg")));
-            r.kind = title.into(); r
-        }).collect();
-        let scene = launcher_live(&rows, 0, &[], false, false, title, action, Some("Mod+K"));
-        write(name, &scene, 1.0, &mut icons, &mut text);
+        let id = store.next_snippet_id();
+        store.snippets.push(pg::SnippetEntry::new(id, name, keyword, body, false));
+    }
+    store.calc.record("2 x 2", "4");
+    store.calc.record("5 km in miles", "3.11 miles");
+    let data = PageData {
+        clipboard: ["https://www.openstreetmap.org", "Review the shell layout", "#85ad76"]
+            .into_iter().enumerate().map(|(i, text)| pg::ClipEntry {
+                id: i.to_string(), text: text.into(), pinned: i == 0 }).collect(),
+        windows: windows.iter().enumerate().map(|(i, w)| WindowEntry {
+            handle_id: Some(format!("wlr-{}", i + 1)),
+            app_id: w.app_id.clone(), title: w.title.clone(), minimized: w.minimized,
+            activated: w.activated, fullscreen: w.fullscreen }).collect(),
+    };
+    // Build root proof through the production `build_root_entries` model.
+    let proof_apps: Vec<DesktopApp> = if apps.len() >= 3 {
+        apps.clone()
+    } else {
+        vec![
+            DesktopApp { id: "files".into(), name: "Files".into(), generic_name: "File Manager".into(),
+                comment: String::new(), exec: "files".into(), icon: IconRef::Matcha("launcher-files".into()),
+                keywords: Vec::new(), categories: Vec::new(), path: PathBuf::new(), terminal: false },
+            DesktopApp { id: "browser".into(), name: "Browser".into(), generic_name: "Web Browser".into(),
+                comment: String::new(), exec: "browser".into(), icon: IconRef::Matcha("launcher-browser".into()),
+                keywords: Vec::new(), categories: Vec::new(), path: PathBuf::new(), terminal: false },
+            DesktopApp { id: "terminal".into(), name: "Terminal".into(), generic_name: "Terminal".into(),
+                comment: String::new(), exec: "terminal".into(), icon: IconRef::Matcha("launcher-terminal".into()),
+                keywords: Vec::new(), categories: Vec::new(), path: PathBuf::new(), terminal: false },
+        ]
+    };
+    let seed_favs: &[&str] = if apps.len() >= 3 {
+        &PINNED_DESKTOP_IDS
+    } else {
+        &["files", "browser", "terminal"]
+    };
+    let proof_installed = installed_app_ids(&proof_apps);
+    store.seed_installed_favorites(seed_favs, &proof_installed);
+    for sp in pg::PAGES {
+        let rows = pg::rows_for(sp.id, "", sp.filters.first().copied().unwrap_or("All"),
+                                &store, &data, today());
+        assert!(!rows.is_empty(), "empty proof for {:?}", sp.id);
+        let mut scene = if sp.id == PageId::Root {
+            let (root_favs, root_entries) = build_root_entries(
+                &proof_apps, &store, &data, &icon_paths, "", today());
+            let fav_shown = root_entries.iter()
+                .take_while(|e| matches!(e.action, RootAction::App(_))).count();
+            let sugg_rows: Vec<LauncherRow> = root_entries.iter()
+                .skip(fav_shown).map(|e| e.row.clone()).collect();
+            let fav_display: Vec<(String, PathBuf)> = root_favs.into_iter()
+                .map(|(_, name, icon)| (name, icon)).collect();
+            // Live calendar-only proof (initial CPU sample pending).
+            let live_cal = WidgetSnapshot {
+                cpu: None,
+                calendar: Some(CalendarWidget { date_label: "24 Dec".into(), events: Vec::new() }),
+                weather: None,
+                media: None,
+            };
+            let cal_scene = launcher_live_with_prompt(
+                &sugg_rows, 0, &fav_display, true, false, "", true,
+                "Open", Some("Mod+K"), Some(&live_cal), None, None);
+            write("proof-page-root-live-cal.png", &cal_scene, 1.0, &mut icons, &mut text);
+            // Live CPU + calendar two-card proof (dynamic ring at 72%).
+            let live_two = WidgetSnapshot {
+                cpu: Some(CpuWidget { percent: 72 }),
+                calendar: Some(CalendarWidget { date_label: "24 Dec".into(), events: Vec::new() }),
+                weather: None,
+                media: None,
+            };
+            let two_scene = launcher_live_with_prompt(
+                &sugg_rows, 0, &fav_display, true, false, "", true,
+                "Open", Some("Mod+K"), Some(&live_two), None, None);
+            write("proof-page-root-live-cpu-cal.png", &two_scene, 1.0, &mut icons, &mut text);
+            launcher_live_full(&sugg_rows, 0, &fav_display, true, false, "", true,
+                               "Open", Some("Mod+K"), Some(&proof_widgets), None)
+        } else {
+            panels::launcher_page(sp.id, &rows, 0, "", 0, false, None)
+        };
+        write(&format!("proof-page-{}.png", sp.id.slug()), &scene, 1.0, &mut icons, &mut text);
+        if sp.id == PageId::Quicklinks {
+            let actions = pg::page_actions(sp.id, rows.first(), &store);
+            let overlay = panels::modk_menu_titled(
+                &actions, actions.len() - 1, LAUNCHER_W, LAUNCHER_H, false,
+                rows.first().map(|r| r.title.as_str()));
+            panels::composite_overlay(&mut scene, overlay);
+            write("proof-page-quicklinks-modk.png", &scene, 1.0, &mut icons, &mut text);
+        }
     }
     // Dock closeup at 2x.
     let mut apps2 = proof_dock_apps();
@@ -2618,5 +4709,374 @@ mod dock_filter_tests {
         ] {
             assert!(!is_dock_background(&app(id, name, exec), Some(&fg)), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod interaction_regression_tests {
+    use super::*;
+
+    fn mk_app(id: &str, name: &str) -> DesktopApp {
+        DesktopApp {
+            id: id.into(), name: name.into(), generic_name: String::new(),
+            comment: String::new(), exec: id.into(),
+            icon: IconRef::Generic, keywords: Vec::new(),
+            categories: Vec::new(), path: PathBuf::new(), terminal: false,
+        }
+    }
+
+    fn tday() -> Today { Today { year: 2026, month: 12, day: 24 } }
+
+    #[test]
+    fn reconcile_selection_preserves_id_and_clamps() {
+        let ids: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        // Same ID moved down after re-sort.
+        assert_eq!(reconcile_selection(Some("b"), &["c".into(), "a".into(), "b".into()], 1), 2);
+        // Last item deleted clamps to nearest survivor.
+        assert_eq!(reconcile_selection(Some("c"), &["a".into(), "b".into()], 2), 1);
+        // Empty list returns 0.
+        assert_eq!(reconcile_selection(Some("a"), &[], 3), 0);
+        // Existing list untouched.
+        assert_eq!(reconcile_selection(Some("a"), &ids, 2), 0);
+    }
+
+    #[test]
+    fn root_whitespace_duplicate_names_zero_favs_and_disabled_routes() {
+        let apps = vec![
+            mk_app("dup-1.desktop", "Notes"),
+            mk_app("dup-2.desktop", "Notes"),
+        ];
+        let mut store = PageStore::default();
+        store.favorites_initialized = true;
+        store.favorites = vec!["dup-2.desktop".into()];
+        let (favs, entries) = build_root_entries(&apps, &store, &PageData::default(),
+                                                 &HashMap::new(), "   ", tday());
+        assert_eq!(favs.len(), 1);
+        assert_eq!(favs[0].0, "dup-2.desktop", "exact desktop id preserved for duplicate names");
+        assert!(matches!(&entries[0].action, RootAction::App(id) if id == "dup-2.desktop"));
+
+        // Zero favorites shifts suggestions up cleanly.
+        assert_eq!(store.toggle_favorite("dup-2.desktop"), Ok(false));
+        let (favs0, entries0) = build_root_entries(&apps, &store, &PageData::default(),
+                                                   &HashMap::new(), " ", tday());
+        assert!(favs0.is_empty());
+        assert!(matches!(&entries0[0].action, RootAction::Row(_)));
+
+        // Disabled calc / snippets / quicklinks never merge into root search.
+        store.snippets.push(pg::SnippetEntry::new("s1", "Alpha", "alpha", "body", false));
+        store.overlay_mut("page:calculator").enabled = false;
+        store.overlay_mut("page:snippets").enabled = false;
+        store.overlay_mut("page:quicklinks").enabled = false;
+        let (_, calc) = build_root_entries(&apps, &store, &PageData::default(),
+                                           &HashMap::new(), "2 x 2", tday());
+        assert!(calc.is_empty(), "disabled calc must not claim root");
+        let (_, snip) = build_root_entries(&apps, &store, &PageData::default(),
+                                           &HashMap::new(), "alpha", tday());
+        assert!(snip.iter().all(|e| !e.row.action.starts_with("snippet:")));
+        let (_, ql) = build_root_entries(&apps, &store, &PageData::default(),
+                                         &HashMap::new(), "github", tday());
+        assert!(ql.iter().all(|e| !e.row.action.starts_with("quicklink:")));
+    }
+
+    #[test]
+    fn alias_exact_beats_app_and_translate_miss_not_activatable() {
+        let apps = vec![mk_app("clipper.desktop", "Clip")];
+        let store = PageStore::default();
+        let (_, entries) = build_root_entries(&apps, &store, &PageData::default(),
+                                              &HashMap::new(), "clip", tday());
+        assert_eq!(entries[0].row.action, "page:clipboard", "exact alias beats competing app");
+
+        let (_, miss) = build_root_entries(&apps, &store, &PageData::default(),
+                                           &HashMap::new(), "translate zzzzz", tday());
+        let miss_row = miss.iter().find(|e| matches!(e.action, RootAction::Extra(_)))
+            .expect("translate miss row present");
+        assert!(matches!(miss_row.action, RootAction::Extra(false)));
+        assert_eq!(miss_row.footer, "", "miss must not show Open/Copy footer");
+    }
+
+    #[test]
+    fn store_load_preserves_corrupt_and_warning_files() {
+        let tmp = std::env::temp_dir().join(format!("matcha-store-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        // NotFound seeds writable default.
+        let (_, ro_missing) = load_store_from(&tmp);
+        assert!(!ro_missing);
+        // Invalid header opened read-only.
+        std::fs::write(&tmp, "not-a-valid-header\nstuff\n").unwrap();
+        let (_, ro_bad) = load_store_from(&tmp);
+        assert!(ro_bad);
+        // Unknown record warning also opened read-only to preserve it.
+        std::fs::write(&tmp, format!("{}\nfuture-v2\trow\n", pg::STORE_HEADER)).unwrap();
+        let (_, ro_warn) = load_store_from(&tmp);
+        assert!(ro_warn);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn every_emitted_action_id_is_handled() {
+        let handled = [
+            "primary", "open", "copy", "copy-keep-open", "copy-expression", "copy-link",
+            "pin", "unpin", "delete", "delete-clip", "save-snippet", "clear-history",
+            "clear-calc", "create", "edit", "duplicate", "hide-root", "show-root",
+            "set-alias", "enable", "disable", "reset-overlay", "configure",
+            "maximize", "minimize", "fullscreen", "close-window",
+            "favorite", "unfavorite", "app-grid", "settings", "swap", "copy-path",
+            "copy-notification", "dismiss-notification", "clear-notifications",
+        ];
+        let mut store = PageStore::default();
+        store.snippets.push(pg::SnippetEntry::new("s1", "S", "s", "b", false));
+        let data = PageData {
+            clipboard: vec![pg::ClipEntry { id: "1".into(), text: "hi".into(), pinned: false }],
+            windows: vec![WindowEntry { handle_id: Some("w1".into()), app_id: "term".into(),
+                title: "t".into(), minimized: false, activated: true, fullscreen: false }],
+        };
+        for sp in pg::PAGES {
+            let filter = sp.filters.first().copied().unwrap_or("All");
+            let rows = pg::rows_for(sp.id, "", filter, &store, &data, tday());
+            for a in pg::page_actions(sp.id, rows.first(), &store) {
+                let ok = handled.contains(&a.id)
+                    || a.id.starts_with("page:")
+                    || a.id.starts_with("tool:")
+                    || a.id.starts_with("fn:");
+                assert!(ok, "unhandled page_action id '{}' on {:?}", a.id, sp.id);
+            }
+        }
+        for page in [ModkPage::Launcher, ModkPage::Clipboard, ModkPage::Translate, ModkPage::Notifications] {
+            for is_app in [false, true] {
+                let ctx = ActionContext {
+                    item_title: Some("X".into()), is_app, has_copy_text: true,
+                    has_file_path: true, ..Default::default()
+                };
+                for a in matcha_launcher_extras::modk::actions_for(page, &ctx) {
+                    let ok = handled.contains(&a.id)
+                        || a.id.starts_with("page:")
+                        || a.id.starts_with("tool:")
+                        || a.id.starts_with("fn:");
+                    assert!(ok, "unhandled actions_for id '{}' on {:?}", a.id, page);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn window_reorder_and_gen_id_reuse_cannot_retarget() {
+        let store = PageStore::default();
+        // Initially two windows sorted by title: Alpha (gen 1), Beta (gen 2).
+        let data_before = PageData {
+            clipboard: Vec::new(),
+            windows: vec![
+                WindowEntry { handle_id: Some("1".into()), app_id: "term".into(),
+                    title: "Alpha".into(), minimized: false, activated: true, fullscreen: false },
+                WindowEntry { handle_id: Some("2".into()), app_id: "term".into(),
+                    title: "Beta".into(), minimized: false, activated: false, fullscreen: false },
+            ],
+        };
+        let rows_before = pg::rows_for(PageId::Windows, "", "All", &store, &data_before, tday());
+        let selected_before = rows_before[0].clone();
+        assert_eq!(selected_before.id, "window:1");
+        // Freeze target at Mod+K open.
+        let frozen = ModkTarget::Window {
+            gen_id: selected_before.id.strip_prefix("window:").unwrap().to_string(),
+            title: selected_before.title.clone(),
+        };
+        // Window Alpha closes and a new window "AAA New" arrives (even reusing protocol id 1,
+        // it receives monotonic generation id 3!).
+        let data_after = PageData {
+            clipboard: Vec::new(),
+            windows: vec![
+                WindowEntry { handle_id: Some("3".into()), app_id: "browser".into(),
+                    title: "AAA New".into(), minimized: false, activated: true, fullscreen: false },
+                WindowEntry { handle_id: Some("2".into()), app_id: "term".into(),
+                    title: "Beta".into(), minimized: false, activated: false, fullscreen: false },
+            ],
+        };
+        let rows_after = pg::rows_for(PageId::Windows, "", "All", &store, &data_after, tday());
+        // Row 0 is now AAA New (gen 3), NOT Alpha (gen 1).
+        assert_eq!(rows_after[0].id, "window:3");
+        // Frozen Mod+K target still refers to gen 1, which no longer exists in data_after.
+        let ModkTarget::Window { gen_id, .. } = frozen else { unreachable!() };
+        assert!(!rows_after.iter().any(|r| r.id == format!("window:{gen_id}")),
+                "reordered/reused window must not match frozen generation id");
+        // Live selection reconciliation tracks surviving Beta (gen 2) across reorder.
+        let ids_after: Vec<String> = rows_after.iter().map(|r| r.id.clone()).collect();
+        assert_eq!(reconcile_selection(Some("window:2"), &ids_after, 0), 1);
+    }
+
+    #[test]
+    fn unavailable_favorite_seeds_share_store_and_grid_capacity() {
+        let apps = vec![
+            mk_app("ghostty", "Ghostty"),
+            mk_app("steam", "Steam"),
+            mk_app("ardia", "Ardia"),
+        ];
+        let installed = installed_app_ids(&apps);
+        let mut store = PageStore::default();
+        store.seed_installed_favorites(
+            &["missing-1", "missing-2", "missing-3", "missing-4", "missing-5", "missing-6", "ghostty"],
+            &installed,
+        );
+        let grid_apps: Vec<AppEntry> = apps.iter().map(|a| AppEntry::theme(&a.id, &a.name, &a.name)).collect();
+        let grid = AppGrid::with_capacity(grid_apps, store.favorites.clone(), pg::MAX_FAVORITES);
+        assert_eq!(store.favorites, vec!["ghostty".to_string()]);
+        assert_eq!(grid.favorites(), store.favorites.as_slice());
+        assert_eq!(grid.max_favorites(), pg::MAX_FAVORITES);
+        assert!(!store.favorites_full_in(&installed));
+    }
+
+    #[test]
+    fn failed_and_readonly_persistence_rollback_mutations() {
+        let mut store = PageStore::default();
+        let orig = store.clone();
+        let path = std::env::temp_dir().join(format!("matcha-fail-store-{}", std::process::id()));
+        // Read-only rejects before mutation.
+        let err = apply_store_mutation_to(&path, &mut store, true, |s| {
+            s.snippets.push(pg::SnippetEntry::new("s1", "A", "a", "b", false));
+            Ok(())
+        });
+        assert!(err.is_err());
+        assert_eq!(store, orig, "readonly mutation must not alter in-memory store");
+
+        // Writing to a directory path fails rename/write and rolls back memory.
+        let dir_path = std::env::temp_dir().join(format!("matcha-dir-store-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir_path);
+        let err2 = apply_store_mutation_to(&dir_path, &mut store, false, |s| {
+            s.calc.record("2 x 2", "4");
+            Ok(())
+        });
+        assert!(err2.is_err());
+        assert_eq!(store, orig, "failed write must roll back in-memory store");
+        let _ = std::fs::remove_dir_all(&dir_path);
+    }
+
+    #[test]
+    fn copy_outcome_delivery_semantics() {
+        assert!(CopyOutcome::SystemAndHistory.delivered_to_clipboard());
+        assert!(CopyOutcome::SystemOnly.delivered_to_clipboard());
+        assert!(!CopyOutcome::HistoryOnly.delivered_to_clipboard());
+        assert!(!CopyOutcome::Failed.delivered_to_clipboard());
+    }
+
+    #[test]
+    fn disabled_translation_unreachable_in_root_and_calculator() {
+        let apps = vec![mk_app("ghostty", "Ghostty")];
+        let mut store = PageStore::default();
+        store.overlay_mut("tool:translate").enabled = false;
+        let calc_rows = pg::rows_for(PageId::Calculator, "thank you in spanish", "All",
+                                     &store, &PageData::default(), tday());
+        assert!(calc_rows.is_empty(), "disabled translation must not leak into Calculator");
+        let (_, root_rows) = build_root_entries(&apps, &store, &PageData::default(),
+                                                &HashMap::new(), "thank you in spanish", tday());
+        assert!(root_rows.iter().all(|r| !matches!(r.action, RootAction::Extra(_))));
+    }
+
+    #[test]
+    fn shortcut_parity_for_appgrid_and_windows_and_noncopyable() {
+        let apps = vec![mk_app("ghostty", "Ghostty")];
+        let installed = installed_app_ids(&apps);
+        let store = PageStore::default();
+        let app_ctx = ActionContext {
+            item_title: Some("Ghostty".into()),
+            is_app: true,
+            is_favorite: false,
+            favorites_full: store.favorites_full_in(&installed),
+            disabled: store.disabled_commands(),
+            ..Default::default()
+        };
+        let grid_actions = matcha_launcher_extras::modk::actions_for(ModkPage::Launcher, &app_ctx);
+        assert_eq!(shortcut_action_id(&grid_actions, ShortcutChord::CtrlP), Some("favorite"));
+        assert_eq!(shortcut_action_id(&grid_actions, ShortcutChord::CtrlC), None);
+
+        let win_ro = PageRow {
+            id: "window-ro:0".into(), title: "Docs".into(), subtitle: "ardia".into(),
+            kind: "Window".into(), icon: "launcher-window.svg".into(), alias: None,
+            copy_text: None, pinned: false, controllable: false, match_tier: 0,
+            detail: Vec::new(), score: 0,
+        };
+        assert!(pg::page_actions(PageId::Windows, Some(&win_ro), &store).is_empty());
+    }
+
+    #[test]
+    fn ctrl_s_resolves_swap_and_swaps_translate_direction() {
+        let chord = shortcut_chord_for_key(true, Keysym::s);
+        assert_eq!(chord, Some(ShortcutChord::CtrlS));
+        let chord = chord.unwrap();
+
+        let ctx = ActionContext {
+            has_copy_text: true,
+            ..Default::default()
+        };
+        // Both root extra row (actions_for) and open Mod+K (ActionsMenu) use the same action list.
+        let actions = matcha_launcher_extras::modk::actions_for(ModkPage::Translate, &ctx);
+        assert_eq!(shortcut_action_id(&actions, chord), Some("swap"));
+
+        let mut hint = HintState::default();
+        let menu = ActionsMenu::open_actions(actions, &mut hint);
+        assert_eq!(shortcut_action_id(&menu.actions, chord), Some("swap"));
+
+        // Direction swap covers en<->es suffix forms, accented forms, and translate/traduce prefixes.
+        assert_eq!(swap_translate_query("thank you in spanish"), "thank you in english");
+        assert_eq!(swap_translate_query("gracias in english"), "gracias in spanish");
+        assert_eq!(swap_translate_query("gracias en ingles"), "gracias en espanol");
+        assert_eq!(swap_translate_query("thank you en espanol"), "thank you en ingles");
+        assert_eq!(swap_translate_query("hola en español"), "hola en inglés");
+        assert_eq!(swap_translate_query("gracias en inglés"), "gracias en español");
+        assert_eq!(swap_translate_query("translate thank you"), "thank you in english");
+        assert_eq!(swap_translate_query("translate gracias"), "gracias in spanish");
+        assert_eq!(swap_translate_query("traduce gracias"), "gracias en espanol");
+        assert_eq!(swap_translate_query("traduce thank you"), "thank you en ingles");
+        // Non-translate query passes through unchanged.
+        assert_eq!(swap_translate_query("firefox"), "firefox");
+    }
+
+    #[test]
+    fn wlr_snapshot_reconcile_preserves_selection_across_title_reorder_and_close() {
+        let store = PageStore::default();
+        let mk_win = |title: &str, app_id: &str| WindowInfo {
+            app_id: app_id.into(),
+            title: title.into(),
+            minimized: false,
+            activated: false,
+            fullscreen: false,
+        };
+        // Last displayed snapshot: Alpha (gen 1) at idx 0, Beta (gen 2) at idx 1.
+        let (prev_ids, prev_wins) = sort_wlr_snapshot(vec![
+            (1, mk_win("Alpha", "term")),
+            (2, mk_win("Beta", "editor")),
+        ]);
+        assert_eq!(prev_ids, vec!["1", "2"]);
+
+        // Compositor renames Alpha (gen 1) -> Zeta (gen 1) so Beta (gen 2) moves to idx 0.
+        // Reading prev_id from the last displayed snapshot keeps selection on Beta (gen 2),
+        // NOT Zeta (gen 1) which now sits at the old index 1.
+        let (next_ids, next_wins) = sort_wlr_snapshot(vec![
+            (1, mk_win("Zeta", "term")),
+            (2, mk_win("Beta", "editor")),
+        ]);
+        assert_eq!(next_ids, vec!["2", "1"]);
+
+        let sel_page = reconcile_wlr_selection(
+            PageId::Windows, Panel::Launcher, "", "All", &store, tday(),
+            1, &prev_wins, &prev_ids, &next_wins, &next_ids,
+        );
+        assert_eq!(sel_page, 0);
+        assert_eq!(next_ids[sel_page], "2", "Windows page selection must stay on Beta (gen 2)");
+
+        let sel_overview = reconcile_wlr_selection(
+            PageId::Root, Panel::Overview, "", "All", &store, tday(),
+            1, &prev_wins, &prev_ids, &next_wins, &next_ids,
+        );
+        assert_eq!(sel_overview, 0);
+        assert_eq!(next_ids[sel_overview], "2", "Overview selection must stay on Beta (gen 2)");
+
+        // Closing Alpha (gen 1) before Beta (gen 2) shifts Beta to idx 0.
+        let (after_close_ids, after_close_wins) = sort_wlr_snapshot(vec![
+            (2, mk_win("Beta", "editor")),
+        ]);
+        let sel_after_close = reconcile_wlr_selection(
+            PageId::Windows, Panel::Launcher, "", "All", &store, tday(),
+            1, &prev_wins, &prev_ids, &after_close_wins, &after_close_ids,
+        );
+        assert_eq!(sel_after_close, 0);
+        assert_eq!(after_close_ids[sel_after_close], "2");
     }
 }
