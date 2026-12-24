@@ -330,7 +330,10 @@ pub struct FolderIconChoice { pub icon: &'static str, pub label: &'static str,
 const fn c(icon: &'static str, label: &'static str, category: IconCategory)
     -> FolderIconChoice { FolderIconChoice { icon, label, category } }
 use IconCategory::*;
-/// Picker catalog: Hermes line icons only. One accent stroke,
+/// Picker catalog: plain Hermes line glyphs themselves, NO
+/// glyph-inside-folder container (Brayan 2026-12-24). Chosen
+/// glyph replaces folder row icon; default row = plain folder.
+/// One accent stroke,
 /// Lucide geometry (Hermes strata), NO color/rainbow variants
 /// (Brayan 2026-12-24). Every name ships at
 /// files-hermes/icons/<name>.svg, 24 viewBox stroke 2.
@@ -346,18 +349,17 @@ pub const FOLDER_ICON_CATALOG: &[FolderIconChoice] = &[
     c("matcha-place-favorites", "Favorites", Places),
     c("matcha-place-recent", "Recent", Places), c("matcha-place-cloud", "Cloud", Places),
     c("matcha-folder", "Folder", Folders),
-    c("matcha-folder-lines", "Folder lines", Folders),
-    c("matcha-folder-development", "Development", Work),
-    c("matcha-folder-terminal", "Terminal", Work),
-    c("matcha-folder-git", "Git", Work), c("matcha-folder-database", "Database", Work),
-    c("matcha-folder-design", "Design", Work), c("matcha-folder-notes", "Notes", Work),
-    c("matcha-folder-books", "Books", Work), c("matcha-folder-charts", "Charts", Work),
-    c("matcha-folder-important", "Important", Work),
-    c("matcha-folder-gis", "GIS", Work), c("matcha-folder-school", "School", Work),
-    c("matcha-folder-archive", "Archive", Work),
-    c("matcha-folder-images", "Images", Media), c("matcha-folder-audio", "Audio", Media),
-    c("matcha-folder-games", "Games", Media), c("matcha-folder-podcasts", "Podcasts", Media),
-    c("matcha-folder-slides", "Slides", Media), c("matcha-folder-text", "Text", Media),
+    c("matcha-icon-development", "Development", Work),
+    c("matcha-icon-terminal", "Terminal", Work),
+    c("matcha-icon-git", "Git", Work), c("matcha-icon-database", "Database", Work),
+    c("matcha-icon-design", "Design", Work), c("matcha-icon-notes", "Notes", Work),
+    c("matcha-icon-books", "Books", Work), c("matcha-icon-charts", "Charts", Work),
+    c("matcha-icon-important", "Important", Work),
+    c("matcha-icon-gis", "GIS", Work), c("matcha-icon-school", "School", Work),
+    c("matcha-icon-archive", "Archive", Work),
+    c("matcha-icon-images", "Images", Media), c("matcha-icon-audio", "Audio", Media),
+    c("matcha-icon-games", "Games", Media), c("matcha-icon-podcasts", "Podcasts", Media),
+    c("matcha-icon-slides", "Slides", Media), c("matcha-icon-text", "Text", Media),
 ];
 pub fn catalog_icon(name: &str) -> Option<&'static FolderIconChoice> {
     FOLDER_ICON_CATALOG.iter().find(|x| x.icon == name)
@@ -395,17 +397,37 @@ pub fn migrate_legacy_icon(name: &str) -> Option<&'static str> {
         | "matcha-folder-cyan" | "matcha-folder-magenta" | "matcha-folder-orange"
         | "matcha-folder-red" | "matcha-folder-grey" | "matcha-folder-graphite"
         | "matcha-folder-sand" | "matcha-folder-clay" => DEFAULT_FOLDER_ICON,
-        "folder-development" => "matcha-folder-development",
-        "folder-git" => "matcha-folder-git", "folder-database" => "matcha-folder-database",
-        "folder-design" => "matcha-folder-design", "folder-notes" => "matcha-folder-notes",
-        "folder-book" => "matcha-folder-books", "folder-chart" => "matcha-folder-charts",
-        "folder-important" => "matcha-folder-important",
-        "folder-image" => "matcha-folder-images", "folder-sound" => "matcha-folder-audio",
-        "folder-games" => "matcha-folder-games", "folder-podcast" => "matcha-folder-podcasts",
-        "folder-presentation" => "matcha-folder-slides",
-        "folder-text" => "matcha-folder-text",
+        "folder-development" => "matcha-icon-development",
+        "folder-git" => "matcha-icon-git", "folder-database" => "matcha-icon-database",
+        "folder-design" => "matcha-icon-design", "folder-notes" => "matcha-icon-notes",
+        "folder-book" => "matcha-icon-books", "folder-chart" => "matcha-icon-charts",
+        "folder-important" => "matcha-icon-important",
+        "folder-image" => "matcha-icon-images", "folder-sound" => "matcha-icon-audio",
+        "folder-games" => "matcha-icon-games", "folder-podcast" => "matcha-icon-podcasts",
+        "folder-presentation" => "matcha-icon-slides",
+        "folder-text" => "matcha-icon-text",
         "folder-favorites" => "matcha-place-favorites",
         "folder-recent" => "matcha-place-recent", "folder-cloud" => "matcha-place-cloud",
+        // Retired glyph-inside-folder picks -> plain glyph itself.
+        "matcha-folder-lines" => DEFAULT_FOLDER_ICON,
+        "matcha-folder-development" => "matcha-icon-development",
+        "matcha-folder-terminal" => "matcha-icon-terminal",
+        "matcha-folder-git" => "matcha-icon-git",
+        "matcha-folder-database" => "matcha-icon-database",
+        "matcha-folder-design" => "matcha-icon-design",
+        "matcha-folder-notes" => "matcha-icon-notes",
+        "matcha-folder-books" => "matcha-icon-books",
+        "matcha-folder-charts" => "matcha-icon-charts",
+        "matcha-folder-important" => "matcha-icon-important",
+        "matcha-folder-gis" => "matcha-icon-gis",
+        "matcha-folder-school" => "matcha-icon-school",
+        "matcha-folder-archive" => "matcha-icon-archive",
+        "matcha-folder-images" => "matcha-icon-images",
+        "matcha-folder-audio" => "matcha-icon-audio",
+        "matcha-folder-games" => "matcha-icon-games",
+        "matcha-folder-podcasts" => "matcha-icon-podcasts",
+        "matcha-folder-slides" => "matcha-icon-slides",
+        "matcha-folder-text" => "matcha-icon-text",
         _ => return catalog_icon(name).map(|x| x.icon),
     })
 }
@@ -550,15 +572,17 @@ mod tests {
         assert_eq!(f.icon_for("/home/bry/GIS", "GIS"), DEFAULT_FOLDER_ICON);
         assert!(FOLDER_ICON_CATALOG.iter().all(|x| x.icon.starts_with("matcha-")));
         assert_eq!(search_folder_icons("pic").len(), 1);
-        assert!(search_folder_icons("").len() >= 32);
+        assert!(search_folder_icons("").len() >= 31);
+        assert!(FOLDER_ICON_CATALOG.iter().all(|x| !x.icon.starts_with("matcha-folder-")));
     }
     #[test] fn folder_icon_picker_override_persist_reset() {
         let mut f = FolderIcons::default();
-        assert!(f.set("/home/bry/GIS", "matcha-folder-gis"));
+        assert!(f.set("/home/bry/GIS", "matcha-icon-gis"));
+        assert!(f.set("/home/bry/GIS", "matcha-folder-gis")); // legacy migrates to plain glyph
         assert!(!f.set("/home/bry/GIS", "not-a-real-icon"));
-        assert_eq!(f.icon_for("/home/bry/GIS", "GIS"), "matcha-folder-gis");
+        assert_eq!(f.icon_for("/home/bry/GIS", "GIS"), "matcha-icon-gis");
         let back = FolderIcons::parse(&f.serialize());
-        assert_eq!(back.icon_for("/home/bry/GIS", "GIS"), "matcha-folder-gis");
+        assert_eq!(back.icon_for("/home/bry/GIS", "GIS"), "matcha-icon-gis");
         // Stale/unknown config lines dropped, row never blanks.
         let stale = FolderIcons::parse("/x = nope\n/y = folder-blue\n"); // legacy migrates
         assert_eq!(stale.icon_for("/x", "X"), DEFAULT_FOLDER_ICON);

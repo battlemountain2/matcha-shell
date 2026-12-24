@@ -7,9 +7,10 @@ caps/joins, ONE theme accent stroke (fallback #8bc9eb in the
 bundled strata-*.svg, recolored live by assets::primary_icon),
 mono type, translucent dark surfaces. Place icons below reuse
 Hermes's own strata paths (Lucide, ISC, see LICENSE-LUCIDE.txt);
-folder variants are hand-authored in the same geometry: folder
-outline + one quiet glyph at 0.72 opacity, optically centered.
-No filled plates, no color palette, no Breeze.
+picker glyphs are plain line icons themselves (Brayan 2026-12-24:
+NO glyph-inside-folder container). Folder rows show plain folder
+line icon, or chosen glyph replacing it. No filled plates, no
+color palette, no Breeze.
 """
 import pathlib
 OUT = pathlib.Path(__file__).parent
@@ -42,10 +43,8 @@ PLACES = {
     "matcha-place-recent": CLOCK, "matcha-place-cloud": CLOUD,
 }
 
-# Glyphs on the 24 grid inside folder body: translate(7.2 10.4)
-# scale(0.4) -> 9.6 wide, center x=12, y 10.4..20, optically
-# centered in folder front. Stroke 3.2 scaled = 1.28 effective,
-# quieter than the 2 folder outline. Depth = hierarchy, not fill.
+# Picker glyphs: standalone plain line icons on full 24 grid,
+# stroke 2 like every Hermes icon. Never nested in a folder.
 GLYPHS = {
     "development": '<path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/>',
     "terminal": '<path d="m4 17 6-6-6-6"/><path d="M12 19h8"/>',
@@ -65,17 +64,10 @@ GLYPHS = {
     "slides": '<path d="M2 3h20"/><path d="M21 3v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3"/><path d="m9 21 3-3 3 3"/>',
 }
 
-def folder(glyph=None):
-    if glyph is None:
-        return FOLDER
-    return (FOLDER + f'<g transform="translate(7.2 10.4) scale(0.4)" '
-            f'stroke-width="3.2" opacity="0.72">{glyph}</g>')
-
 icons = dict(PLACES)
-icons["matcha-folder"] = folder()
-icons["matcha-folder-lines"] = folder('<path d="M4 5h16"/><path d="M4 13h10"/>')
+icons["matcha-folder"] = FOLDER  # plain default folder row icon
 for name, glyph in GLYPHS.items():
-    icons[f"matcha-folder-{name}"] = folder(glyph)
+    icons[f"matcha-icon-{name}"] = glyph  # replaces folder icon
 
 for old in OUT.glob("matcha-*.svg"):
     old.unlink()
