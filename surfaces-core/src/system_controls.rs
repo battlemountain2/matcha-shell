@@ -70,6 +70,10 @@ pub trait Runner: Send {
     fn run(&mut self, program: &str, args: &[&str]) -> Result<Output>;
     fn spawn_detached(&mut self, program: &str, args: &[&str]) -> Result<()>;
     fn which(&mut self, program: &str) -> bool;
+    /// Only the real system runner may fall back to reading real hardware
+    /// state from sysfs (`crate::probe`); injected test runners must stay
+    /// hermetic so tests never observe the host machine.
+    fn reads_real_hardware(&self) -> bool { false }
 }
 
 struct SystemRunner;
@@ -140,6 +144,7 @@ fn wait_timeout_with(mut child: Child, program: &str, timeout: Duration) -> Resu
 }
 
 impl Runner for SystemRunner {
+    fn reads_real_hardware(&self) -> bool { true }
     fn run(&mut self, program: &str, args: &[&str]) -> Result<Output> {
         if !env_is_live() {
             return Err(ControlError::Unavailable(
@@ -406,19 +411,32 @@ impl Controls {
         }
     }
 
+    fn probe_brightness(&self) -> Result<f32> {
+        if !self.runner.reads_real_hardware() {
+            return Err(ControlError::Unavailable("no backlight".into()));
+        }
+        crate::probe::brightness()
+            .ok_or_else(|| ControlError::Unavailable("no backlight".into()))
+    }
+    fn probe_wifi(&self) -> Result<bool> {
+        if !self.runner.reads_real_hardware() {
+            return Err(ControlError::Unavailable("no wireless".into()));
+        }
+        crate::probe::wifi_rfkill()
+            .ok_or_else(|| ControlError::Unavailable("no wireless".into()))
+    }
+
     // ------------------------------------------------------------ display
     pub fn brightness(&mut self) -> Result<f32> {
         if !self.live {
-            return crate::probe::brightness()
-                .ok_or_else(|| ControlError::Unavailable("no backlight".into()));
+            return self.probe_brightness();
         }
         match self.run_ok("brightnessctl", &["-c", "backlight", "-m", "info"]) {
             Ok(out) if parse_backlight_device(&out.stdout).is_some() => {
                 parse_brightnessctl_percent(&out.stdout)
             }
             // Read-only sysfs probe still works without brightnessctl (backlight class only).
-            _ => crate::probe::brightness()
-                .ok_or_else(|| ControlError::Unavailable("no backlight".into())),
+            _ => self.probe_brightness(),
         }
     }
     pub fn set_brightness(&mut self, v: f32) -> Result<Outcome> {
@@ -480,15 +498,13 @@ impl Controls {
     // ------------------------------------------------------------- radios
     pub fn wifi(&mut self) -> Result<bool> {
         if !self.live {
-            return crate::probe::wifi_rfkill()
-                .ok_or_else(|| ControlError::Unavailable("no wireless".into()));
+            return self.probe_wifi();
         }
         match self.run_ok("nmcli", &["radio", "wifi"]) {
             Ok(out) => parse_nmcli_radio(&out.stdout),
             Err(_) => match self.run_ok("rfkill", &["list", "wlan"]) {
                 Ok(out) => parse_rfkill_wlan_unblocked(&out.stdout),
-                Err(_) => crate::probe::wifi_rfkill()
-                    .ok_or_else(|| ControlError::Unavailable("no wireless".into())),
+                Err(_) => self.probe_wifi(),
             },
         }
     }
