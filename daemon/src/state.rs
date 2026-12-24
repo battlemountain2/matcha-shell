@@ -421,53 +421,31 @@ impl State {
                                 false,
                                 RadioState { wifi: rw, bluetooth: rb },
                             );
-                            if let Some(msg) = rep.error {
-                                let any_applied = matches!(rep.wifi, RadioOp::Applied(_))
-                                    || matches!(rep.bluetooth, RadioOp::Applied(_));
-                                let any_failed = matches!(rep.wifi, RadioOp::Failed(_))
-                                    || matches!(rep.bluetooth, RadioOp::Failed(_));
-                                if any_failed && !any_applied {
-                                    // Total setter failure: stay in airplane and
-                                    // preserve remembered states for retry.
-                                    if let Ok(w) = self.controls.wifi() {
-                                        self.cc.wifi = w;
-                                        self.known.wifi = true;
-                                    } else {
-                                        self.known.wifi = false;
-                                    }
-                                    if let Ok(b) = self.controls.bluetooth() {
-                                        self.cc.bluetooth = b;
-                                        self.known.bluetooth = true;
-                                    } else {
-                                        self.known.bluetooth = false;
-                                    }
-                                } else {
-                                    // Partial apply or skipped unknown radios: exit
-                                    // airplane so known-on radios are never masked,
-                                    // clear remembered state, and reconcile.
+                            if let Some(ref msg) = rep.error {
+                                let rec = self.controls.reconcile_airplane_exit(&rep);
+                                if !rec.stay_in_airplane {
                                     self.cc.airplane = false;
                                     self.cc.set_remembered_radios(None, None);
-                                    if let RadioOp::Applied(w) = rep.wifi {
-                                        self.cc.wifi = w;
-                                        self.known.wifi = true;
-                                    } else if let Ok(w) = self.controls.wifi() {
-                                        self.cc.wifi = w;
-                                        self.known.wifi = true;
-                                    } else {
-                                        self.known.wifi = false;
-                                    }
-                                    if let RadioOp::Applied(b) = rep.bluetooth {
-                                        self.cc.bluetooth = b;
-                                        self.known.bluetooth = true;
-                                    } else if let Ok(b) = self.controls.bluetooth() {
-                                        self.cc.bluetooth = b;
-                                        self.known.bluetooth = true;
-                                    } else {
-                                        self.known.bluetooth = false;
-                                    }
+                                }
+                                if let Some(w) = rec.wifi {
+                                    self.cc.wifi = w;
+                                    self.known.wifi = true;
+                                } else {
+                                    self.known.wifi = false;
+                                }
+                                if let Some(b) = rec.bluetooth {
+                                    self.cc.bluetooth = b;
+                                    self.known.bluetooth = true;
+                                } else {
+                                    self.known.bluetooth = false;
                                 }
                                 self.bump();
-                                return Err(("E_CONTROL", format!("failed: {msg}")));
+                                let detail = if rec.readback_confirmed_on {
+                                    format!("failed: {msg}; readback confirmed active radio(s), exited airplane")
+                                } else {
+                                    format!("failed: {msg}")
+                                };
+                                return Err(("E_CONTROL", detail));
                             }
                             executed = rep.outcome.executed;
                             self.cc.set_airplane_state(false, rep.radios.wifi, rep.radios.bluetooth);

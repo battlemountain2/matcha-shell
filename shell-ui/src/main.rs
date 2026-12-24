@@ -1304,35 +1304,28 @@ impl App {
                                     bluetooth: rb,
                                 },
                             );
-                            let any_applied = matches!(rep.wifi, surfaces_core::system_controls::RadioOp::Applied(_))
-                                || matches!(rep.bluetooth, surfaces_core::system_controls::RadioOp::Applied(_));
-                            let any_failed = matches!(rep.wifi, surfaces_core::system_controls::RadioOp::Failed(_))
-                                || matches!(rep.bluetooth, surfaces_core::system_controls::RadioOp::Failed(_));
                             if rep.error.is_none() {
                                 self.cc.set_airplane_state(
                                     false,
                                     rep.radios.wifi,
                                     rep.radios.bluetooth,
                                 );
-                            } else if any_failed && !any_applied {
-                                if let Some(e) = rep.error {
-                                    eprintln!("matcha-shell-ui: airplane exit failed: {e}");
-                                }
                             } else {
-                                self.cc.airplane = false;
-                                self.cc.set_remembered_radios(None, None);
-                                if let surfaces_core::system_controls::RadioOp::Applied(w) = rep.wifi {
-                                    self.cc.wifi = w;
-                                } else if let Ok(w) = controls.wifi() {
-                                    self.cc.wifi = w;
+                                let rec = controls.reconcile_airplane_exit(&rep);
+                                if !rec.stay_in_airplane {
+                                    self.cc.airplane = false;
+                                    self.cc.set_remembered_radios(None, None);
                                 }
-                                if let surfaces_core::system_controls::RadioOp::Applied(b) = rep.bluetooth {
-                                    self.cc.bluetooth = b;
-                                } else if let Ok(b) = controls.bluetooth() {
-                                    self.cc.bluetooth = b;
-                                }
+                                if let Some(w) = rec.wifi { self.cc.wifi = w; }
+                                if let Some(b) = rec.bluetooth { self.cc.bluetooth = b; }
                                 if let Some(e) = rep.error {
-                                    eprintln!("matcha-shell-ui: airplane exit incomplete: {e}");
+                                    if rec.readback_confirmed_on {
+                                        eprintln!("matcha-shell-ui: airplane exit failed but readback confirmed active radio(s); exited airplane: {e}");
+                                    } else if rec.stay_in_airplane {
+                                        eprintln!("matcha-shell-ui: airplane exit failed: {e}");
+                                    } else {
+                                        eprintln!("matcha-shell-ui: airplane exit incomplete: {e}");
+                                    }
                                 }
                             }
                         }

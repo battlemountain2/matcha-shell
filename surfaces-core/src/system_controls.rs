@@ -291,6 +291,20 @@ pub struct AirplaneReport {
     pub error: Option<String>,
 }
 
+/// Reconciled state after a failed airplane exit transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AirplaneExitReconcile {
+    /// True when airplane mode must remain on (total setter failure and no
+    /// radio readback confirmed on); false when airplane mode must be exited.
+    pub stay_in_airplane: bool,
+    /// Fresh/applied Wi-Fi state (`None` if unknown/readback failed).
+    pub wifi: Option<bool>,
+    /// Fresh/applied Bluetooth state (`None` if unknown/readback failed).
+    pub bluetooth: Option<bool>,
+    /// True when a total setter failure read back at least one active radio.
+    pub readback_confirmed_on: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AirplaneOutcome {
     pub outcome: Outcome,
@@ -678,6 +692,33 @@ impl Controls {
                 warnings: Vec::new(),
                 error,
             }
+        }
+    }
+    /// Reconcile a failed airplane exit report against actual radio readback.
+    /// Keeps airplane mode (and remembered states) only on total setter failure
+    /// when readback confirms radios are still off or unknown.
+    pub fn reconcile_airplane_exit(&mut self, rep: &AirplaneReport) -> AirplaneExitReconcile {
+        let any_applied = matches!(rep.wifi, RadioOp::Applied(_))
+            || matches!(rep.bluetooth, RadioOp::Applied(_));
+        let any_failed = matches!(rep.wifi, RadioOp::Failed(_))
+            || matches!(rep.bluetooth, RadioOp::Failed(_));
+        let wifi = match rep.wifi {
+            RadioOp::Applied(w) => Some(w),
+            _ => self.wifi().ok(),
+        };
+        let bluetooth = match rep.bluetooth {
+            RadioOp::Applied(b) => Some(b),
+            _ => self.bluetooth().ok(),
+        };
+        let readback_confirmed_on = any_failed
+            && !any_applied
+            && (wifi == Some(true) || bluetooth == Some(true));
+        let stay_in_airplane = any_failed && !any_applied && !readback_confirmed_on;
+        AirplaneExitReconcile {
+            stay_in_airplane,
+            wifi,
+            bluetooth,
+            readback_confirmed_on,
         }
     }
     pub fn transition_airplane(
@@ -1291,6 +1332,84 @@ mod tests {
         ).unwrap_err();
         assert!(err.to_string().contains("wifi") && err.to_string().contains("bluetooth"), "{err}");
         assert!(mock.calls().is_empty(), "must not run setters for unknown radios: {:?}", mock.calls());
+    }
+
+    #[test]
+    fn airplane_exit_reconcile_handles_readback_on_vs_off_vs_unknown() {
+        // Total exit failure with readback confirming wifi on -> leave airplane.
+        let mock = MockRunner::new()
+            .on_fail("nmcli radio wifi on", "denied")
+            .on_fail("rfkill unblock wlan", "denied")
+            .on_fail("bluetoothctl power on", "denied")
+            .on_fail("rfkill unblock bluetooth", "denied")
+            .on("nmcli radio wifi", "enabled\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: no\n");
+        let mut c = live(mock);
+        let rep = c.apply_airplane(false, RadioState { wifi: Some(true), bluetooth: Some(true) });
+        assert!(rep.error.is_some());
+        let rec = c.reconcile_airplane_exit(&rep);
+        assert_eq!(rec, AirplaneExitReconcile {
+            stay_in_airplane: false,
+            wifi: Some(true),
+            bluetooth: Some(false),
+            readback_confirmed_on: true,
+        });
+
+        // Total exit failure with readback confirming both off -> stay in airplane.
+        let mock = MockRunner::new()
+            .on_fail("nmcli radio wifi on", "denied")
+            .on_fail("rfkill unblock wlan", "denied")
+            .on_fail("bluetoothctl power on", "denied")
+            .on_fail("rfkill unblock bluetooth", "denied")
+            .on("nmcli radio wifi", "disabled\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: no\n");
+        let mut c = live(mock);
+        let rep = c.apply_airplane(false, RadioState { wifi: Some(true), bluetooth: Some(true) });
+        let rec = c.reconcile_airplane_exit(&rep);
+        assert_eq!(rec, AirplaneExitReconcile {
+            stay_in_airplane: true,
+            wifi: Some(false),
+            bluetooth: Some(false),
+            readback_confirmed_on: false,
+        });
+
+        // Total exit failure with unknown readback -> stay in airplane with None states.
+        let mock = MockRunner::new()
+            .on_fail("nmcli radio wifi on", "denied")
+            .on_fail("rfkill unblock wlan", "denied")
+            .on_fail("bluetoothctl power on", "denied")
+            .on_fail("rfkill unblock bluetooth", "denied")
+            .on_fail("nmcli radio wifi", "nm down")
+            .on_fail("rfkill list wlan", "no rfkill")
+            .on_fail("bluetoothctl show", "no controller");
+        let mut c = live(mock);
+        let rep = c.apply_airplane(false, RadioState { wifi: Some(true), bluetooth: Some(true) });
+        let rec = c.reconcile_airplane_exit(&rep);
+        assert_eq!(rec, AirplaneExitReconcile {
+            stay_in_airplane: true,
+            wifi: None,
+            bluetooth: None,
+            readback_confirmed_on: false,
+        });
+
+        // Single-side readback on + other side unknown -> still leave airplane.
+        let mock = MockRunner::new()
+            .on_fail("nmcli radio wifi on", "denied")
+            .on_fail("rfkill unblock wlan", "denied")
+            .on_fail("bluetoothctl power on", "denied")
+            .on_fail("rfkill unblock bluetooth", "denied")
+            .on_fail("nmcli radio wifi", "nm down")
+            .on_fail("rfkill list wlan", "no rfkill")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: yes\n");
+        let mut c = live(mock);
+        let rep = c.apply_airplane(false, RadioState { wifi: Some(true), bluetooth: Some(true) });
+        let rec = c.reconcile_airplane_exit(&rep);
+        assert_eq!(rec, AirplaneExitReconcile {
+            stay_in_airplane: false,
+            wifi: None,
+            bluetooth: Some(true),
+            readback_confirmed_on: true,
+        });
     }
 
     #[test]

@@ -732,7 +732,8 @@ mod tests {
         assert!(st.iter().any(|x| x == "tile_wifi=0"), "{st:?}");
         assert!(st.iter().any(|x| x == "tile_bluetooth=1"), "{st:?}");
 
-        // M4: total exit failure stays in airplane and preserves remembered radios.
+        // M4: total exit failure with readback confirming radios still on MUST
+        // leave airplane mode and expose actual active radio state (never mask it).
         let mock = MockRunner::new()
             .on("nmcli radio wifi", "enabled\n")
             .on("bluetoothctl show", "Controller AA\n\tPowered: yes\n")
@@ -746,8 +747,92 @@ mod tests {
                    ["tile=airplane", "state=on", "executed=true"]);
         let reply = send(&mut s, "control-center tile airplane off");
         assert_eq!(&reply[2..4], ["err", "E_CONTROL"], "{reply:?}");
+        assert!(reply[4].contains("active radio"), "{reply:?}");
+        let st = send(&mut s, "status");
+        assert!(st.iter().any(|x| x == "tile_airplane=0"), "{st:?}");
+        assert!(st.iter().any(|x| x == "tile_wifi=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "tile_bluetooth=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "wifi_known=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "bluetooth_known=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "airplane_wifi_before=unknown"), "{st:?}");
+        assert!(st.iter().any(|x| x == "airplane_bluetooth_before=unknown"), "{st:?}");
+
+        // M4: total exit failure with only one radio confirmed on still exits
+        // airplane and exposes actual state for both radios.
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "enabled\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: yes\n")
+            .on_fail("nmcli radio wifi on", "denied")
+            .on_fail("rfkill unblock wlan", "denied")
+            .on_fail("bluetoothctl power on", "denied")
+            .on_fail("rfkill unblock bluetooth", "denied");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock.clone()), true));
+        assert_eq!(&send(&mut s, "control-center tile airplane on")[3..],
+                   ["tile=airplane", "state=on", "executed=true"]);
+        // Flip bluetooth readback to off while wifi remains on during exit failure.
+        mock.clone().on("bluetoothctl show", "Controller AA\n\tPowered: no\n");
+        let reply = send(&mut s, "control-center tile airplane off");
+        assert_eq!(&reply[2..4], ["err", "E_CONTROL"], "{reply:?}");
+        let st = send(&mut s, "status");
+        assert!(st.iter().any(|x| x == "tile_airplane=0"), "{st:?}");
+        assert!(st.iter().any(|x| x == "tile_wifi=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "tile_bluetooth=0"), "{st:?}");
+        assert!(st.iter().any(|x| x == "wifi_known=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "bluetooth_known=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "airplane_wifi_before=unknown"), "{st:?}");
+        assert!(st.iter().any(|x| x == "airplane_bluetooth_before=unknown"), "{st:?}");
+
+        // M4: total exit failure with readback confirming radios still off stays
+        // in airplane and preserves remembered radios for retry.
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "enabled\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: yes\n")
+            .on_fail("nmcli radio wifi on", "denied")
+            .on_fail("rfkill unblock wlan", "denied")
+            .on_fail("bluetoothctl power on", "denied")
+            .on_fail("rfkill unblock bluetooth", "denied");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock.clone()), true));
+        assert_eq!(&send(&mut s, "control-center tile airplane on")[3..],
+                   ["tile=airplane", "state=on", "executed=true"]);
+        mock.clone()
+            .on("nmcli radio wifi", "disabled\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: no\n");
+        let reply = send(&mut s, "control-center tile airplane off");
+        assert_eq!(&reply[2..4], ["err", "E_CONTROL"], "{reply:?}");
         let st = send(&mut s, "status");
         assert!(st.iter().any(|x| x == "tile_airplane=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "tile_wifi=0"), "{st:?}");
+        assert!(st.iter().any(|x| x == "tile_bluetooth=0"), "{st:?}");
+        assert!(st.iter().any(|x| x == "wifi_known=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "bluetooth_known=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "airplane_wifi_before=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "airplane_bluetooth_before=1"), "{st:?}");
+
+        // M4: total exit failure with unknown readback stays in airplane, preserves
+        // remembered radios, and reports known=0 honestly.
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "enabled\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: yes\n")
+            .on_fail("nmcli radio wifi on", "denied")
+            .on_fail("rfkill unblock wlan", "denied")
+            .on_fail("bluetoothctl power on", "denied")
+            .on_fail("rfkill unblock bluetooth", "denied");
+        let mut s = State::default()
+            .with_controls(Controls::with_runner(Box::new(mock.clone()), true));
+        assert_eq!(&send(&mut s, "control-center tile airplane on")[3..],
+                   ["tile=airplane", "state=on", "executed=true"]);
+        mock.clone()
+            .on_fail("nmcli radio wifi", "nm down")
+            .on_fail("rfkill list wlan", "no rfkill")
+            .on_fail("bluetoothctl show", "no controller");
+        let reply = send(&mut s, "control-center tile airplane off");
+        assert_eq!(&reply[2..4], ["err", "E_CONTROL"], "{reply:?}");
+        let st = send(&mut s, "status");
+        assert!(st.iter().any(|x| x == "tile_airplane=1"), "{st:?}");
+        assert!(st.iter().any(|x| x == "wifi_known=0"), "{st:?}");
+        assert!(st.iter().any(|x| x == "bluetooth_known=0"), "{st:?}");
         assert!(st.iter().any(|x| x == "airplane_wifi_before=1"), "{st:?}");
         assert!(st.iter().any(|x| x == "airplane_bluetooth_before=1"), "{st:?}");
 
