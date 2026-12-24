@@ -1,0 +1,9 @@
+[package]
+name = "matcha-launcher-extras"
+version = "0.1.0"
+edition = "2021"
+description = "Matcha Shell launcher extras: app grid, calculator/translate rows, Mod+K actions. Std-only model, no rendering."
+
+[lib]
+name = "matcha_launcher_extras"
+path = "src/lib.rs"
