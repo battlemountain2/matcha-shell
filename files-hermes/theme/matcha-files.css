@@ -1,0 +1,270 @@
+/* Matcha Files reskin overlay for Hermes (GTK4).
+ *
+ * Load order in Hermes (see PATCH_PLAN.md):
+ *   1. tokens_css() output  (@theme_* from matcha-dark.toml)
+ *   2. theme/matcha-tokens.css  (@matcha_* from tokens/matcha-tokens.json)
+ *   3. src/style.css        (Hermes base)
+ *   4. THIS FILE            (overlay; wins on equal specificity)
+ *
+ * Glass contract:
+ *   - Default (no class) and .matcha-solid: everything opaque. Safe state.
+ *   - .matcha-glass is added ONLY after Umbriel confirms blur regions
+ *     (ext-background-effect-v1) for sidebar+header. Alpha without blur
+ *     is the failure mode; never add the class on hope.
+ *   - Sidebar tint 0.62, header/tab-strip 0.88, file list ALWAYS opaque.
+ *   - Blur (52px) and saturation are compositor work; GTK cannot do them.
+ *   - Opacity toggle / game mode / reduce-transparency => remove
+ *     .matcha-glass, add .matcha-solid, no restart.
+ */
+
+/* ---------- base type: Geist UI, Maple Mono numbers/paths ---------- */
+window {
+  font-family: "Geist", "Noto Sans", sans-serif;
+  font-size: 13px;
+  color: @matcha_text;
+}
+.monospace, .preview-text, .preview-text text,
+.search-filter-shortcut, .grid-thumbnail-value,
+.matcha-numeric, .matcha-path {
+  font-family: "Maple Mono", "Maple Mono Normal", monospace;
+  font-feature-settings: "tnum" 1;
+}
+
+/* ---------- solid default (also .matcha-solid) ---------- */
+window, window.matcha-solid {
+  background: @matcha_bg;
+}
+headerbar, .tab-strip, .tab-strip-content {
+  background: @matcha_header_tint;
+  border-bottom: 1px solid alpha(@matcha_border, 0.55);
+  box-shadow: none;
+}
+.sidebar, .sidebar-scroll, .sidebar-scroll viewport {
+  background: @matcha_sidebar_tint;
+}
+.sidebar {
+  border-right: 1px solid alpha(@matcha_border, 0.55);
+  padding: 10px 8px;
+}
+
+/* ---------- glass (blur confirmed only) ---------- */
+window.matcha-glass {
+  background: transparent;
+}
+window.matcha-glass headerbar,
+window.matcha-glass .tab-strip,
+window.matcha-glass .tab-strip-content {
+  background: alpha(@matcha_header_tint, 0.88);
+}
+window.matcha-glass .sidebar,
+window.matcha-glass .sidebar-scroll,
+window.matcha-glass .sidebar-scroll viewport {
+  background: alpha(@matcha_sidebar_tint, 0.62);
+}
+/* status bar follows header recipe */
+window.matcha-glass .status-bar { background: alpha(@matcha_header_tint, 0.88); }
+.status-bar { background: @matcha_header_tint; }
+
+/* ---------- content is opaque in BOTH states, no exceptions ---------- */
+.mode-explorer, .mode-explorer viewport, .mode-explorer listview,
+.mode-grid-columns, .mode-grid-columns viewport, .mode-grid-columns gridview,
+.directory-column, .directory-column listview,
+.grid-pane, .preview-pane {
+  background: @matcha_bg;
+  color: @matcha_text;
+}
+.preview-pane { border-left: 1px solid alpha(@matcha_border, 0.55); }
+
+/* ---------- traffic lights (integrator: decoration layout
+   "close,minimize,maximize:" so they sit top-left) ---------- */
+headerbar windowcontrols button {
+  min-width: 12px; min-height: 12px;
+  padding: 0; margin: 0 4px;
+  border-radius: 999px; border: none; box-shadow: none;
+  color: transparent; /* glyph shows on hover via opacity below */
+}
+headerbar windowcontrols button.close    { background: @matcha_traffic_close; }
+headerbar windowcontrols button.minimize { background: @matcha_traffic_minimize; }
+headerbar windowcontrols button.maximize { background: @matcha_traffic_maximize; }
+headerbar windowcontrols button:hover { color: alpha(black, 0.55); }
+window:backdrop headerbar windowcontrols button {
+  background: alpha(@matcha_dim_text, 0.45);
+}
+
+/* ---------- sidebar rows: quiet, glass pill selection ---------- */
+.sidebar-heading {
+  color: @matcha_dim_text;
+  font-size: 11px; font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 12px 10px 4px;
+}
+.sidebar-row {
+  min-height: 32px;
+  padding: 3px 10px;
+  border-radius: 8px;
+  color: @matcha_text;
+  background: transparent;
+}
+.sidebar-row:hover { background: alpha(white, 0.07); }
+.sidebar-row.active, .sidebar-row.active:hover {
+  background: alpha(white, 0.13);
+  box-shadow: inset 0 0 0 1px alpha(white, 0.10);
+  color: @matcha_text;
+}
+.sidebar-row image { color: @matcha_dim_text; }
+.sidebar-row.active image { color: @matcha_text; }
+.sidebar-separator { background: alpha(@matcha_border, 0.35); margin: 8px 6px; }
+
+/* ---------- drop verbs: the highlight IS the label's partner.
+   Pin = edge/insertion line. Move = full-row fill. Tag = dot pulse row.
+   Invalid = no highlight at all (target refuses the drop). ---------- */
+.sidebar-pin-insertion-zone { min-height: 10px; border-radius: 3px; background: transparent; }
+.sidebar-pin-insertion-zone:drop(active),
+.sidebar-row.drop-pin-before:drop(active) {
+  background: alpha(@matcha_accent, 0.85);
+  outline: none;
+}
+.sidebar-pin-drop-zone {
+  color: @matcha_dim_text;
+  background: alpha(white, 0.04);
+  border: 1px dashed alpha(@matcha_border, 0.7);
+  border-radius: 8px;
+  padding: 10px; margin: 4px 2px;
+  font-size: 12px;
+}
+.sidebar-pin-drop-zone:drop(active) {
+  color: @matcha_text;
+  background: alpha(@matcha_accent, 0.22);
+  border-color: @matcha_accent;
+}
+.sidebar-row.drop-move:drop(active),
+.directory-column row.drop-move:drop(active) {
+  background: alpha(@matcha_accent, 0.30);
+  outline: 1.5px solid @matcha_accent;
+  outline-offset: -1.5px;
+}
+.sidebar-row.drop-tag:drop(active) {
+  background: alpha(white, 0.10);
+  outline: 1px dashed alpha(@matcha_accent, 0.8);
+  outline-offset: -1px;
+}
+.sidebar-row.reorderable.dragging { opacity: 0.45; }
+.drag-ghost-label {
+  background: alpha(@matcha_surface, 0.92);
+  color: @matcha_text;
+  border: 1px solid alpha(white, 0.14);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px; font-weight: 500;
+}
+
+/* ---------- view segmented control: Details | Gallery | Columns ---------- */
+.matcha-view-seg {
+  background: alpha(black, 0.32);
+  border: 1px solid alpha(white, 0.09);
+  border-radius: 9px;
+  padding: 3px;
+}
+.matcha-view-seg button {
+  background: transparent; border: none; box-shadow: none;
+  border-radius: 6px;
+  padding: 4px 13px;
+  color: @matcha_dim_text;
+  font-size: 12.5px; font-weight: 500;
+}
+.matcha-view-seg button:checked {
+  background: alpha(white, 0.16);
+  color: @matcha_text;
+}
+
+/* ---------- list/gallery rows ---------- */
+.mode-explorer listview row,
+.mode-grid-columns gridview child,
+.directory-column listview row {
+  border-radius: 8px;
+  color: @matcha_text;
+}
+.mode-explorer listview row:hover,
+.directory-column listview row:hover { background: alpha(white, 0.05); }
+.mode-explorer listview row:selected,
+.mode-grid-columns gridview child:selected,
+.directory-column listview row:selected {
+  background: alpha(@matcha_selection, 0.85);
+  color: @matcha_text;
+}
+button:focus-visible, entry:focus-visible, row:focus-visible,
+.sidebar-row:focus-visible {
+  outline: 2px solid @matcha_accent;
+  outline-offset: -2px;
+}
+
+/* ---------- tags: dot + text chip, max 3 + "+N" (model enforces) ---------- */
+.tag-chip {
+  background: alpha(white, 0.08);
+  border: 1px solid alpha(white, 0.07);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11.5px;
+  color: @matcha_text;
+}
+.tag-chip .tag-dot { min-width: 7px; min-height: 7px; border-radius: 999px; }
+.tag-dot-sage  { background: @matcha_tag_sage; }
+.tag-dot-clay  { background: @matcha_tag_clay; }
+.tag-dot-sand  { background: @matcha_tag_sand; }
+.tag-dot-slate { background: @matcha_tag_slate; }
+.tag-dot-rose  { background: @matcha_tag_rose; }
+.tag-dot-stone { background: @matcha_tag_stone; }
+.tag-chip.active-filter {
+  background: alpha(@matcha_accent, 0.28);
+  border-color: alpha(@matcha_accent, 0.65);
+}
+.tag-chip-overflow { color: @matcha_dim_text; }
+
+/* ---------- folder color variants (symbolic fallback tint;
+   Breeze full-color assets folder-<variant> need no CSS) ---------- */
+.folder-matcha image { color: @matcha_folder_matcha; }
+.folder-sage   image { color: @matcha_folder_sage; }
+.folder-clay   image { color: @matcha_folder_clay; }
+.folder-sand   image { color: @matcha_folder_sand; }
+.folder-slate  image { color: @matcha_folder_slate; }
+.folder-rose   image { color: @matcha_folder_rose; }
+.folder-stone  image { color: @matcha_folder_stone; }
+
+/* ---------- Quick Look: one Open, two quiet secondaries ---------- */
+.quicklook-panel {
+  background: alpha(@matcha_surface, 0.94);
+  border: 1px solid alpha(white, 0.13);
+  border-radius: 16px;
+  box-shadow: 0 24px 60px alpha(black, 0.55);
+  padding: 20px;
+}
+window.matcha-solid .quicklook-panel { background: @matcha_surface; }
+.quicklook-open {
+  background: @matcha_accent_strong;
+  color: white;
+  border: none; border-radius: 9px;
+  padding: 8px 26px;
+  font-weight: 600;
+}
+.quicklook-open:hover { background: @matcha_accent; }
+.quicklook-secondary {
+  background: transparent; border: none; box-shadow: none;
+  color: @matcha_dim_text;
+  padding: 8px 10px;
+  font-size: 12.5px;
+}
+.quicklook-secondary:hover { color: @matcha_text; background: alpha(white, 0.07); }
+
+/* ---------- undo toast (every sidebar drop verb gets one) ---------- */
+.undo-toast {
+  background: alpha(@matcha_surface, 0.95);
+  border: 1px solid alpha(white, 0.13);
+  border-radius: 12px;
+  padding: 10px 14px;
+  color: @matcha_text;
+  box-shadow: 0 16px 40px alpha(black, 0.5);
+}
+.undo-toast button {
+  background: transparent; border: none; box-shadow: none;
+  color: @matcha_accent; font-weight: 600;
+}

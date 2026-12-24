@@ -1,0 +1,27 @@
+/* GENERATED from tokens/matcha-tokens.json by tools/generate_tokens.py. Do not edit. */
+:root {
+  --matcha-accent: #8fb573;
+  --matcha-accent-strong: #5d8a5a;
+  --matcha-bg: #202228;
+  --matcha-border: #454954;
+  --matcha-danger: #e5484d;
+  --matcha-dim-text: #a49f95;
+  --matcha-header-tint: #26282e;
+  --matcha-highlight: #3a3e47;
+  --matcha-info: #7aa2c9;
+  --matcha-muted: #33363f;
+  --matcha-selection: #44503c;
+  --matcha-sidebar-tint: #22252b;
+  --matcha-success: #7fb069;
+  --matcha-surface: #26282f;
+  --matcha-text: #f2efe9;
+  --matcha-traffic-close: #e0655f;
+  --matcha-traffic-maximize: #6fae6a;
+  --matcha-traffic-minimize: #e0b45c;
+  --matcha-warning: #e0a458;
+  --matcha-sidebar-alpha: 0.62;
+  --matcha-header-alpha: 0.88;
+  --matcha-blur: 52px;
+  --matcha-font-ui: "Geist", "Noto Sans", sans-serif;
+  --matcha-font-mono: "Maple Mono", "Maple Mono Normal", monospace;
+}

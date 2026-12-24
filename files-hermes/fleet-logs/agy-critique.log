@@ -1,0 +1,29 @@
+*(Read-only review; no Hermes source files exist in `/home/hatch/workspace/swarm2-hermes`, so this critiques the design contract and GTK4/Wayland mechanics directly.)*
+
+### 1. Pin-vs-move ambiguity traps
+- **Overshoot loses to Fitts's law:** a 4–8px insertion gap between 32–40px sidebar rows guarantees accidental moves. Someone aiming to pin overshoots onto `Pictures` and silently moves a folder or gigabytes of files.
+- **Folder-in-folder self-destruct:** dragging pinned `Pictures` slightly off-center while reordering it hits pinned `Documents` and **moves `Pictures` inside `Documents`**. That needs an explicit rule (e.g., internal pinned-row drags only reorder, never nest/move).
+- **Checkerboard Favorites:** `folder = MOVE`, `gap = PIN`, `file row = invalid` inside one section feels arbitrary. Finder keeps Favorites mostly folder-only and resolves ambiguity with hard visual separation: **full-row highlight + "Move to X"** vs **blue edge-gap line (~top/bottom 25% of row or dedicated bottom zone) + "Pin"**. Explorer additionally swaps tooltips/glyphs and treats **cross-volume drags as COPY**, not move—your spec leaves cross-mount moves undefined (silent copy+delete = slow, partial-failure risk).
+- **Missing edge cases:** pinning an already-pinned item (dedupe/pulse existing?), dropping a folder onto itself or a descendant, and dragging 50 selected items onto Favorites (needs a "Pin 50" / "Move 50" / "Tag 50" badge + guardrail).
+
+### 2. GTK4 drag-and-drop pitfalls
+- **Never accept `MOVE` for pin/tag:** in GTK4, `DragAction::MOVE` tells the **source** (`drag-end` with `delete=true`) to **delete the original**. If a pin or tag drop ever negotiates `MOVE`, you risk data loss. Use `LINK` (or a private internal target with no source deletion), never `MOVE`.
+- **`DropTarget` cannot cleanly multiplex 4 verbs + `Ctrl` override:** `GtkDropTarget` derives the action from `source_actions ∩ target_actions` plus modifiers—not arbitrary per-pixel semantics. You need `GtkDropTargetAsync` (explicitly calling `gdk_drop_status()`) to switch reliably between `MOVE`/`COPY`/`LINK` as the pointer crosses row center vs gap vs tag.
+- **Separate MIME/GTypes:** don't mix internal reorder with `text/uri-list` / `gdk::FileList` on one loosely ordered target, or reordering a pinned row can invoke file-transfer handlers.
+- **External drag mismatch & recycling bugs:** apps like Firefox often advertise only `COPY` (never `MOVE`), so handle degraded drops gracefully. On `GtkListView`, recycled rows keep stale drop-highlight CSS classes unless cleared in `unbind`/`leave`. Verify `Shift` / `Ctrl+Shift` don't emit unexpected symlinks (`LINK`). Add spring/autoscroll handling explicitly—GTK4 won't do it for you.
+
+### 3. Glass alpha without blur
+- **0.62 without blur is illegible, not glass:** over busy windows or mixed light/dark content, text contrast craters well below 4.5:1.
+- **"Unproven for GTK toplevels" means ship solid by default:** Wayland CSD shadow margins frequently cause compositors to blur the transparent shadow box, lag on resize, or drop blur on nested/non-Umbriel sessions. Flip the logic: **solid default, blur opt-in only after a confirmed compositor capability ack** (e.g., `ext-background-effect-v1`). "Whenever unconfirmed" without a protocol signal just means permanently solid with dead CSS.
+- **Stepped-opacity seam:** `0.88` header + `0.62` sidebar + `1.00` file list creates an awkward contrast step at the corner/divider, worse during fallback transitions. Raise sidebar tint to ~`0.78–0.85` even *with* blur.
+
+### 4. `Mod+K` conflicts
+- **If `Mod` literally means `Super`:** Wayland compositors/tiling WMs (Sway, Hyprland, Niri, possibly Umbriel) own `Super+K` (often Vim **focus up**). The app will never see the event or will fight window management.
+- **If `Mod` means `Ctrl` on Linux:** write `Ctrl+K` explicitly so nobody binds `GDK_SUPER_MASK`. `Ctrl+K` = page actions + `Ctrl+F` = search/filter is actually clean on Linux (`Ctrl+L` stays location bar)—just ensure remapping Hermes's old `Ctrl+K` search doesn't orphan instant search muscle memory.
+
+### 5. What else will feel broken
+- **No `Ctrl+Z` / undo toast:** four sidebar drop verbs (move, pin, reorder, tag) with zero undo will punish every mis-drop immediately.
+- **3 tag chips + `+N` vs AND filter:** if a file matches filtered tag #4 and #5, the row displays `#1 #2 #3 +2` and looks like a broken filter. Show matched tags first or provide a one-hover popover + obvious "Clear filters" zero-state.
+- **Quick Look action budget:** "one Open + two quiet secondaries" is only 3 slots. If LocalSend Share takes one, only one remains for Reveal / Copy Path / Open With / Trash / Pin / Info. Gate LocalSend cleanly when absent or no LAN peer responds—don't ship a dead button.
+- **Audio preview without a player still needs basics:** scrub, play/pause (`Space`), duration, arrow-key seek, and **instant sink teardown** on `Esc` or rapid selection change (no zombie audio overlapping while arrowing through `.flac` files).
+- **Optional Columns view will rot:** unless Columns gets full DnD, Quick Look sync, and `Left`/`Right` keyboard-nav coverage as a first-class mode, defer it instead of shipping a buggy third view.
