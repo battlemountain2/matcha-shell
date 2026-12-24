@@ -4,7 +4,7 @@
 //! Airplane is NOT a main control; it lives in the Edit Controls
 //! catalog (`ExtraControl`) with the other addable controls.
 
-use crate::geometry::{centered_square, clamp01, columns, Rect};
+use crate::geometry::{clamp01, Rect};
 use crate::tokens::metric;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -276,8 +276,6 @@ pub const TILE_H: f32 = 82.0;
 pub const SLIDER_CARD_H: f32 = 64.0;
 pub const SOUND_ROW_H: f32 = 56.0;
 pub const ICON_BOX: f32 = 38.0;
-const SLIDER_ICON_W: f32 = 44.0;
-const SLIDER_VALUE_W: f32 = 48.0;
 
 pub fn layout() -> ControlCenterLayout {
     // macOS/iOS pill-module grid (Brayan reference 2026-12-24):

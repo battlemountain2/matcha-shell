@@ -8,6 +8,38 @@ use matcha_theme::DARK;
 use std::path::PathBuf;
 
 pub const BAR_H: f32 = 32.0;
+pub const BAR_PAD_X: f32 = 16.0;
+pub const BAR_TEXT_SIZE: f32 = 13.0;
+/// Optically centered top offset for 13px Geist/sans in a 32px bar.
+/// `cosmic-text` shapes with `line_height = 13.0 * 1.35 = 17.55`, so
+/// `(32.0 - 17.55) / 2.0 = 7.225`; nudging down ~0.275px to `7.5` puts
+/// the cap-height/x-height visual center right on `y = 16.0` (verified
+/// against rendered pixels in the Phase 2 proof closeups).
+pub const BAR_TEXT_Y: f32 = 7.5;
+pub const BAR_APP_MENU_GAP: f32 = 22.0;
+pub const BAR_MENU_GAP: f32 = 18.0;
+pub const BAR_CLOCK_TRAY_GAP: f32 = 14.0;
+pub const BAR_ICON_SIZE: f32 = 18.0;
+pub const BAR_TRAY_PITCH: f32 = 28.0;
+/// Extra gap between Control Center (Matcha-owned) and the third-party
+/// tray group so the two clusters read clearly (total visual gap 16px
+/// vs 10px inside the tray group).
+pub const BAR_CC_TRAY_GAP: f32 = 6.0;
+pub const BAR_MIN_CENTER_GAP: f32 = 24.0;
+/// Cap visible tray slots even on ultrawide displays so the bar keeps
+/// macOS Tahoe breathing room; excess items collapse into overflow.
+pub const BAR_MAX_TRAY_SLOTS: usize = 8;
+pub const BAR_PILL_Y: f32 = 4.0;
+pub const BAR_PILL_H: f32 = 24.0;
+pub const BAR_PILL_RADIUS: f32 = 6.0;
+pub const BAR_HOVER_ALPHA: f32 = 0.10;
+pub const BAR_OPEN_ALPHA: f32 = 0.16;
+pub const BAR_PASSIVE_OPACITY: f32 = 0.55;
+pub const BAR_ATTENTION_DOT: f32 = 4.0;
+pub const BAR_ATTENTION_Y: f32 = 26.0;
+pub const BAR_GLASS_SCRIM_ALPHA: f32 = 0.40;
+pub const BAR_GLASS_TINTED_ALPHA: f32 = 0.58;
+pub const BAR_GLASS_SOLID_ALPHA: f32 = 0.96;
 pub const DOCK_ICON: f32 = 48.0;
 /// Rest gap between icon boxes (Astra 2026-12-24: 8 was cramped and
 /// fixed centers overlapped 8.6px at peak; neighbor-push keeps this
@@ -61,82 +93,422 @@ fn primary() -> Color { Color::from_rgba(DARK.text_primary) }
 fn secondary() -> Color { Color::from_rgba(DARK.text_secondary) }
 fn accent() -> Color { Color::from_rgba(DARK.accent_sage) }
 
-/// Menu bar: macOS-style tinted glass by default (Brayan 2026-12-24:
-/// clear bar over olive wallpaper felt light/unpolished). Default =
-/// dark olive-neutral scrim alpha 0.40 + blur; tinted = 0.58; solid =
-/// 0.96 no blur. Input = menu/tray hitboxes only, never full strip.
+/// Menu bar glass ladder (Brayan 2026-12-24 lock):
+/// scrim 0.40 (default), tinted 0.58, solid 0.96 (no blur).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarGlass { Scrim, Tinted, Solid }
+
+impl BarGlass {
+    pub fn alpha(self) -> f32 {
+        match self {
+            BarGlass::Scrim => BAR_GLASS_SCRIM_ALPHA,
+            BarGlass::Tinted => BAR_GLASS_TINTED_ALPHA,
+            BarGlass::Solid => BAR_GLASS_SOLID_ALPHA,
+        }
+    }
+    pub fn from_flags(tinted: bool, solid: bool) -> Self {
+        if solid {
+            BarGlass::Solid
+        } else if tinted {
+            BarGlass::Tinted
+        } else {
+            BarGlass::Scrim
+        }
+    }
+}
+
+/// Renderer-side icon source for menu bar tray items and menu entries.
+/// Avoids depending on `matcha-tray`; `shell-ui` adapts SNI/DBusMenu
+/// models into this enum.
+///
+/// Pixmap cache contract: for `BarIcon::Pixmap { cache_key, revision }`,
+/// `IconItem.path` is set directly to `cache_key`. Callers (`shell-ui`)
+/// must pre-seed `IconCache` with the decoded RGBA raster under that key
+/// (embedding `revision` in `cache_key`, e.g. `tray-pixmap://<id>/<rev>.png`,
+/// ensures animated icons never serve stale rasters and trigger a GPU
+/// atlas rebuild when updated). Both `IconCache::prewarm`, `cpu.rs`, and
+/// `gpu.rs` already skip prewarming cached keys and draw them straight
+/// from the cache. Pixmap and full-color themed icons are never tinted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BarIcon {
+    Themed { path: PathBuf, symbolic: bool },
+    Pixmap { cache_key: PathBuf, revision: u64 },
+}
+
+impl BarIcon {
+    /// Build an `IconItem` honoring the symbolic tint rule: only
+    /// `Themed { symbolic: true }` is tinted with `tint_color`.
+    pub(crate) fn to_icon_item(&self, rect: Rect, tint_color: Color, headroom: f32) -> IconItem {
+        match self {
+            BarIcon::Themed { path, symbolic } => {
+                let item = IconItem::new(rect, path.clone()).headroom(headroom);
+                if *symbolic { item.tinted(tint_color) } else { item }
+            }
+            BarIcon::Pixmap { cache_key, .. } => {
+                IconItem::new(rect, cache_key.clone()).headroom(headroom)
+            }
+        }
+    }
+}
+
+/// One status icon slot in the menu bar right cluster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BarTrayItem {
+    pub key: String,
+    pub icon: BarIcon,
+    pub attention: bool,
+    pub passive: bool,
+}
+
+/// Caller-supplied content for `menu_bar_layout`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarContent {
+    pub app: String,
+    pub menus: Vec<String>,
+    pub clock: String,
+    pub tray: Vec<BarTrayItem>,
+    /// Measured logical widths for `[app, menus..., clock]` from
+    /// `TextEngine::measure` when available; `None` (or mismatched len)
+    /// falls back to the tuned Geist advance estimate.
+    pub label_widths: Option<Vec<f32>>,
+}
+
+/// Interactive hit target inside the menu bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BarHit {
+    AppMenu,
+    Menu(usize),
+    Tray(String),
+    TrayOverflow,
+    ControlCenter,
+    Clock,
+}
+
+/// Hover/open state driving menu bar pills. `open` draws a stronger pill
+/// than `hover` (and wins when both reference the same hit).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BarState {
+    pub hover: Option<BarHit>,
+    pub open: Option<BarHit>,
+}
+
+/// Tuned Geist advance-width estimate in logical px (used when the caller
+/// has not supplied measured widths from `TextEngine::measure`).
+pub(crate) fn estimate_text_width(label: &str, size: f32, weight: u16) -> f32 {
+    let base: f32 = label.chars().map(|c| match c {
+        'i' | 'l' | 'j' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' => 3.2,
+        ' ' => 3.5,
+        't' | 'f' | 'r' | 'I' | '(' | ')' | '[' | ']' | '-' => 4.4,
+        'W' | 'M' => 10.6,
+        'm' | 'w' => 9.6,
+        '@' | '%' => 10.0,
+        c if c.is_uppercase() => 8.1,
+        c if c.is_ascii_digit() => 7.2,
+        '_' | '—' | '–' => 7.6,
+        c if c as u32 > 0x7f => 7.8,
+        _ => 6.8,
+    }).sum();
+    let scale = size / 13.0;
+    let weight_mul = if weight >= 600 { 1.04 } else if weight >= 500 { 1.01 } else { 1.0 };
+    base * scale * weight_mul
+}
+
+fn bar_pill_quad(rect: Rect, hit: &BarHit, state: &BarState) -> Option<Quad> {
+    let alpha = if state.open.as_ref() == Some(hit) {
+        BAR_OPEN_ALPHA
+    } else if state.hover.as_ref() == Some(hit) {
+        BAR_HOVER_ALPHA
+    } else {
+        return None;
+    };
+    Some(Quad::new(rect, BAR_PILL_RADIUS, Color::hex(0xffffff, alpha), QuadKind::Selection))
+}
+
+/// Fixture tray items used ONLY by the legacy `menu_bar` / `menu_bar_live`
+/// proof wrappers so old proofs stay populated. `menu_bar_layout` itself
+/// emits zero fake status icons when `content.tray` is empty.
+pub fn proof_bar_tray_fixtures() -> Vec<BarTrayItem> {
+    [
+        ("fixture:battery", "status/22/battery-100-symbolic.svg"),
+        ("fixture:audio", "status/22/audio-volume-high-symbolic.svg"),
+        ("fixture:network", "status/22/network-wireless-connected-100-symbolic.svg"),
+    ]
+    .into_iter()
+    .map(|(key, rel)| BarTrayItem {
+        key: key.to_string(),
+        icon: BarIcon::Themed { path: breeze_icon(rel), symbolic: true },
+        attention: false,
+        passive: false,
+    })
+    .collect()
+}
+
+/// Menu bar layout (iOS/macOS Tahoe polish, Brayan 2026-12-24 locks).
+///
+/// - Height `32`, exclusive zone `32`, input regions = hitboxes only.
+/// - One type size (`13px` Geist), one baseline (`BAR_TEXT_Y`), app
+///   weight `600`, menus and clock weight `500`.
+/// - Symmetric `16px` left/right padding; app->first menu gap `22px`,
+///   menu->menu gap `18px`, clock->tray gap `14px`.
+/// - Tray icons `18px` on a `28px` pitch (optically centered at `y = 7`);
+///   `26px`-wide hitboxes keep a `2px` gap between neighbors and before
+///   the clock hitbox. Control center (`18px` owned icon) sits at the
+///   left end of the right cluster with `6px` extra gap before the tray
+///   group (`16px` total vs `10px` inside the tray group); when the tray
+///   is empty, control center sits `14px` left of the clock with no fake
+///   status icons.
+/// - Overflow: visible tray slots are bounded by both available bar
+///   width (preserving `BAR_MIN_CENTER_GAP`) and `BAR_MAX_TRAY_SLOTS`;
+///   excess items collapse into a single `TrayOverflow` chevron hit at
+///   the left end of the tray group, inside the same slot budget so left
+///   menus and right cluster never collide.
+/// - Glass: base slab (`QuadKind::Glass`) at the locked alpha (`0.40`
+///   scrim / `0.58` tinted / `0.96` solid), subtle top-half vertical
+///   light falloff (`+0.03` white), top specular hairline (`0.05`), and
+///   bottom hairline (`0.09`). Blur region = full bar rect except
+///   `Solid` (none).
+pub fn menu_bar_layout(
+    width: f32,
+    glass: BarGlass,
+    content: &BarContent,
+    state: &BarState,
+) -> (Surface, Vec<(Rect, BarHit)>) {
+    let mut s = Surface {
+        logical_size: (width, BAR_H),
+        exclusive_zone: BAR_H as i32,
+        ..Default::default()
+    };
+    let mut hits: Vec<(Rect, BarHit)> = Vec::new();
+
+    // Glass slab + smooth vertical light falloff (6 stepped bands totaling
+    // ~0.03 white at the top edge, fading to 0 by y=24 so there is no
+    // visible hard horizontal seam mid-bar) + top/bottom hairlines.
+    let slab = Rect::new(0.0, 0.0, width, BAR_H);
+    s.quads.push(Quad::new(slab, 0.0, Color::hex(0x141a10, glass.alpha()), QuadKind::Glass));
+    for step in 0..6 {
+        let band_h = 4.0 + step as f32 * 4.0; // 4, 8, 12, 16, 20, 24
+        s.quads.push(Quad::new(
+            Rect::new(0.0, 0.0, width, band_h),
+            0.0,
+            Color::hex(0xffffff, 0.005),
+            QuadKind::Solid,
+        ));
+    }
+    s.quads.push(Quad::new(
+        Rect::new(0.0, 0.0, width, 1.0),
+        0.0,
+        Color::hex(0xffffff, 0.05),
+        QuadKind::Hairline,
+    ));
+    s.quads.push(Quad::new(
+        Rect::new(0.0, BAR_H - 1.0, width, 1.0),
+        0.0,
+        Color::hex(0xffffff, 0.09),
+        QuadKind::Hairline,
+    ));
+    if glass != BarGlass::Solid {
+        s.blur_regions.push(slab);
+    }
+
+    let expected_widths = 1 + content.menus.len() + 1;
+    let measured = content.label_widths.as_deref().filter(|ws| ws.len() == expected_widths);
+    let label_w = |idx: usize, text: &str, weight: u16| -> f32 {
+        measured
+            .map(|ws| ws[idx].max(1.0))
+            .unwrap_or_else(|| estimate_text_width(text, BAR_TEXT_SIZE, weight))
+    };
+
+    // Left cluster: app name (600) + caller-provided menus (500).
+    let mut x = BAR_PAD_X;
+    let mut left_hitbox_right = BAR_PAD_X;
+
+    let app_w = label_w(0, &content.app, 600);
+    let app_pill = Rect::new(x - 8.0, BAR_PILL_Y, app_w + 16.0, BAR_PILL_H);
+    if let Some(q) = bar_pill_quad(app_pill, &BarHit::AppMenu, state) {
+        s.quads.push(q);
+    }
+    s.input_regions.push(app_pill);
+    hits.push((app_pill, BarHit::AppMenu));
+    s.texts.push(
+        TextItem::new(x, BAR_TEXT_Y, app_w + 8.0, &content.app, BAR_TEXT_SIZE, primary())
+            .weight(600)
+            .clip(Rect::new(app_pill.x, 0.0, app_pill.w, BAR_H)),
+    );
+    left_hitbox_right = left_hitbox_right.max(app_pill.right());
+    x += app_w + BAR_APP_MENU_GAP;
+
+    for (i, menu_label) in content.menus.iter().enumerate() {
+        let mw = label_w(1 + i, menu_label, 500);
+        let hit = BarHit::Menu(i);
+        let pill = Rect::new(x - 8.0, BAR_PILL_Y, mw + 16.0, BAR_PILL_H);
+        if let Some(q) = bar_pill_quad(pill, &hit, state) {
+            s.quads.push(q);
+        }
+        s.input_regions.push(pill);
+        hits.push((pill, hit));
+        s.texts.push(
+            TextItem::new(x, BAR_TEXT_Y, mw + 8.0, menu_label, BAR_TEXT_SIZE, primary())
+                .weight(500)
+                .clip(Rect::new(pill.x, 0.0, pill.w, BAR_H)),
+        );
+        left_hitbox_right = left_hitbox_right.max(pill.right());
+        x += mw + BAR_MENU_GAP;
+    }
+
+    // Right cluster: clock right-aligned to `width - BAR_PAD_X`.
+    // Give the right-aligned text box 12px extra headroom on the LEFT so
+    // the glyph right edge lands exactly at `width - BAR_PAD_X`.
+    let clock_w = label_w(1 + content.menus.len(), &content.clock, 500);
+    let clock_right = width - BAR_PAD_X;
+    let clock_left = clock_right - clock_w;
+    let clock_pill = Rect::new(clock_left - 8.0, BAR_PILL_Y, clock_w + 16.0, BAR_PILL_H);
+    let clock_box_w = clock_w + 12.0;
+    let clock_text = TextItem::new(
+        clock_right - clock_box_w,
+        BAR_TEXT_Y,
+        clock_box_w,
+        &content.clock,
+        BAR_TEXT_SIZE,
+        primary(),
+    )
+    .weight(500)
+    .right()
+    .clip(Rect::new(clock_pill.x, 0.0, clock_pill.w, BAR_H));
+
+    // Compute overflow budget for tray slots between left cluster and clock.
+    let tray_right = clock_left - BAR_CLOCK_TRAY_GAP;
+    let min_cluster_x = left_hitbox_right + BAR_MIN_CENTER_GAP;
+    let avail = tray_right - min_cluster_x;
+    let icon_y = (BAR_H - BAR_ICON_SIZE) * 0.5; // 7.0: exact vertical center in 32px
+
+    // Each slot in the tray group takes 28px pitch; the leftmost slot only
+    // consumes 18px icon width, plus CC (18px) + (10px pitch gap + 6px extra).
+    // Total width for N slots + CC = 24 + N * 28.
+    let width_slots = if avail >= 24.0 + BAR_TRAY_PITCH {
+        ((avail - 24.0) / BAR_TRAY_PITCH).floor().max(0.0) as usize
+    } else {
+        0
+    };
+    let max_slots = width_slots.min(BAR_MAX_TRAY_SLOTS);
+    let (visible_count, has_overflow) = if content.tray.is_empty() || max_slots == 0 {
+        (0, false)
+    } else if content.tray.len() > max_slots {
+        (max_slots.saturating_sub(1), true)
+    } else {
+        (content.tray.len(), false)
+    };
+
+    let cc_x = if visible_count > 0 || has_overflow {
+        let slots = visible_count + usize::from(has_overflow);
+        let group_left = tray_right - (slots as f32 * BAR_TRAY_PITCH - (BAR_TRAY_PITCH - BAR_ICON_SIZE));
+        group_left - (BAR_TRAY_PITCH - BAR_ICON_SIZE + BAR_CC_TRAY_GAP) - BAR_ICON_SIZE
+    } else {
+        tray_right - BAR_ICON_SIZE
+    };
+
+    // Place tray icons right-to-left so the rightmost item stays anchored
+    // at `BAR_CLOCK_TRAY_GAP` left of the clock regardless of overflow.
+    // Push tray icons first, then overflow, then Control Center so legacy
+    // callers/tests keep tray icons at `icons[..visible_count]` and CC last.
+    let mut rx = tray_right - BAR_ICON_SIZE;
+    let mut slot_hits: Vec<(Rect, BarHit)> = Vec::new();
+    for item in content.tray.iter().take(visible_count).rev() {
+        let hit = BarHit::Tray(item.key.clone());
+        let pill = Rect::new(rx - 4.0, BAR_PILL_Y, BAR_ICON_SIZE + 8.0, BAR_PILL_H);
+        let is_open = state.open.as_ref() == Some(&hit);
+        if let Some(q) = bar_pill_quad(pill, &hit, state) {
+            s.quads.push(q);
+        }
+        s.input_regions.push(pill);
+        slot_hits.push((pill, hit));
+        let mut icon = item
+            .icon
+            .to_icon_item(Rect::new(rx, icon_y, BAR_ICON_SIZE, BAR_ICON_SIZE), primary(), 1.4);
+        if item.passive {
+            icon = icon.opacity(BAR_PASSIVE_OPACITY);
+        }
+        s.icons.push(icon);
+        if item.attention && !is_open {
+            // Hide the attention dot while this item's menu is open so the
+            // 4px dot (y=26..30) never straddles the open pill bottom (y=28);
+            // opening the menu visually acknowledges the attention state.
+            let dot_x = rx + (BAR_ICON_SIZE - BAR_ATTENTION_DOT) * 0.5;
+            s.quads.push(Quad::new(
+                Rect::new(dot_x, BAR_ATTENTION_Y, BAR_ATTENTION_DOT, BAR_ATTENTION_DOT),
+                BAR_ATTENTION_DOT * 0.5,
+                accent(),
+                QuadKind::Dot,
+            ));
+        }
+        rx -= BAR_TRAY_PITCH;
+    }
+
+    if has_overflow {
+        let hit = BarHit::TrayOverflow;
+        let pill = Rect::new(rx - 4.0, BAR_PILL_Y, BAR_ICON_SIZE + 8.0, BAR_PILL_H);
+        if let Some(q) = bar_pill_quad(pill, &hit, state) {
+            s.quads.push(q);
+        }
+        s.input_regions.push(pill);
+        slot_hits.push((pill, hit));
+        // No chevron SVG exists in assets/icons-owned; use crisp glyph.
+        s.texts.push(
+            TextItem::new(rx, BAR_TEXT_Y - 0.5, BAR_ICON_SIZE, "\u{2039}", 15.0, primary())
+                .weight(500)
+                .center()
+                .clip(Rect::new(rx, 0.0, BAR_ICON_SIZE, BAR_H)),
+        );
+    }
+
+    // Control Center (Matcha-owned icon, untouched tint).
+    let cc_pill = Rect::new(cc_x - 4.0, BAR_PILL_Y, BAR_ICON_SIZE + 8.0, BAR_PILL_H);
+    let cc_hit = BarHit::ControlCenter;
+    let cc_area_ok = cc_pill.x >= left_hitbox_right + 4.0 && cc_x >= BAR_PAD_X;
+    if cc_area_ok {
+        if let Some(q) = bar_pill_quad(cc_pill, &cc_hit, state) {
+            s.quads.push(q);
+        }
+        s.input_regions.push(cc_pill);
+        hits.push((cc_pill, cc_hit));
+        s.icons.push(
+            IconItem::new(
+                Rect::new(cc_x, icon_y, BAR_ICON_SIZE, BAR_ICON_SIZE),
+                owned_icon("control-center.svg"),
+            )
+            .headroom(1.4),
+        );
+    }
+
+    // Order right-side hits left-to-right (ControlCenter, Overflow, Tray..., Clock).
+    slot_hits.reverse();
+    hits.extend(slot_hits);
+
+    // Clock pill + text + hit.
+    if let Some(q) = bar_pill_quad(clock_pill, &BarHit::Clock, state) {
+        s.quads.push(q);
+    }
+    s.input_regions.push(clock_pill);
+    hits.push((clock_pill, BarHit::Clock));
+    s.texts.push(clock_text);
+
+    (s, hits)
+}
+
+/// Legacy wrapper for existing callers/proofs. Delegates to
+/// `menu_bar_layout` with proof fixture tray items and `["Window"]`.
 pub fn menu_bar(width: f32, tinted: bool, solid: bool) -> Surface {
     menu_bar_live(width, tinted, solid, "Files", "Wed Dec 23  10:12 PM")
 }
+/// Legacy wrapper used by `shell-ui` until Phase 3 wires live tray state.
 pub fn menu_bar_live(width: f32, tinted: bool, solid: bool, app: &str, clock: &str) -> Surface {
-    let mut s = Surface { logical_size: (width, BAR_H), exclusive_zone: 32, ..Default::default() };
-    {
-        let slab = Rect::new(0.0, 0.0, width, BAR_H);
-        let alpha = if solid { 0.96 } else if tinted { 0.58 } else { 0.40 };
-        s.quads.push(Quad::new(slab, 0.0,
-            Color::hex(0x141a10, alpha), QuadKind::Glass));
-        // Specular bottom hairline: glass edge, macOS-style.
-        s.quads.push(Quad::new(Rect::new(0.0, BAR_H - 1.0, width, 1.0), 0.0,
-            Color::hex(0xffffff, 0.09), QuadKind::Hairline));
-        if !solid { s.blur_regions.push(slab); }
-    }
-    // Typography (Brayan 2026-12-24: weights/spacing looked odd):
-    // ONE size (13 Geist) and ONE baseline y for app, menus, and clock.
-    // App bold 700, menus/clock medium 500 (400 Geist thins out on
-    // blur over mid-tone wallpaper; AGY/Astra 2026-12-24). Gaps are
-    // measured from estimated Geist text width, not fixed hitbox widths,
-    // so visual spacing is uniform macOS-style (~20px between labels).
-    const BAR_TEXT: f32 = 13.5;
-    const BAR_Y: f32 = 8.0; // optically centered in 32px bar
-    fn text_w(label: &str, weight: u16) -> f32 {
-        // Geist advance estimate at 13px; semibold runs ~4% wider.
-        let w: f32 = label.chars().map(|c| match c {
-            'i' | 'l' | 'j' | 't' | 'f' | ' ' => 3.6,
-            'W' | 'M' => 10.5,
-            'm' | 'w' => 9.5,
-            c if c.is_uppercase() => 8.2,
-            c if c.is_ascii_digit() => 7.0,
-            _ => 6.9,
-        }).sum();
-        if weight >= 600 { w * 1.06 } else { w * 1.02 }
-    }
-    let menus: [(&str, u16); 6] = [
-        (app, 700), ("File", 500), ("Edit", 500),
-        ("View", 500), ("Go", 500), ("Window", 500),
-    ];
-    let mut x = 18.0;
-    for (i, (label, weight)) in menus.iter().enumerate() {
-        let w = text_w(label, *weight);
-        s.input_regions.push(Rect::new(x - 8.0, 2.0, w + 16.0, BAR_H - 4.0));
-        s.texts.push(TextItem::new(x, BAR_Y, w + 4.0, label, BAR_TEXT, primary()).weight(*weight));
-        // App group sits slightly apart from its menus, macOS-style.
-        x += w + if i == 0 { 24.0 } else { 20.0 };
-    }
-    // Right cluster: tray icons on a uniform 28px pitch, optically
-    // centered (16px glyph in 32px bar = y 8), then clock in the same
-    // Geist 13/400 on the same baseline, right pad matches left pad.
-    let clock_w = text_w(clock, 500);
-    let clock_x = width - 18.0 - clock_w;
-    s.input_regions.push(Rect::new(clock_x - 8.0, 2.0, clock_w + 16.0, BAR_H - 4.0));
-    s.texts.push(TextItem::new(clock_x, BAR_Y, clock_w + 4.0, clock, BAR_TEXT, primary()).weight(500).right());
-    let mut rx = clock_x - 18.0 - 17.0;
-    for rel in [
-        "status/22/battery-100-symbolic.svg",
-        "status/22/audio-volume-high-symbolic.svg",
-        "status/22/network-wireless-connected-100-symbolic.svg",
-    ] {
-        s.input_regions.push(Rect::new(rx - 4.5, 2.0, 26.0, BAR_H - 4.0));
-        s.icons.push(
-            IconItem::new(Rect::new(rx, 7.5, 17.0, 17.0), breeze_icon(rel))
-                .tinted(primary()).headroom(1.4),
-        );
-        rx -= 26.0;
-    }
-    // Control center (Matcha-owned) at the far left of the tray cluster.
-    s.input_regions.push(Rect::new(rx - 4.5, 2.0, 26.0, BAR_H - 4.0));
-    s.icons.push(IconItem::new(
-        Rect::new(rx - 0.5, 7.0, 18.0, 18.0), owned_icon("control-center.svg"),
-    ).headroom(1.4));
+    let content = BarContent {
+        app: app.to_string(),
+        menus: vec!["Window".to_string()],
+        clock: clock.to_string(),
+        tray: proof_bar_tray_fixtures(),
+        label_widths: None,
+    };
+    let (s, _) = menu_bar_layout(width, BarGlass::from_flags(tinted, solid), &content, &BarState::default());
     s
 }
 
@@ -1004,11 +1376,12 @@ mod tests {
         assert_eq!(s.exclusive_zone, 32);
         let input_area: f32 = s.input_regions.iter().map(|r| r.w * r.h).sum();
         assert!(input_area < 1920.0 * BAR_H * 0.6, "input {input_area}");
-        assert!(s.texts.iter().any(|t| t.text == "Files" && t.weight == 700));
-        assert!(s.texts.iter().all(|t| t.size == 13.5 && t.y == 8.0), "one size, one baseline");
+        // Updated for Phase 2 typography lock: 13px Geist, app 600, menus/clock 500, one baseline.
+        assert!(s.texts.iter().any(|t| t.text == "Files" && t.weight == 600));
+        assert!(s.texts.iter().all(|t| t.size == BAR_TEXT_SIZE && t.y == BAR_TEXT_Y), "one size, one baseline");
         assert!(s.texts.iter().filter(|t| t.text != "Files").all(|t| t.weight == 500));
         assert!(s.texts.iter().any(|t| t.text.contains("PM") && !t.mono), "Geist clock");
-        assert_eq!(s.icons.len(), 4, "3 breeze tray + owned control center");
+        assert_eq!(s.icons.len(), 4, "3 fixture breeze tray + owned control center");
         assert!(s.icons[..3].iter().all(|i| i.tint.is_some()), "symbolic tray tinted");
         assert!(s.icons[3].tint.is_none(), "owned icon untouched");
     }
@@ -1019,6 +1392,133 @@ mod tests {
         assert!((g.color.3 - 0.58).abs() < 1e-6);
         assert_eq!(s.blur_regions.len(), 1);
         assert!(menu_bar(1920.0, true, true).blur_regions.is_empty(), "solid needs no blur");
+        assert!((menu_bar(1920.0, true, true).quads.iter().find(|q| q.kind == QuadKind::Glass).unwrap().color.3 - 0.96).abs() < 1e-6);
+    }
+
+    fn mk_tray(n: usize) -> Vec<BarTrayItem> {
+        (0..n).map(|i| BarTrayItem {
+            key: format!("tray-{i}"),
+            icon: if i % 3 == 0 {
+                BarIcon::Pixmap { cache_key: PathBuf::from(format!("tray-pixmap://item-{i}/1.png")), revision: 1 }
+            } else {
+                BarIcon::Themed {
+                    path: breeze_icon("status/22/audio-volume-high-symbolic.svg"),
+                    symbolic: i % 2 == 1,
+                }
+            },
+            attention: i == 1,
+            passive: i == 2,
+        }).collect()
+    }
+
+    #[test]
+    fn bar_layout_hitboxes_ordered_non_overlapping_and_symmetric() {
+        let content = BarContent {
+            app: "Files".into(),
+            menus: vec!["Window".into()],
+            clock: "Thu Dec 24  10:12 PM".into(),
+            tray: mk_tray(4),
+            label_widths: Some(vec![34.0, 50.0, 140.0]),
+        };
+        let state = BarState {
+            hover: Some(BarHit::Menu(0)),
+            open: Some(BarHit::Tray("tray-1".into())),
+        };
+        let (s, hits) = menu_bar_layout(1920.0, BarGlass::Scrim, &content, &state);
+        assert_eq!(s.exclusive_zone, 32);
+        assert_eq!(s.input_regions.len(), hits.len());
+        // Strict left-to-right non-overlapping hitboxes.
+        for w in hits.windows(2) {
+            assert!(w[0].0.right() <= w[1].0.x + 1e-4, "overlap {:?} vs {:?}", w[0], w[1]);
+        }
+        // Symmetric 16px outer padding around text labels.
+        let app_t = s.texts.iter().find(|t| t.text == "Files").unwrap();
+        let clock_t = s.texts.iter().find(|t| t.text.contains("PM")).unwrap();
+        assert_eq!(app_t.x, BAR_PAD_X);
+        assert!((clock_t.x + clock_t.w - (1920.0 - BAR_PAD_X)).abs() < 1e-4);
+        // Hover pill 0.10, open pill 0.16, radius 6.
+        let pills: Vec<_> = s.quads.iter().filter(|q| q.kind == QuadKind::Selection).collect();
+        assert_eq!(pills.len(), 2);
+        assert!(pills.iter().any(|q| (q.color.3 - BAR_HOVER_ALPHA).abs() < 1e-6 && q.radius == BAR_PILL_RADIUS));
+        assert!(pills.iter().any(|q| (q.color.3 - BAR_OPEN_ALPHA).abs() < 1e-6 && q.radius == BAR_PILL_RADIUS));
+        // Attention dot is hidden while that item's own menu is open so it
+        // never straddles the open pill bottom edge (y=28), and shown when closed.
+        assert!(!s.quads.iter().any(|q| q.kind == QuadKind::Dot));
+        assert!(s.icons.iter().any(|i| (i.opacity - BAR_PASSIVE_OPACITY).abs() < 1e-6));
+        // Symbolic themed icon tinted; pixmap and full-color themed untouched.
+        assert!(s.icons.iter().any(|i| i.path.to_string_lossy().contains("tray-pixmap://") && i.tint.is_none()));
+        assert!(s.icons.iter().any(|i| i.tint.is_some()));
+        // Top specular hairline + vertical light falloff bands + bottom hairline.
+        assert_eq!(s.quads.iter().filter(|q| q.kind == QuadKind::Hairline).count(), 2);
+        assert!(s.quads.iter().any(|q| q.kind == QuadKind::Solid && q.rect.y == 0.0 && q.rect.h <= BAR_H));
+
+        // When tray-1's menu is closed, its attention dot renders at y = BAR_ATTENTION_Y.
+        let closed_state = BarState {
+            hover: None,
+            open: Some(BarHit::Tray("tray-0".into())),
+        };
+        let (s_closed, _) = menu_bar_layout(1920.0, BarGlass::Scrim, &content, &closed_state);
+        assert!(s_closed.quads.iter().any(|q| q.kind == QuadKind::Dot && (q.rect.y - BAR_ATTENTION_Y).abs() < 1e-4));
+    }
+
+    #[test]
+    fn bar_layout_empty_tray_has_only_control_center_and_clock() {
+        let content = BarContent {
+            app: "Ghostty".into(),
+            menus: vec!["Window".into()],
+            clock: "10:12 PM".into(),
+            tray: vec![],
+            label_widths: None,
+        };
+        let (s, hits) = menu_bar_layout(1280.0, BarGlass::Tinted, &content, &BarState::default());
+        assert_eq!(s.icons.len(), 1, "only owned control center icon when tray empty");
+        assert!(s.icons[0].path.ends_with("control-center.svg"));
+        assert!(!hits.iter().any(|(_, h)| matches!(h, BarHit::Tray(_) | BarHit::TrayOverflow)));
+        assert!(hits.iter().any(|(_, h)| *h == BarHit::ControlCenter));
+        assert!(hits.iter().any(|(_, h)| *h == BarHit::Clock));
+        assert!(s.quads.iter().all(|q| q.kind != QuadKind::Selection), "no pill at rest");
+    }
+
+    #[test]
+    fn bar_layout_widths_and_tray_counts_overflow() {
+        for width in [1280.0f32, 2560.0] {
+            for count in [0usize, 1, 8, 20] {
+                let content = BarContent {
+                    app: "Files".into(),
+                    menus: vec!["Window".into()],
+                    clock: "Thu Dec 24  10:12 PM".into(),
+                    tray: mk_tray(count),
+                    label_widths: None,
+                };
+                let (s, hits) = menu_bar_layout(width, BarGlass::Scrim, &content, &BarState::default());
+                for w in hits.windows(2) {
+                    assert!(w[0].0.right() <= w[1].0.x + 1e-4, "width={width} count={count}: overlap {:?} {:?}", w[0], w[1]);
+                }
+                let has_ov = hits.iter().any(|(_, h)| *h == BarHit::TrayOverflow);
+                let shown = hits.iter().filter(|(_, h)| matches!(h, BarHit::Tray(_))).count();
+                if count <= BAR_MAX_TRAY_SLOTS {
+                    assert!(!has_ov, "width={width} count={count} should not overflow");
+                    assert_eq!(shown, count);
+                } else {
+                    assert!(has_ov, "width={width} count={count} must overflow");
+                    assert_eq!(shown, BAR_MAX_TRAY_SLOTS - 1);
+                }
+                assert!(s.icons.iter().all(|i| i.rect.y == 7.0 && i.rect.w == 18.0));
+            }
+        }
+        // Narrow width triggers overflow even with < BAR_MAX_TRAY_SLOTS items.
+        let narrow = BarContent {
+            app: "Files".into(),
+            menus: vec!["Window".into()],
+            clock: "10:12 PM".into(),
+            tray: mk_tray(6),
+            label_widths: None,
+        };
+        let (_, hits) = menu_bar_layout(340.0, BarGlass::Scrim, &narrow, &BarState::default());
+        for w in hits.windows(2) {
+            assert!(w[0].0.right() <= w[1].0.x + 1e-4, "narrow overlap {:?} {:?}", w[0], w[1]);
+        }
+        assert!(hits.iter().any(|(_, h)| *h == BarHit::TrayOverflow));
     }
     #[test]
     fn dock_magnification_peak_and_headroom() {

@@ -152,6 +152,9 @@ impl TextEngine {
         rgba: &mut [u8],
     ) {
         if item.text.is_empty() { return; }
+        let (x_min, y_min, x_max, y_max) =
+            crate::text_clip_bounds(item.clip, scale, img_w, img_h);
+        if x_min >= x_max || y_min >= y_max { return; }
         let key = SpriteKey {
             text: item.text.clone(),
             w_bits: item.w.to_bits(),
@@ -175,7 +178,7 @@ impl TextEngine {
                 let sh = ((item.size * 1.9 * scale).ceil() as i32 + 2 * pad).max(1) as u32;
                 let mut buf = vec![0u8; (sw * sh * 4) as usize];
                 let shifted = TextItem {
-                    x: pad as f32 / scale, y: pad as f32 / scale, ..item.clone()
+                    x: pad as f32 / scale, y: pad as f32 / scale, clip: None, ..item.clone()
                 };
                 self.draw_cpu_uncached(&shifted, scale, sw, sh, &mut buf);
                 // Crop to alpha bbox: blit scans glyph pixels, not the
@@ -216,10 +219,10 @@ impl TextEngine {
         let dy = (item.y * scale).round() as i32 - sprite.pad_y;
         for row in 0..sprite.h as i32 {
             let y = dy + row;
-            if y < 0 || y >= img_h as i32 { continue; }
+            if y < y_min || y >= y_max { continue; }
             for col in 0..sprite.w as i32 {
                 let x = dx + col;
-                if x < 0 || x >= img_w as i32 { continue; }
+                if x < x_min || x >= x_max { continue; }
                 let si = ((row as u32 * sprite.w + col as u32) * 4) as usize;
                 let sa = sprite.rgba[si + 3] as u32;
                 if sa == 0 { continue; }

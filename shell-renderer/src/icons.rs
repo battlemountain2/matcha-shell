@@ -81,10 +81,67 @@ fn rasterize_svg(path: &Path, px: u32) -> Result<RgbaImage, String> {
 }
 
 fn decode_png(path: &Path) -> Result<RgbaImage, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut reader = png::Decoder::new(std::io::BufReader::new(file))
-        .read_info().map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut buf = vec![0u8; reader.output_buffer_size().ok_or("png too large")?];
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    decode_png_bytes_limited(&bytes, MAX_FILE_PNG_DIM, MAX_FILE_PNG_DECODED_BYTES)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Maximum width or height accepted for inline DBusMenu `icon-data` PNGs before allocation.
+pub const MAX_PNG_DIM: u32 = 256;
+/// Maximum decoded buffer size (bytes) accepted for inline DBusMenu `icon-data` PNGs before allocation.
+pub const MAX_PNG_DECODED_BYTES: usize = 256 * 1024;
+/// Maximum width or height accepted for ordinary filesystem PNG icons before allocation.
+pub const MAX_FILE_PNG_DIM: u32 = 2048;
+/// Maximum decoded buffer size (bytes) accepted for ordinary filesystem PNG icons before allocation.
+pub const MAX_FILE_PNG_DECODED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Decode an in-memory inline DBusMenu `icon-data` PNG byte slice into straight-alpha RGBA8.
+/// Enforces strict dimension, bit-depth, color-type, and decoded byte limits
+/// (`MAX_PNG_DIM`, `MAX_PNG_DECODED_BYTES`) from the PNG header BEFORE allocating.
+pub fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
+    decode_png_bytes_limited(bytes, MAX_PNG_DIM, MAX_PNG_DECODED_BYTES)
+}
+
+/// Decode a PNG byte slice with caller-specified pre-allocation dimension and byte limits.
+fn decode_png_bytes_limited(
+    bytes: &[u8],
+    max_dim: u32,
+    max_decoded_bytes: usize,
+) -> Result<RgbaImage, String> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+        .read_info()
+        .map_err(|e| e.to_string())?;
+    let hdr = reader.info();
+    let (hw, hh) = (hdr.width, hdr.height);
+    if hw == 0 || hh == 0 || hw > max_dim || hh > max_dim {
+        return Err(format!("png dimensions {hw}x{hh} exceed {max_dim}x{max_dim} limit"));
+    }
+    if hdr.bit_depth != png::BitDepth::Eight {
+        return Err(format!("unsupported png bit depth {:?}", hdr.bit_depth));
+    }
+    match hdr.color_type {
+        png::ColorType::Rgba
+        | png::ColorType::Rgb
+        | png::ColorType::GrayscaleAlpha
+        | png::ColorType::Grayscale => {}
+        other => return Err(format!("unsupported png color type {other:?}")),
+    }
+    let rgba_bytes = (hw as usize)
+        .checked_mul(hh as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or("png decoded size overflow")?;
+    if rgba_bytes > max_decoded_bytes {
+        return Err(format!(
+            "png decoded RGBA size {rgba_bytes} exceeds {max_decoded_bytes} byte limit"
+        ));
+    }
+    let out_size = reader.output_buffer_size().ok_or("png too large")?;
+    if out_size > max_decoded_bytes {
+        return Err(format!(
+            "png output buffer size {out_size} exceeds {max_decoded_bytes} byte limit"
+        ));
+    }
+    let mut buf = vec![0u8; out_size];
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     buf.truncate(info.buffer_size());
     let (w, h) = (info.width, info.height);
@@ -96,11 +153,8 @@ fn decode_png(path: &Path) -> Result<RgbaImage, String> {
             .flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
         png::ColorType::Grayscale => buf.iter()
             .flat_map(|&v| [v, v, v, 255]).collect(),
-        other => return Err(format!("{}: unsupported png color type {other:?}", path.display())),
+        other => return Err(format!("unsupported png color type {other:?}")),
     };
-    if info.bit_depth != png::BitDepth::Eight {
-        return Err(format!("{}: unsupported png bit depth {:?}", path.display(), info.bit_depth));
-    }
     Ok(RgbaImage { w, h, rgba })
 }
 
@@ -405,5 +459,98 @@ mod tests {
         cache.invalidate(&a.path);
         assert_eq!(cache.len(), 1);
         assert!(cache.contains(&c));
+    }
+
+    #[test]
+    fn decode_png_bytes_rejects_oversized_dimensions_before_alloc() {
+        // Construct a valid PNG signature + IHDR claiming 1000x1000 RGBA8
+        // with no pixel data (would allocate ~4 MiB if unchecked).
+        fn crc32(data: &[u8]) -> u32 {
+            let mut c: u32 = 0xffff_ffff;
+            for &b in data {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+                }
+            }
+            !c
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&1000u32.to_be_bytes());
+        ihdr.extend_from_slice(&1000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(&ihdr);
+        bytes.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        // Minimal 0-byte IDAT so read_info() returns the header cleanly.
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(b"IDAT");
+        bytes.extend_from_slice(&crc32(b"IDAT").to_be_bytes());
+
+        let err = decode_png_bytes(&bytes).unwrap_err();
+        assert!(err.contains("exceed"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn filesystem_png_512_decodes_while_inline_rejects_and_oversized_file_rejected() {
+        let dir = std::env::temp_dir().join(format!("matcha-icon-512-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app-512.png");
+        let side = 512u32;
+        let mut data = vec![0u8; (side * side * 4) as usize];
+        for p in data.chunks_exact_mut(4) { p.copy_from_slice(&[40, 160, 120, 255]); }
+        {
+            let f = std::fs::File::create(&path).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), side, side);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&data).unwrap();
+        }
+
+        // Filesystem icon path accepts legitimate 512x512 installed app icons.
+        let img = rasterize(&path, 68).unwrap();
+        assert_eq!((img.w, img.h), (68, 68));
+        let c = ((34 * 68 + 34) * 4) as usize;
+        assert!(img.rgba[c + 1] > 140 && img.rgba[c + 3] == 255, "center {:?}", &img.rgba[c..c + 4]);
+
+        // Inline DBusMenu decoder still rejects the exact same 512x512 PNG bytes.
+        let raw = std::fs::read(&path).unwrap();
+        let inline_err = decode_png_bytes(&raw).unwrap_err();
+        assert!(inline_err.contains("exceed"), "expected inline limit error: {inline_err}");
+
+        // Crafted oversized filesystem PNG header (4096x4096) rejected before allocation.
+        fn crc32(data: &[u8]) -> u32 {
+            let mut c: u32 = 0xffff_ffff;
+            for &b in data {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+                }
+            }
+            !c
+        }
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&4096u32.to_be_bytes());
+        ihdr.extend_from_slice(&4096u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bad.extend_from_slice(&13u32.to_be_bytes());
+        bad.extend_from_slice(&ihdr);
+        bad.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        bad.extend_from_slice(&0u32.to_be_bytes());
+        bad.extend_from_slice(b"IDAT");
+        bad.extend_from_slice(&crc32(b"IDAT").to_be_bytes());
+        let bad_path = dir.join("bomb-4096.png");
+        std::fs::write(&bad_path, &bad).unwrap();
+        let file_err = rasterize(&bad_path, 48).unwrap_err();
+        assert!(file_err.contains("exceed"), "expected filesystem limit error: {file_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

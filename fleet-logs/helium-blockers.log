@@ -1,0 +1,38 @@
+root agent idle; waiting for 1 background task(s) to finish
+Running the full test suites for `tray`, `shell-renderer` (including `--features gpu` compilation check), and `shell-ui` now. I'll report the results once they finish.
+`tray` (7 unit + 1 bus = 8 passed), `shell-renderer` (45 passed), and the `shell-renderer --features gpu` build check all passed. Waiting for `shell-ui` tests to finish before re-rendering proofs.
+Tests passed (`tray` 8/8, `shell-renderer` 45/45 + GPU check + `gpu::tests` 1/1, `shell-ui` 26/26). Re-rendering Phase 2 and Phase 3 proofs and running `git diff --check` now.
+Fixed all 3 blockers from [astra-rereview.log](file:///home/hatch/workspace/matcha-eng-menubar-tray/fleet-logs/astra-rereview.log) with regression tests and re-rendered proofs. No commits/pushes were made.
+
+### 1) Filesystem PNG regression
+- Separated limits in [icons.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/icons.rs#L83-L140):
+  - Inline DBusMenu `decode_png_bytes` stays strict: `MAX_PNG_DIM = 256`, `MAX_PNG_DECODED_BYTES = 256 * 1024`, pre-allocation header checks.
+  - Filesystem `decode_png` uses `decode_png_bytes_limited` with `MAX_FILE_PNG_DIM = 2048` and `MAX_FILE_PNG_DECODED_BYTES = 16 * 1024 * 1024`, keeping pre-allocation header checks.
+- Regression tests:
+  - Kept `decode_png_bytes_rejects_oversized_dimensions_before_alloc` (inline).
+  - Added `filesystem_png_512_decodes_while_inline_rejects_and_oversized_file_rejected` verifying a valid 512×512 PNG decodes through `rasterize`, is rejected by inline `decode_png_bytes`, and a crafted 4096×4096 filesystem PNG header is rejected before allocation.
+- Note: during `shell-ui --proof`, the pre-existing 8-bit header check logged `icon: /usr/share/icons/hicolor/256x256/apps/display-im6.q16.png: unsupported png bit depth Sixteen` (unchanged scope).
+
+### 2) Menu text containment guarantee
+- Added `pub clip: Option<Rect>` and `.clip(Rect)` on `TextItem`, offset it in `Surface::offset`, and added shared `text_clip_bounds` (`ceil` left/top, `floor` right/bottom) in [lib.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/lib.rs#L83-L197).
+- CPU backend honors `item.clip` during blit in [text.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/text.rs#L139-L216) (early-exits on empty clip; rasterizes unclipped sprite with `clip: None` so sprite cache stays position/clip-independent).
+- GPU backend sets per-item `glyphon::TextArea.bounds` using `text_clip_bounds` in [gpu.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/gpu.rs#L505-L518).
+- Applied per-item clips in [menu.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/menu.rs) (title, subtitle, scroll indicators, checkmark, chevron, shortcut, label reserving shortcut/chevron gap, and tooltip pill) and bar labels in [scene.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/scene.rs) (app name, menu labels, overflow chevron, clock). Ellipsis truncation remains as the first line.
+- Added `wide_cjk_label_and_shortcut_contained_by_clip_on_cpu` in [menu.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-renderer/src/menu.rs) verifying zero pixels leak outside panel bounds and outside `label_clip` on CPU render with a wide-glyph CJK label + shortcut + submenu chevron.
+
+### 3) Submenu eligibility on refresh
+- Updated `MenuState::refresh_tray` in [menubar.rs](file:///home/hatch/workspace/matcha-eng-menubar-tray/shell-ui/src/menubar.rs#L1200-L1265) to revalidate both `pending_submenu` and existing `child` parent IDs against the rebuilt root (`self.is_entry_enabled(id, false) && self.is_submenu_entry(id)`) and direct `tree.visible_children()` lookup, clearing `child`, `pending_submenu`, and `child_focused` when a parent becomes disabled, hidden, non-submenu, removed, or (for open child) empty.
+- Added `submenu_disabled_or_hidden_during_refresh_does_not_materialize_or_stay_open` covering disabled pending response, hidden open parent, disabled open parent, and pending parent losing `submenu` flag.
+
+### Verification
+- `tray`: **8 passed, 0 failed** (`7` unit + `1` `tests/bus.rs`, `0` doc-tests)
+- `shell-renderer` (default): **45 passed, 0 failed** (`0` bin, `0` doc-tests)
+- `shell-renderer --features gpu`: compiled cleanly; `gpu::tests::second_frame_reuses_atlas_and_shaped_text` **1 passed, 0 failed**
+- `shell-ui`: **26 passed, 0 failed** (`23` lib + `3` bin, `0` doc-tests)
+- Total executed passing tests: **80/80**
+- `git diff --check`: clean (0 issues)
+- Proofs re-rendered:
+  - Phase 2: [fleet-logs/proofs-phase2](file:///home/hatch/workspace/matcha-eng-menubar-tray/fleet-logs/proofs-phase2) (9 PNGs; visually inspected [tray-menu-submenu@2x.png](file:///home/hatch/workspace/matcha-eng-menubar-tray/fleet-logs/proofs-phase2/tray-menu-submenu@2x.png))
+  - Phase 3: [fleet-logs/proofs-phase3](file:///home/hatch/workspace/matcha-eng-menubar-tray/fleet-logs/proofs-phase3) (22 PNGs; visually inspected [proof-menubar-live.png](file:///home/hatch/workspace/matcha-eng-menubar-tray/fleet-logs/proofs-phase3/proof-menubar-live.png))
+- Unchanged compiler warnings: 1 unused `mut` in `shell-renderer/examples/sheets.rs`, 3 in `surfaces-core/src/control_center.rs`.
+EXIT:0
