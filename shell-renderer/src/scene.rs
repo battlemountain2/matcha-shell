@@ -27,14 +27,14 @@ pub fn breeze_icon(rel: &str) -> PathBuf {
         return PathBuf::from(root).join(rel);
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../astra-icon-passes/breeze-6.33/icons").join(rel)
+        .join("assets/breeze-fixtures").join(rel)
 }
 pub fn owned_icon(name: &str) -> PathBuf {
     if let Ok(root) = std::env::var("MATCHA_OWNED_ICONS") {
         return PathBuf::from(root).join(name);
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../icon-redo-owned/svg").join(name)
+        .join("assets/icons-owned").join(name)
 }
 
 fn primary() -> Color { Color::from_rgba(DARK.text_primary) }
