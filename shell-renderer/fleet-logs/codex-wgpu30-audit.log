@@ -1,0 +1,910 @@
+Reading additional input from stdin. Close stdin to start the turn.
+WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.
+- To review requests yourself, run this turn from the TUI.
+- To change the thread's saved reviewer, pass `--config 'approvals_reviewer="auto_review"'` to `codex exec resume`.
+- To disable approval prompts for this and future turns, pass `--config 'approval_policy="never"'` to `codex exec resume`.
+OpenAI Codex v0.179.0
+--------
+workdir: /home/hatch/workspace/swarm2-renderer
+model: gpt-6.3-astra
+provider: openai
+approval: on-request
+sandbox: read-only
+reasoning effort: none
+reasoning summaries: none
+session id: 01a2a677-f612-76d2-867b-f76b93628298
+--------
+user
+Read-only audit, do NOT edit any file. Context: Matcha Shell renderer copy in this dir, upgrading wgpu 24 -> 30, adding cosmic-text 0.19 + glyphon 0.12 text and resvg icon textures. Locked: glass 0.88, blur owned by compositor (publish regions), dock magnification cap 1.4, clear menu bar, Mod+K (not Ctrl+K) subtle first launcher screen only, favorites row, airy two-line rows. Audit src/gpu.rs, src/scene.rs, src/lib.rs for: (1) wgpu 30 API breaking changes vs 24, (2) glyphon 0.12 integration pitfalls (atlas trim, prepare/render ordering, hi-DPI scale), (3) icon atlas + text ordering vs SDF quads, (4) vibecoded/locked-decision violations. Concise, file:line. Output only the audit.
+codex
+I’ll inspect the three files and check the version-specific API details against upstream sources. I’ll keep the audit read-only.
+exec
+/bin/bash -lc "wc -l src/{gpu,scene,lib}.rs; cat Cargo.toml; ls ~/.cargo/registry/src/* | grep -E 'wgpu-|glyphon' ; cat -n src/gpu.rs" in /home/hatch/workspace/swarm2-renderer
+ succeeded in 0ms:
+  159 src/gpu.rs
+  237 src/scene.rs
+  188 src/lib.rs
+  584 total
+[package]
+name = "matcha-render"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Matcha Shell thin wgpu renderer slice: bar, dock, launcher"
+
+[dependencies]
+matcha-theme = { path = "../matcha-shell-prototype/crates/matcha-theme" }
+wgpu = { version = "24", optional = true }
+pollster = { version = "0.4", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+
+[features]
+default = []
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
+[profile.dev]
+debug = 0
+glyphon-0.12.0
+wgpu-24.0.5
+wgpu-30.0.2
+wgpu-core-24.0.5
+wgpu-hal-24.0.4
+wgpu-types-24.0.0
+     1	//! wgpu offscreen backend: same draw list, one instanced SDF pipeline.
+     2	//! On matcha this becomes the layer-shell surface renderer (SCTK presents
+     3	//! the swapchain; pipeline/shader/draw list unchanged). Adapter strategy:
+     4	//! high-performance first (RTX 4070 Super), fallback adapter second
+     5	//! (llvmpipe/WARP) so VM/headless proof still runs where possible.
+     6	
+     7	use super::*;
+     8	
+     9	#[repr(C)]
+    10	#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    11	struct Instance {
+    12	    rect: [f32; 4],
+    13	    color: [f32; 4],
+    14	    radius: f32,
+    15	    _pad: [f32; 3],
+    16	}
+    17	
+    18	pub struct GpuRenderer {
+    19	    device: wgpu::Device,
+    20	    queue: wgpu::Queue,
+    21	    pipeline: wgpu::RenderPipeline,
+    22	    pub adapter_name: String,
+    23	    pub adapter_backend: String,
+    24	}
+    25	
+    26	impl GpuRenderer {
+    27	    pub fn new() -> Result<Self, String> {
+    28	        let instance = wgpu::Instance::default();
+    29	        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    30	            power_preference: wgpu::PowerPreference::HighPerformance,
+    31	            force_fallback_adapter: false,
+    32	            compatible_surface: None,
+    33	        }))
+    34	        .or_else(|| pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    35	            power_preference: wgpu::PowerPreference::LowPower,
+    36	            force_fallback_adapter: true,
+    37	            compatible_surface: None,
+    38	        })))
+    39	        .ok_or_else(|| "no wgpu adapter (no GPU, no fallback)".to_string())?;
+    40	        let info = adapter.get_info();
+    41	        let (device, queue) = pollster::block_on(adapter.request_device(
+    42	            &wgpu::DeviceDescriptor { label: Some("matcha-shell"), ..Default::default() },
+    43	            None,
+    44	        )).map_err(|e| e.to_string())?;
+    45	        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    46	            label: Some("matcha-sdf"), source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
+    47	        });
+    48	        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    49	            label: Some("matcha-quads"),
+    50	            layout: None,
+    51	            vertex: wgpu::VertexState {
+    52	                module: &shader, entry_point: Some("vs_main"),
+    53	                buffers: &[wgpu::VertexBufferLayout {
+    54	                    array_stride: std::mem::size_of::<Instance>() as u64,
+    55	                    step_mode: wgpu::VertexStepMode::Instance,
+    56	                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32],
+    57	                }],
+    58	                compilation_options: Default::default(),
+    59	            },
+    60	            fragment: Some(wgpu::FragmentState {
+    61	                module: &shader, entry_point: Some("fs_main"),
+    62	                targets: &[Some(wgpu::ColorTargetState {
+    63	                    format: wgpu::TextureFormat::Rgba8Unorm,
+    64	                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+    65	                    write_mask: wgpu::ColorWrites::ALL,
+    66	                })],
+    67	                compilation_options: Default::default(),
+    68	            }),
+    69	            primitive: wgpu::PrimitiveState::default(),
+    70	            depth_stencil: None,
+    71	            multisample: wgpu::MultisampleState::default(),
+    72	            multiview: None,
+    73	            cache: None,
+    74	        });
+    75	        Ok(Self { device, queue, pipeline,
+    76	                  adapter_name: info.name, adapter_backend: format!("{:?}", info.backend) })
+    77	    }
+    78	
+    79	    /// Render a surface offscreen at fractional scale, read back RGBA.
+    80	    /// Clear color = busy wallpaper stand-in (flat); geometry/alpha proof.
+    81	    pub fn render_offscreen(&self, surface: &Surface, scale: f32) -> Result<crate::cpu::Image, String> {
+    82	        let (w, h) = surface.buffer_size(scale);
+    83	        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+    84	            label: Some("matcha-offscreen"),
+    85	            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    86	            mip_level_count: 1, sample_count: 1,
+    87	            dimension: wgpu::TextureDimension::D2,
+    88	            format: wgpu::TextureFormat::Rgba8Unorm,
+    89	            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    90	            view_formats: &[],
+    91	        });
+    92	        let view = tex.create_view(&Default::default());
+    93	        // Instances in physical px; viewport uniform matches.
+    94	        let instances: Vec<Instance> = surface.quads.iter().filter(|q| q.color.3 > 0.0).map(|q| Instance {
+    95	            rect: [q.rect.x * scale, q.rect.y * scale, q.rect.w * scale, q.rect.h * scale],
+    96	            color: [q.color.0, q.color.1, q.color.2, q.color.3],
+    97	            radius: q.radius * scale, _pad: [0.0; 3],
+    98	        }).collect();
+    99	        let inst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+   100	            label: Some("instances"), size: (instances.len().max(1) * std::mem::size_of::<Instance>()) as u64,
+   101	            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+   102	        });
+   103	        self.queue.write_buffer(&inst_buf, 0, bytemuck::cast_slice(&instances));
+   104	        let uniform = [w as f32, h as f32, 0.0, 0.0];
+   105	        let uni_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+   106	            label: Some("uniforms"), size: 16,
+   107	            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+   108	        });
+   109	        self.queue.write_buffer(&uni_buf, 0, bytemuck::cast_slice(&uniform));
+   110	        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+   111	            label: None, layout: &self.pipeline.get_bind_group_layout(0),
+   112	            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uni_buf.as_entire_binding() }],
+   113	        });
+   114	        let padded_row = (w * 4).div_ceil(256) * 256;
+   115	        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+   116	            label: Some("readback"), size: (padded_row * h) as u64,
+   117	            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+   118	        });
+   119	        let mut enc = self.device.create_command_encoder(&Default::default());
+   120	        {
+   121	            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+   122	                label: Some("matcha-chrome"),
+   123	                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+   124	                    view: &view, resolve_target: None,
+   125	                    ops: wgpu::Operations {
+   126	                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.45, g: 0.55, b: 0.65, a: 1.0 }),
+   127	                        store: wgpu::StoreOp::Store,
+   128	                    },
+   129	                })],
+   130	                depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None,
+   131	            });
+   132	            pass.set_pipeline(&self.pipeline);
+   133	            pass.set_bind_group(0, &bind, &[]);
+   134	            pass.set_vertex_buffer(0, inst_buf.slice(..));
+   135	            pass.draw(0..6, 0..instances.len() as u32);
+   136	        }
+   137	        enc.copy_texture_to_buffer(
+   138	            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: Default::default(), aspect: wgpu::TextureAspect::All },
+   139	            wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout {
+   140	                offset: 0, bytes_per_row: Some(padded_row), rows_per_image: Some(h) } },
+   141	            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+   142	        );
+   143	        self.queue.submit([enc.finish()]);
+   144	        let slice = readback.slice(..);
+   145	        let (tx, rx) = std::sync::mpsc::channel();
+   146	        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+   147	        self.device.poll(wgpu::Maintain::Wait);
+   148	        rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+   149	        let data = slice.get_mapped_range();
+   150	        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+   151	        for row in 0..h {
+   152	            let start = (row * padded_row) as usize;
+   153	            rgba.extend_from_slice(&data[start..start + (w * 4) as usize]);
+   154	        }
+   155	        drop(data);
+   156	        readback.unmap();
+   157	        Ok(crate::cpu::Image { w, h, rgba })
+   158	    }
+   159	}
+
+exec
+/bin/bash -lc "cat -n src/scene.rs; cat -n src/lib.rs; cd ~/.cargo/registry/src/*; grep -A2 -E 'dependencies.(wgpu|cosmic-text)' glyphon-*/Cargo.toml; grep -E 'pub (fn|struct) (request_|get_info|get_mapped_range|poll|RenderPassDescriptor)|pub (multiview|depth_slice|.*mask:)' wgpu-30*/src/api/{instance,adapter,buffer,device,render_pass,render_pipeline}.rs" in /home/hatch/workspace/swarm2-renderer
+ succeeded in 22ms:
+     1	//! Scene builders: bar, dock, launcher draw lists in logical px.
+     2	
+     3	use super::*;
+     4	use matcha_theme::DARK;
+     5	
+     6	pub const BAR_H: f32 = 32.0;
+     7	pub const DOCK_ICON: f32 = 48.0;
+     8	pub const DOCK_GAP: f32 = 8.0;
+     9	pub const DOCK_PAD: f32 = 12.0;
+    10	pub const DOCK_SLAB_H: f32 = DOCK_ICON + 2.0 * DOCK_PAD; // 72
+    11	/// Transparent headroom above the slab so a 1.4x icon (67.2) + shadow
+    12	/// never clips. Input/blur regions exclude it (click-through, clear).
+    13	pub const DOCK_HEADROOM: f32 = 28.0;
+    14	pub const DOCK_BOTTOM_MARGIN: f32 = 10.0;
+    15	pub const LAUNCHER_W: f32 = 880.0;
+    16	pub const LAUNCHER_H: f32 = 560.0;
+    17	
+    18	fn text_bar(x: f32, y: f32, w: f32, strong: bool) -> Quad {
+    19	    // Placeholder for shaped text (Geist via cosmic-text/glyphon next slice):
+    20	    // a soft bar at cap-height so layout/spacing proof is honest.
+    21	    let c = Color::from_rgba(if strong { DARK.text_primary } else { DARK.text_secondary });
+    22	    Quad::new(Rect::new(x, y, w, if strong { 9.0 } else { 7.0 }), 3.5,
+    23	              c.with_alpha(if strong { 0.92 } else { 0.75 }), QuadKind::TextBar)
+    24	}
+    25	
+    26	/// Menu bar: clear default = NO background quad, NO blur region (locked).
+    27	/// Tinted = glass slab + blur region. Input = menu/tray hitboxes only,
+    28	/// never the full strip. Exclusive zone 32.
+    29	pub fn menu_bar(width: f32, tinted: bool, solid: bool, menus: usize, tray: usize, overflow: bool) -> Surface {
+    30	    let mut s = Surface { logical_size: (width, BAR_H), exclusive_zone: 32, ..Default::default() };
+    31	    if tinted {
+    32	        let slab = Rect::new(0.0, 0.0, width, BAR_H);
+    33	        s.quads.push(Quad::new(slab, 0.0, glass_color(solid), QuadKind::Glass));
+    34	        if !solid { s.blur_regions.push(slab); }
+    35	    }
+    36	    // App name + menus, left. Hitboxes double as input regions.
+    37	    let mut x = 14.0;
+    38	    for i in 0..=menus {
+    39	        let w = if i == 0 { 52.0 } else { 34.0 };
+    40	        s.input_regions.push(Rect::new(x - 6.0, 2.0, w + 12.0, BAR_H - 4.0));
+    41	        s.quads.push(text_bar(x, 11.5, w, i == 0));
+    42	        x += w + 18.0;
+    43	    }
+    44	    // Tray + clock, right.
+    45	    let mut rx = width - 14.0;
+    46	    rx -= 74.0; // clock
+    47	    s.input_regions.push(Rect::new(rx - 6.0, 2.0, 86.0, BAR_H - 4.0));
+    48	    s.quads.push(text_bar(rx, 11.5, 74.0, false));
+    49	    for _ in 0..tray {
+    50	        rx -= 30.0;
+    51	        s.input_regions.push(Rect::new(rx - 4.0, 2.0, 26.0, BAR_H - 4.0));
+    52	        s.quads.push(Quad::new(Rect::new(rx, 8.0, 16.0, 16.0), 5.0,
+    53	                               Color::from_rgba(DARK.text_secondary).with_alpha(0.9), QuadKind::Icon));
+    54	    }
+    55	    if overflow {
+    56	        rx -= 24.0;
+    57	        s.input_regions.push(Rect::new(rx - 4.0, 2.0, 22.0, BAR_H - 4.0));
+    58	        s.quads.push(text_bar(rx, 12.5, 12.0, false)); // chevron placeholder
+    59	    }
+    60	    s
+    61	}
+    62	
+    63	pub struct DockApp { pub color: u32, pub running: bool, pub progress: Option<f32> }
+    64	
+    65	/// Dock: fixed slab, icons grow in place (centers at rest, peak 1.4),
+    66	/// overflow into headroom. Hidden = 2px trigger strip surface only.
+    67	/// Smart auto-hide exclusive zone 0; pinned 82.
+    68	pub fn dock(apps: &[DockApp], pointer_x: Option<f32>, visible: bool, pinned: bool, solid: bool) -> Surface {
+    69	    let n = apps.len().max(1) as f32;
+    70	    let slab_w = n * DOCK_ICON + (n - 1.0) * DOCK_GAP + 2.0 * DOCK_PAD;
+    71	    if !visible {
+    72	        return Surface {
+    73	            logical_size: (slab_w, 2.0),
+    74	            input_regions: vec![Rect::new(0.0, 0.0, slab_w, 2.0)], // edge trigger
+    75	            exclusive_zone: 0,
+    76	            ..Default::default()
+    77	        };
+    78	    }
+    79	    let surf_h = DOCK_HEADROOM + DOCK_SLAB_H;
+    80	    let slab = Rect::new(0.0, DOCK_HEADROOM, slab_w, DOCK_SLAB_H);
+    81	    let mut s = Surface {
+    82	        logical_size: (slab_w, surf_h),
+    83	        exclusive_zone: if pinned { (DOCK_SLAB_H + DOCK_BOTTOM_MARGIN) as i32 } else { 0 },
+    84	        input_regions: vec![slab], // headroom click-through
+    85	        ..Default::default()
+    86	    };
+    87	    if !solid { s.blur_regions.push(slab.inset(2.0)); }
+    88	    s.quads.push(Quad::new(slab, DARK.radius_dock, glass_color(solid), QuadKind::Glass));
+    89	    s.quads.push(Quad::new(slab, DARK.radius_dock, edge_color().with_alpha(0.0), QuadKind::Hairline));
+    90	    // Icon baseline: bottom-aligned in slab so growth goes up into headroom.
+    91	    let base_y = DOCK_HEADROOM + DOCK_PAD + DOCK_ICON;
+    92	    for (i, app) in apps.iter().enumerate() {
+    93	        let cx = DOCK_PAD + DOCK_ICON / 2.0 + i as f32 * (DOCK_ICON + DOCK_GAP);
+    94	        let scale = pointer_x.map_or(1.0, |px| dock_scale((px - cx).abs()));
+    95	        let size = DOCK_ICON * scale;
+    96	        let icon = Rect::new(cx - size / 2.0, base_y - size, size, size);
+    97	        s.quads.push(Quad::new(icon, size * 0.24, Color::hex(app.color, 1.0), QuadKind::Icon));
+    98	        if app.running {
+    99	            s.quads.push(Quad::new(Rect::new(cx - 2.0, base_y + 5.0, 4.0, 4.0), 2.0,
+   100	                                   Color::from_rgba(DARK.text_primary).with_alpha(0.95), QuadKind::Dot));
+   101	        }
+   102	        if let Some(p) = app.progress {
+   103	            let w = DOCK_ICON * p.clamp(0.0, 1.0);
+   104	            s.quads.push(Quad::new(Rect::new(cx - DOCK_ICON / 2.0, base_y + 4.0, w, 3.0), 1.5,
+   105	                                   Color::from_rgba(DARK.accent_sage), QuadKind::Solid));
+   106	        }
+   107	    }
+   108	    s
+   109	}
+   110	
+   111	/// Icon texture size needed at max magnification + fractional scale:
+   112	/// ceil(48 * 1.4 * scale). 84 @1.25, 101 @1.5, 135 @2.0.
+   113	pub fn dock_icon_texture_px(scale: f32) -> u32 {
+   114	    (DOCK_ICON * 1.4 * scale).ceil() as u32
+   115	}
+   116	
+   117	/// Launcher: Raycast language. One search field, quiet sections, favorites
+   118	/// row (real icons), airy two-line rows, flat selection wash, footer with
+   119	/// one primary action + subtle Ctrl+K ONLY on first screen.
+   120	pub fn launcher(rows: usize, selected: usize, favorites: usize, first_screen: bool, solid: bool) -> Surface {
+   121	    let panel = Rect::new(0.0, 0.0, LAUNCHER_W, LAUNCHER_H);
+   122	    let mut s = Surface {
+   123	        logical_size: (LAUNCHER_W, LAUNCHER_H),
+   124	        exclusive_zone: -1,
+   125	        input_regions: vec![panel],
+   126	        ..Default::default()
+   127	    };
+   128	    if !solid { s.blur_regions.push(panel.inset(3.0)); }
+   129	    s.quads.push(Quad::new(panel, DARK.radius_launcher, glass_color(solid), QuadKind::Glass));
+   130	    // Search field
+   131	    s.quads.push(Quad::new(Rect::new(20.0, 18.0, LAUNCHER_W - 40.0, 52.0), 14.0,
+   132	                           Color::hex(0xffffff, 0.06), QuadKind::Solid));
+   133	    s.quads.push(text_bar(44.0, 39.0, 180.0, true));
+   134	    let mut y = 86.0;
+   135	    if favorites > 0 {
+   136	        s.quads.push(text_bar(24.0, y, 64.0, false)); // "Favorites" quiet header
+   137	        y += 22.0;
+   138	        for i in 0..favorites.min(6) {
+   139	            let x = 24.0 + i as f32 * 64.0;
+   140	            s.quads.push(Quad::new(Rect::new(x, y, 44.0, 44.0), 11.0,
+   141	                                   Color::hex(0x8a9a8b, 1.0), QuadKind::Icon));
+   142	        }
+   143	        y += 60.0;
+   144	    }
+   145	    s.quads.push(text_bar(24.0, y, 84.0, false)); // "Suggestions"
+   146	    y += 22.0;
+   147	    for i in 0..rows {
+   148	        let row = Rect::new(12.0, y, LAUNCHER_W - 24.0, 52.0);
+   149	        if i == selected {
+   150	            s.quads.push(Quad::new(row, 12.0, Color::hex(0xffffff, 0.09), QuadKind::Selection));
+   151	        }
+   152	        s.quads.push(Quad::new(Rect::new(24.0, y + 6.0, 40.0, 40.0), 10.0,
+   153	                               Color::hex(0x7d8fa3, 1.0), QuadKind::Icon));
+   154	        s.quads.push(text_bar(78.0, y + 12.0, 220.0, true));  // title
+   155	        s.quads.push(text_bar(78.0, y + 30.0, 150.0, false)); // subtitle (airy)
+   156	        y += 54.0;
+   157	        if y > LAUNCHER_H - 70.0 { break; }
+   158	    }
+   159	    // Footer: primary action right, subtle Ctrl+K first screen only.
+   160	    let fy = LAUNCHER_H - 40.0;
+   161	    s.quads.push(Quad::new(Rect::new(0.0, fy - 8.0, LAUNCHER_W, 1.0), 0.0,
+   162	                           edge_color().with_alpha(0.35), QuadKind::Hairline));
+   163	    s.quads.push(text_bar(LAUNCHER_W - 150.0, fy + 4.0, 110.0, true));
+   164	    if first_screen {
+   165	        // Quiet 11px hint: small, muted, out of the way.
+   166	        s.quads.push(text_bar(24.0, fy + 6.0, 44.0, false));
+   167	    }
+   168	    s
+   169	}
+   170	
+   171	#[cfg(test)]
+   172	mod tests {
+   173	    use super::*;
+   174	    fn apps(n: usize) -> Vec<DockApp> {
+   175	        (0..n).map(|i| DockApp { color: 0x889988, running: i % 2 == 0, progress: None }).collect()
+   176	    }
+   177	    #[test]
+   178	    fn clear_bar_has_no_glass_no_blur() {
+   179	        let s = menu_bar(1920.0, false, false, 4, 3, true);
+   180	        assert!(s.quads.iter().all(|q| q.kind != QuadKind::Glass));
+   181	        assert!(s.blur_regions.is_empty());
+   182	        assert_eq!(s.exclusive_zone, 32);
+   183	        // Input is hitboxes, far less than full strip.
+   184	        let input_area: f32 = s.input_regions.iter().map(|r| r.w * r.h).sum();
+   185	        assert!(input_area < 1920.0 * BAR_H * 0.6, "input {input_area}");
+   186	    }
+   187	    #[test]
+   188	    fn tinted_bar_glass_is_088() {
+   189	        let s = menu_bar(1920.0, true, false, 4, 3, false);
+   190	        let g = s.quads.iter().find(|q| q.kind == QuadKind::Glass).unwrap();
+   191	        assert!((g.color.3 - 0.88).abs() < 1e-6);
+   192	        assert_eq!(s.blur_regions.len(), 1);
+   193	        let solid = menu_bar(1920.0, true, true, 4, 3, false);
+   194	        assert!(solid.blur_regions.is_empty(), "solid needs no blur");
+   195	    }
+   196	    #[test]
+   197	    fn dock_magnification_peak_and_headroom() {
+   198	        let a = apps(8);
+   199	        let cx = DOCK_PAD + DOCK_ICON / 2.0 + 3.0 * (DOCK_ICON + DOCK_GAP);
+   200	        let s = dock(&a, Some(cx), true, false, false);
+   201	        let icons: Vec<&Quad> = s.quads.iter().filter(|q| q.kind == QuadKind::Icon).collect();
+   202	        assert!((icons[3].rect.w - 67.2).abs() < 0.01, "peak {}", icons[3].rect.w);
+   203	        assert!(icons[3].rect.y >= 0.0, "peak icon must not clip surface top");
+   204	        assert!(icons[2].rect.w > 48.0 && icons[2].rect.w < icons[3].rect.w);
+   205	        // Slab fixed, headroom excluded from input + blur.
+   206	        assert_eq!(s.input_regions[0].y, DOCK_HEADROOM);
+   207	        assert!(s.blur_regions[0].y >= DOCK_HEADROOM);
+   208	        assert_eq!(s.exclusive_zone, 0, "smart auto-hide");
+   209	        assert_eq!(dock(&a, None, true, true, false).exclusive_zone, 82, "pinned");
+   210	    }
+   211	    #[test]
+   212	    fn hidden_dock_is_trigger_strip_only() {
+   213	        let s = dock(&apps(8), None, false, false, false);
+   214	        assert_eq!(s.logical_size.1, 2.0);
+   215	        assert!(s.quads.is_empty() && s.blur_regions.is_empty());
+   216	        assert_eq!(s.input_regions.len(), 1);
+   217	    }
+   218	    #[test]
+   219	    fn dock_icon_texture_sizes() {
+   220	        assert_eq!(dock_icon_texture_px(1.0), 68);
+   221	        assert_eq!(dock_icon_texture_px(1.25), 84);
+   222	        assert_eq!(dock_icon_texture_px(1.5), 101);
+   223	        assert_eq!(dock_icon_texture_px(2.0), 135);
+   224	    }
+   225	    #[test]
+   226	    fn launcher_first_screen_ctrlk_only() {
+   227	        let first = launcher(5, 0, 6, true, false);
+   228	        let deep = launcher(5, 0, 6, false, false);
+   229	        assert_eq!(first.quads.len(), deep.quads.len() + 1, "Ctrl+K hint first screen only");
+   230	        let g = &first.quads[0];
+   231	        assert_eq!(g.kind, QuadKind::Glass);
+   232	        assert!((g.color.3 - 0.88).abs() < 1e-6);
+   233	        assert_eq!(g.radius, 28.0);
+   234	        assert_eq!(first.exclusive_zone, -1);
+   235	        assert!(first.quads.iter().any(|q| q.kind == QuadKind::Selection));
+   236	    }
+   237	}
+     1	//! Matcha Shell thin renderer slice: menu bar, dock, launcher.
+     2	//!
+     3	//! One SDF rounded-rect quad pipeline draws all chrome. The scene builder
+     4	//! is pure (logical px, token-driven) so geometry is unit-testable without
+     5	//! a GPU; the `gpu` feature renders the same draw list offscreen via wgpu,
+     6	//! and the CPU rasterizer mirrors the WGSL SDF math for pixel proofs on
+     7	//! machines with no adapter (this VM has no /dev/dri).
+     8	//!
+     9	//! Locked decisions honored: frosted glass fixed 0.88 (solid toggle),
+    10	//! blur 52 is Umbriel's job (we publish blur regions, never blur in wgpu),
+    11	//! dock magnification peak 1.4, clear menu bar default, Raycast launcher
+    12	//! with subtle Ctrl+K on first screen only, existing apps keep real/Breeze
+    13	//! icons (here: colored placeholder tiles, icon textures plug in later).
+    14	
+    15	use matcha_theme::{dock_scale, DARK, GLASS_OPACITY};
+    16	#[cfg(test)]
+    17	use matcha_theme::GLASS_ALPHA;
+    18	
+    19	pub mod scene;
+    20	pub mod cpu;
+    21	#[cfg(feature = "gpu")]
+    22	pub mod gpu;
+    23	
+    24	#[derive(Clone, Copy, Debug, PartialEq)]
+    25	pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+    26	impl Rect {
+    27	    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self { Self { x, y, w, h } }
+    28	    pub fn right(&self) -> f32 { self.x + self.w }
+    29	    pub fn bottom(&self) -> f32 { self.y + self.h }
+    30	    pub fn contains(&self, px: f32, py: f32) -> bool {
+    31	        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+    32	    }
+    33	    pub fn inset(&self, d: f32) -> Self {
+    34	        Self::new(self.x + d, self.y + d, (self.w - 2.0 * d).max(0.0), (self.h - 2.0 * d).max(0.0))
+    35	    }
+    36	}
+    37	
+    38	#[derive(Clone, Copy, Debug, PartialEq)]
+    39	pub struct Color(pub f32, pub f32, pub f32, pub f32); // linear-ish sRGB, straight alpha
+    40	impl Color {
+    41	    pub fn from_rgba(c: matcha_theme::Rgba) -> Self {
+    42	        Self(c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0, c.3 as f32 / 255.0)
+    43	    }
+    44	    pub fn hex(rgb: u32, alpha: f32) -> Self {
+    45	        Self(((rgb >> 16) & 0xff) as f32 / 255.0, ((rgb >> 8) & 0xff) as f32 / 255.0,
+    46	             (rgb & 0xff) as f32 / 255.0, alpha)
+    47	    }
+    48	    pub fn with_alpha(self, a: f32) -> Self { Self(self.0, self.1, self.2, a) }
+    49	}
+    50	
+    51	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    52	pub enum QuadKind { Glass, Solid, Icon, Dot, Selection, Hairline, TextBar }
+    53	
+    54	#[derive(Clone, Copy, Debug, PartialEq)]
+    55	pub struct Quad {
+    56	    pub rect: Rect,
+    57	    pub radius: f32,
+    58	    pub color: Color,
+    59	    pub kind: QuadKind,
+    60	}
+    61	impl Quad {
+    62	    pub fn new(rect: Rect, radius: f32, color: Color, kind: QuadKind) -> Self {
+    63	        Self { rect, radius: radius.min(rect.w / 2.0).min(rect.h / 2.0), color, kind }
+    64	    }
+    65	}
+    66	
+    67	/// A surface's full render contract for Umbriel: draw list + blur region +
+    68	/// input region. Blur region is the visible glass shape (inset rect approx
+    69	/// of the rounded shape), never the full surface, so headroom stays clear.
+    70	/// Input region is slab/panel only; transparent headroom is click-through.
+    71	#[derive(Clone, Debug, Default)]
+    72	pub struct Surface {
+    73	    pub logical_size: (f32, f32),
+    74	    pub quads: Vec<Quad>,
+    75	    pub blur_regions: Vec<Rect>,
+    76	    pub input_regions: Vec<Rect>,
+    77	    pub exclusive_zone: i32,
+    78	}
+    79	
+    80	impl Surface {
+    81	    /// Physical buffer size at fractional scale. Round once, snap edges:
+    82	    /// buffer = round(logical * scale). Pointer/sigma stay logical.
+    83	    pub fn buffer_size(&self, scale: f32) -> (u32, u32) {
+    84	        ((self.logical_size.0 * scale).round().max(1.0) as u32,
+    85	         (self.logical_size.1 * scale).round().max(1.0) as u32)
+    86	    }
+    87	}
+    88	
+    89	/// Zero idle redraws: surfaces only re-render when marked dirty.
+    90	#[derive(Default)]
+    91	pub struct FrameScheduler { dirty: bool, pub frames_rendered: u64 }
+    92	impl FrameScheduler {
+    93	    pub fn mark_dirty(&mut self) { self.dirty = true; }
+    94	    pub fn should_render(&self) -> bool { self.dirty }
+    95	    pub fn rendered(&mut self) { self.dirty = false; self.frames_rendered += 1; }
+    96	}
+    97	
+    98	pub fn glass_color(solid: bool) -> Color {
+    99	    let c = Color::from_rgba(DARK.glass_panel);
+   100	    if solid { c.with_alpha(1.0) } else { c.with_alpha(GLASS_OPACITY) }
+   101	}
+   102	pub fn edge_color() -> Color { Color::from_rgba(DARK.glass_edge).with_alpha(0.55) }
+   103	
+   104	/// WGSL for the one pipeline: instanced SDF rounded rects, analytic AA,
+   105	/// ordered dither against glass banding. Text/icons arrive as textured
+   106	/// quads in the same pass later (glyph atlas / icon cache).
+   107	pub const SHADER_WGSL: &str = r#"
+   108	struct Uniforms { viewport: vec2<f32>, _pad: vec2<f32> }
+   109	@group(0) @binding(0) var<uniform> u: Uniforms;
+   110	struct VsIn {
+   111	  @location(0) rect: vec4<f32>,   // x, y, w, h logical px
+   112	  @location(1) color: vec4<f32>,
+   113	  @location(2) radius: f32,
+   114	}
+   115	struct VsOut {
+   116	  @builtin(position) pos: vec4<f32>,
+   117	  @location(0) local: vec2<f32>,
+   118	  @location(1) half: vec2<f32>,
+   119	  @location(2) color: vec4<f32>,
+   120	  @location(3) radius: f32,
+   121	}
+   122	@vertex fn vs_main(in: VsIn, @builtin(vertex_index) vi: u32) -> VsOut {
+   123	  var corners = array<vec2<f32>, 6>(
+   124	    vec2(0.0,0.0), vec2(1.0,0.0), vec2(0.0,1.0),
+   125	    vec2(0.0,1.0), vec2(1.0,0.0), vec2(1.0,1.0));
+   126	  let c = corners[vi];
+   127	  let px = in.rect.xy + c * in.rect.zw;
+   128	  var out: VsOut;
+   129	  out.pos = vec4(px / u.viewport * 2.0 - 1.0, 0.0, 1.0);
+   130	  out.pos.y = -out.pos.y;
+   131	  out.local = (c - 0.5) * in.rect.zw;
+   132	  out.half = in.rect.zw * 0.5;
+   133	  out.color = in.color;
+   134	  out.radius = in.radius;
+   135	  return out;
+   136	}
+   137	fn sd_round_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+   138	  let q = abs(p) - b + r;
+   139	  return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+   140	}
+   141	@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+   142	  let d = sd_round_box(in.local, in.half, in.radius);
+   143	  let aa = fwidth(d);
+   144	  let cover = 1.0 - smoothstep(-aa, aa, d);
+   145	  if (cover <= 0.0) { discard; }
+   146	  // 4x4 Bayer dither, +-0.5/255: kills banding on frosted glass.
+   147	  let bayer = array<f32,16>(0.,8.,2.,10.,12.,4.,14.,6.,3.,11.,1.,9.,15.,7.,13.,5.);
+   148	  let idx = u32(in.pos.x) % 4u + (u32(in.pos.y) % 4u) * 4u;
+   149	  let dith = (bayer[idx] / 16.0 - 0.5) / 255.0;
+   150	  let rgb = in.color.rgb + vec3(dith);
+   151	  return vec4(rgb, in.color.a * cover);
+   152	}
+   153	"#;
+   154	
+   155	#[cfg(test)]
+   156	mod tests {
+   157	    use super::*;
+   158	    #[test]
+   159	    fn locked_tokens_flow_into_glass() {
+   160	        assert_eq!(GLASS_OPACITY, 0.88);
+   161	        assert_eq!(GLASS_ALPHA, 224);
+   162	        assert!((glass_color(false).3 - 0.88).abs() < 1e-6);
+   163	        assert_eq!(glass_color(true).3, 1.0, "solid toggle");
+   164	        assert!((dock_scale(0.0) - 1.4).abs() < 1e-6);
+   165	    }
+   166	    #[test]
+   167	    fn fractional_buffer_sizes() {
+   168	        let s = Surface { logical_size: (880.0, 72.0), ..Default::default() };
+   169	        assert_eq!(s.buffer_size(1.0), (880, 72));
+   170	        assert_eq!(s.buffer_size(1.25), (1100, 90));
+   171	        assert_eq!(s.buffer_size(1.5), (1320, 108));
+   172	        assert_eq!(s.buffer_size(2.0), (1760, 144));
+   173	    }
+   174	    #[test]
+   175	    fn zero_idle_redraws() {
+   176	        let mut f = FrameScheduler::default();
+   177	        assert!(!f.should_render());
+   178	        f.mark_dirty(); assert!(f.should_render());
+   179	        f.rendered(); assert!(!f.should_render());
+   180	        assert_eq!(f.frames_rendered, 1);
+   181	    }
+   182	    #[test]
+   183	    fn shader_has_sdf_aa_and_dither() {
+   184	        assert!(SHADER_WGSL.contains("sd_round_box"));
+   185	        assert!(SHADER_WGSL.contains("fwidth"));
+   186	        assert!(SHADER_WGSL.contains("bayer"));
+   187	    }
+   188	}
+[dependencies.cosmic-text]
+version = "0.19"
+
+--
+[dependencies.wgpu]
+version = "30.0.0"
+features = ["wgsl"]
+--
+[dev-dependencies.wgpu]
+version = "30.0.0"
+
+wgpu-30.0.2/src/api/instance.rs:    pub fn request_adapter(
+wgpu-30.0.2/src/api/instance.rs:    pub fn poll_all(&self, force_wait: bool) -> bool {
+wgpu-30.0.2/src/api/adapter.rs:    pub fn request_device(
+wgpu-30.0.2/src/api/adapter.rs:    pub fn get_info(&self) -> AdapterInfo {
+wgpu-30.0.2/src/api/buffer.rs:    pub fn get_mapped_range<S: RangeBounds<BufferAddress>>(
+wgpu-30.0.2/src/api/buffer.rs:    pub fn get_mapped_range_mut<S: RangeBounds<BufferAddress>>(
+wgpu-30.0.2/src/api/buffer.rs:    pub fn get_mapped_range(&self) -> Result<BufferView, MapRangeError> {
+wgpu-30.0.2/src/api/buffer.rs:    pub fn get_mapped_range_mut(&self) -> Result<BufferViewMut, MapRangeError> {
+wgpu-30.0.2/src/api/device.rs:    pub fn poll(&self, poll_type: PollType) -> Result<crate::PollStatus, crate::PollError> {
+wgpu-30.0.2/src/api/render_pass.rs:    pub depth_slice: Option<u32>,
+wgpu-30.0.2/src/api/render_pass.rs:pub struct RenderPassDescriptor<'a> {
+wgpu-30.0.2/src/api/render_pass.rs:    pub multiview_mask: Option<NonZeroU32>,
+wgpu-30.0.2/src/api/render_pipeline.rs:    pub multiview_mask: Option<NonZeroU32>,
+wgpu-30.0.2/src/api/render_pipeline.rs:    pub multiview: Option<NonZeroU32>,
+
+exec
+/bin/bash -lc "cd ~/.cargo/registry/src/*; grep -E '    pub [a-z_]+:' wgpu-30*/src/api/render_pipeline.rs; grep -A5 'pub fn request_' wgpu-30*/src/api/{instance,adapter}.rs; grep -nE 'trim|submit|prepare|render\\(' glyphon-*/examples/hello-world.rs; grep -nE 'clear\\(|scale|physical' glyphon-*/src/text_render.rs | head -20; grep -nE 'pub fn (create_|write_buffer)' wgpu-30*/src/api/{device,queue}.rs | head -22" in /home/hatch/workspace/swarm2-renderer
+ succeeded in 0ms:
+    pub array_stride: BufferAddress,
+    pub step_mode: VertexStepMode,
+    pub attributes: &'a [VertexAttribute],
+    pub module: &'a ShaderModule,
+    pub entry_point: Option<&'a str>,
+    pub compilation_options: PipelineCompilationOptions<'a>,
+    pub buffers: &'a [Option<VertexBufferLayout<'a>>],
+    pub module: &'a ShaderModule,
+    pub entry_point: Option<&'a str>,
+    pub compilation_options: PipelineCompilationOptions<'a>,
+    pub targets: &'a [Option<ColorTargetState>],
+    pub module: &'a ShaderModule,
+    pub entry_point: Option<&'a str>,
+    pub compilation_options: PipelineCompilationOptions<'a>,
+    pub module: &'a ShaderModule,
+    pub entry_point: Option<&'a str>,
+    pub compilation_options: PipelineCompilationOptions<'a>,
+    pub label: Label<'a>,
+    pub layout: Option<&'a PipelineLayout>,
+    pub vertex: VertexState<'a>,
+    pub primitive: PrimitiveState,
+    pub depth_stencil: Option<DepthStencilState>,
+    pub multisample: MultisampleState,
+    pub fragment: Option<FragmentState<'a>>,
+    pub multiview_mask: Option<NonZeroU32>,
+    pub cache: Option<&'a PipelineCache>,
+    pub label: Label<'a>,
+    pub layout: Option<&'a PipelineLayout>,
+    pub task: Option<TaskState<'a>>,
+    pub mesh: MeshState<'a>,
+    pub primitive: PrimitiveState,
+    pub depth_stencil: Option<DepthStencilState>,
+    pub multisample: MultisampleState,
+    pub fragment: Option<FragmentState<'a>>,
+    pub multiview: Option<NonZeroU32>,
+    pub cache: Option<&'a PipelineCache>,
+wgpu-30.0.2/src/api/instance.rs:    pub fn request_adapter(
+wgpu-30.0.2/src/api/instance.rs-        &self,
+wgpu-30.0.2/src/api/instance.rs-        options: &RequestAdapterOptions<'_, '_>,
+wgpu-30.0.2/src/api/instance.rs-    ) -> impl Future<Output = Result<Adapter, RequestAdapterError>> + WasmNotSend {
+wgpu-30.0.2/src/api/instance.rs-        let future = self.inner.request_adapter(options);
+wgpu-30.0.2/src/api/instance.rs-        async move { future.await.map(|adapter| Adapter { inner: adapter }) }
+--
+wgpu-30.0.2/src/api/adapter.rs:    pub fn request_device(
+wgpu-30.0.2/src/api/adapter.rs-        &self,
+wgpu-30.0.2/src/api/adapter.rs-        desc: &DeviceDescriptor<'_>,
+wgpu-30.0.2/src/api/adapter.rs-    ) -> impl Future<Output = Result<(Device, Queue), RequestDeviceError>> + WasmNotSend {
+wgpu-30.0.2/src/api/adapter.rs-        let device = self.inner.request_device(desc);
+wgpu-30.0.2/src/api/adapter.rs-        async move {
+186:                    .prepare(
+253:                    text_renderer.render(atlas, viewport, &mut pass).unwrap();
+256:                queue.submit(Some(encoder.finish()));
+259:                atlas.trim();
+138:        self.glyph_vertices.clear();
+172:                let x = text_area.left + (glyph.left * text_area.scale);
+173:                let y = text_area.top + (glyph.top * text_area.scale);
+174:                let width = (glyph.width * text_area.scale).round() as u16;
+175:                let height = (glyph.height * text_area.scale).round() as u16;
+177:                let (x, y, x_bin, y_bin) = if glyph.snap_to_physical_pixel {
+207:                        scale_factor: text_area.scale,
+224:                            scale: text_area.scale,
+248:                let start_y_physical = (text_area.top + (run.line_top * text_area.scale)) as i32;
+249:                let end_y_physical = start_y_physical + (run.line_height * text_area.scale) as i32;
+251:                start_y_physical <= text_area.bounds.bottom
+252:                    && text_area.bounds.top <= end_y_physical
+263:                    let physical_glyph =
+264:                        glyph.physical((text_area.left, text_area.top), text_area.scale);
+275:                            x: physical_glyph.x,
+276:                            y: physical_glyph.y,
+280:                            cache_key: GlyphonCacheKey::Text(physical_glyph.cache_key),
+281:                            scale_factor: text_area.scale,
+287:                                .get_image_uncached(system.font_system, physical_glyph.cache_key)?;
+426:    scale_factor: f32,
+wgpu-30.0.2/src/api/device.rs:139:    pub fn create_shader_module(&self, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
+wgpu-30.0.2/src/api/device.rs:207:    pub fn create_command_encoder(&self, desc: &CommandEncoderDescriptor<'_>) -> CommandEncoder {
+wgpu-30.0.2/src/api/device.rs:219:    pub fn create_render_bundle_encoder<'a>(
+wgpu-30.0.2/src/api/device.rs:232:    pub fn create_bind_group(&self, desc: &BindGroupDescriptor<'_>) -> BindGroup {
+wgpu-30.0.2/src/api/device.rs:239:    pub fn create_bind_group_layout(
+wgpu-30.0.2/src/api/device.rs:249:    pub fn create_pipeline_layout(&self, desc: &PipelineLayoutDescriptor<'_>) -> PipelineLayout {
+wgpu-30.0.2/src/api/device.rs:256:    pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
+wgpu-30.0.2/src/api/device.rs:263:    pub fn create_mesh_pipeline(&self, desc: &MeshPipelineDescriptor<'_>) -> RenderPipeline {
+wgpu-30.0.2/src/api/device.rs:270:    pub fn create_compute_pipeline(&self, desc: &ComputePipelineDescriptor<'_>) -> ComputePipeline {
+wgpu-30.0.2/src/api/device.rs:277:    pub fn create_buffer(&self, desc: &BufferDescriptor<'_>) -> Buffer {
+wgpu-30.0.2/src/api/device.rs:294:    pub fn create_texture(&self, desc: &TextureDescriptor<'_>) -> Texture {
+wgpu-30.0.2/src/api/device.rs:403:    pub fn create_texture_from_webgpu_handle(
+wgpu-30.0.2/src/api/device.rs:432:    pub fn create_external_texture(
+wgpu-30.0.2/src/api/device.rs:489:    pub fn create_sampler(&self, desc: &SamplerDescriptor<'_>) -> Sampler {
+wgpu-30.0.2/src/api/device.rs:496:    pub fn create_query_set(&self, desc: &QuerySetDescriptor<'_>) -> QuerySet {
+wgpu-30.0.2/src/api/device.rs:754:    pub fn create_blas(
+wgpu-30.0.2/src/api/device.rs:777:    pub fn create_tlas(&self, desc: &CreateTlasDescriptor<'_>) -> Tlas {
+wgpu-30.0.2/src/api/queue.rs:176:    pub fn write_buffer(&self, buffer: &Buffer, offset: BufferAddress, data: &[u8]) {
+wgpu-30.0.2/src/api/queue.rs:214:    pub fn write_buffer_with(
+
+web search: 
+web search: https://docs.rs/wgpu/30.0.2/wgpu/struct.RequestAdapterOptions.html
+exec
+/bin/bash -lc "cd ~/.cargo/registry/src/*; grep -A5 'RequestAdapterOptions {' glyphon-*/examples/hello-world.rs; grep -r 'wait_indefinitely\\|experimental_features:' wgpu-30*/src | head; grep -A5 'pub fn set_bind_group\\|pub fn set_vertex_buffer' wgpu-30*/src/api/render_pass.rs; grep -A10 'pub struct RenderPassDescriptor' wgpu-30*/src/api/render_pass.rs; grep -A6 'pub fn map_async' wgpu-30*/src/api/buffer.rs | tail -7" in /home/hatch/workspace/swarm2-renderer
+ succeeded in 38ms:
+    pub fn set_bind_group<'a, BG>(&mut self, index: u32, bind_group: BG, offsets: &[DynamicOffset])
+    where
+        Option<&'a BindGroup>: From<BG>,
+    {
+        let bg: Option<&'a BindGroup> = bind_group.into();
+        let bg = bg.map(|bg| &bg.inner);
+--
+    pub fn set_vertex_buffer<'b, B>(&mut self, slot: u32, buffer_slice: B)
+    where
+        Option<BufferSlice<'b>>: From<B>,
+    {
+        let buffer_slice: Option<BufferSlice<'b>> = buffer_slice.into();
+        if let Some(buffer_slice) = buffer_slice {
+pub struct RenderPassDescriptor<'a> {
+    /// Debug label of the render pass. This will show up in graphics debuggers for easy identification.
+    pub label: Label<'a>,
+    /// The color attachments of the render pass.
+    pub color_attachments: &'a [Option<RenderPassColorAttachment<'a>>],
+    /// The depth and stencil attachment of the render pass, if any.
+    pub depth_stencil_attachment: Option<RenderPassDepthStencilAttachment<'a>>,
+    /// Defines which timestamp values will be written for this pass, and where to write them to.
+    ///
+    /// Requires [`Features::TIMESTAMP_QUERY`] to be enabled.
+    pub timestamp_writes: Option<RenderPassTimestampWrites<'a>>,
+    pub fn map_async(
+        &self,
+        mode: MapMode,
+        callback: impl FnOnce(Result<(), BufferAsyncError>) + WasmNotSend + 'static,
+    ) {
+        let mut mc = self.buffer.map_context.lock();
+        if mc.mapped_range.is_some() {
+
+exec
+/bin/bash -lc "cd ~/.cargo/registry/src/*; grep -A7 'RequestAdapterOptions {' wgpu-30*/src/util/init.rs; grep 'pub .*:' wgpu-30*/src/api/render_pass.rs | tail -10; grep -n 'ColorMode\\|is_srgb' glyphon-*/src/text_atlas.rs" in /home/hatch/workspace/swarm2-renderer
+ succeeded in 0ms:
+                .request_adapter(&RequestAdapterOptions {
+                    power_preference: crate::PowerPreference::from_env().unwrap_or_default(),
+                    compatible_surface,
+                    ..Default::default()
+                })
+                .await
+        }
+    }
+    pub ops: Operations<Color>,
+    pub view: &'tex TextureView,
+    pub depth_ops: Option<Operations<f32>>,
+    pub stencil_ops: Option<Operations<u32>>,
+    pub label: Label<'a>,
+    pub color_attachments: &'a [Option<RenderPassColorAttachment<'a>>],
+    pub depth_stencil_attachment: Option<RenderPassDepthStencilAttachment<'a>>,
+    pub timestamp_writes: Option<RenderPassTimestampWrites<'a>>,
+    pub occlusion_query_set: Option<&'a QuerySet>,
+    pub multiview_mask: Option<NonZeroU32>,
+261:pub enum ColorMode {
+289:    pub(crate) color_mode: ColorMode,
+295:        Self::with_color_mode(device, queue, cache, format, ColorMode::Accurate)
+298:    /// Creates a new [`TextAtlas`] with the given [`ColorMode`].
+304:        color_mode: ColorMode,
+311:                    ColorMode::Accurate => true,
+312:                    ColorMode::Web => false,
+
+codex
+## P0 — wgpu 30 compile blockers
+
+| Location | Finding |
+|---|---|
+| `src/gpu.rs:29–39` | `request_adapter` returns `Result`. Use `.or_else(\|_\| …)` and `.map_err(…)?`. Preserve fallback diagnostics. |
+| `src/gpu.rs:41–44` | Remove the second `None` argument from `request_device`. |
+| `src/gpu.rs:53–57` | Vertex buffer layouts now require `&[Some(wgpu::VertexBufferLayout { … })]`. |
+| `src/gpu.rs:72` | Rename `multiview` to `multiview_mask`. |
+| `src/gpu.rs:123–130` | Add `depth_slice: None` to the color attachment and `multiview_mask: None` to the pass descriptor. |
+| `src/gpu.rs:147–149` | Replace `Maintain::Wait` with `PollType::wait_indefinitely()`. Propagate both `poll()` and `get_mapped_range()` errors before receiving/indexing. |
+
+Verified against locally cached wgpu 30.0.2 source. Glyphon 0.12.0 depends on wgpu 30 and cosmic-text 0.19.
+
+## P1 — Glyphon integration
+
+- **`src/gpu.rs:18–24,81`** — Persistent mutable state required for `FontSystem`, `SwashCache`, `Viewport`, `TextAtlas`, and `TextRenderer`. Change rendering to `&mut self` or provide separate mutable rendering state. Avoid rebuilding caches per frame.
+- **`src/gpu.rs:119–143`** — Update viewport → prepare all text areas → begin pass → draw chrome/icons → render text → submit → `atlas.trim()`. Each `prepare()` clears previously prepared glyph vertices. Never trim between preparation and rendering. [Glyphon API](https://docs.rs/glyphon/0.12.0/glyphon/struct.TextRenderer.html)
+- **`src/gpu.rs:81–98`, `src/lib.rs:80–86`** — Keep cosmic-text metrics and layout logical. Set glyphon viewport to physical `(w,h)`, multiply origins and clipping bounds by scale, and set `TextArea.scale = scale`. Avoid double scaling.
+- **`src/scene.rs:38–48,154–155`** — Fixed placeholder widths and cap-height offsets cannot substitute for shaped text measurements. Measure menu hitboxes, establish line metrics, and constrain overflow.
+
+## P1 — Icon atlas and compositing
+
+- **`src/lib.rs:51–78`, `src/scene.rs:63,120`** — Scene contract lacks text payloads, icon identities, and texture references. Counts and colors cannot represent actual applications, favorites, or labels.
+- **`src/gpu.rs:94–98,132–135`** — Single SDF batch currently consumes every visible quad. Exclude replaced `TextBar`/`Icon` placeholders. Preserve explicit ordering of background/selection → textured icons → foreground indicators → glyphon text. Use `Load` for subsequent passes.
+- **`src/gpu.rs:63–65`, `src/lib.rs:39`** — resvg/tiny-skia produces premultiplied RGBA. Reusing straight-alpha SDF blending will darken icon edges. Use premultiplied blending for icons and padded atlas entries to prevent filtering bleed.
+- **`src/scene.rs:92–105,113–115`** — Magnified neighboring icons overlap. Draw the focused icon last. Rasterize at existing peak-size helper resolution and cache by asset and physical size.
+- **`src/gpu.rs:126`** — Opaque wallpaper clear destroys output transparency. Valid for the current proof only. Production compositor surfaces require transparent clear.
+
+## P1/P2 — Locked decisions and polish
+
+- **`src/lib.rs:12`, `src/scene.rs:119,159,166,226–229` — Wrong shortcut.** Replace Ctrl+K references with **Mod+K**. First-screen gating is correct. Existing test checks quad count only and cannot detect incorrect shortcut text.
+- **`src/scene.rs:135–155`** — Favorites and airy two-line geometry exist, but identical colored tiles and text bars remain placeholders. Preserve this structure with real icons and shaped labels.
+- **`src/scene.rs:147–161`** — Row overflow check occurs after emission. Without favorites, the eighth row ends at `538`, overlapping the footer divider at `512`. Check row bottom before drawing.
+- **`src/scene.rs:89`, `src/gpu.rs:94`** — Dock hairline has zero alpha and is immediately filtered out. Dead decoration.
+- **`src/lib.rs:111`, `src/gpu.rs:93–97`** — WGSL comment incorrectly labels physical instance coordinates as logical.
+
+**Locked decisions passing:** glass opacity `0.88` (`lib.rs:98–101`), compositor-owned blur regions (`scene.rs:34,87,128`), dock peak `1.4` (`scene.rs:94–95,197–204`), and clear untinted menu bar (`scene.rs:31–35`).
+
+Static read-only audit. No edits or build performed.
+tokens used
+20,555
+## P0 — wgpu 30 compile blockers
+
+| Location | Finding |
+|---|---|
+| `src/gpu.rs:29–39` | `request_adapter` returns `Result`. Use `.or_else(\|_\| …)` and `.map_err(…)?`. Preserve fallback diagnostics. |
+| `src/gpu.rs:41–44` | Remove the second `None` argument from `request_device`. |
+| `src/gpu.rs:53–57` | Vertex buffer layouts now require `&[Some(wgpu::VertexBufferLayout { … })]`. |
+| `src/gpu.rs:72` | Rename `multiview` to `multiview_mask`. |
+| `src/gpu.rs:123–130` | Add `depth_slice: None` to the color attachment and `multiview_mask: None` to the pass descriptor. |
+| `src/gpu.rs:147–149` | Replace `Maintain::Wait` with `PollType::wait_indefinitely()`. Propagate both `poll()` and `get_mapped_range()` errors before receiving/indexing. |
+
+Verified against locally cached wgpu 30.0.2 source. Glyphon 0.12.0 depends on wgpu 30 and cosmic-text 0.19.
+
+## P1 — Glyphon integration
+
+- **`src/gpu.rs:18–24,81`** — Persistent mutable state required for `FontSystem`, `SwashCache`, `Viewport`, `TextAtlas`, and `TextRenderer`. Change rendering to `&mut self` or provide separate mutable rendering state. Avoid rebuilding caches per frame.
+- **`src/gpu.rs:119–143`** — Update viewport → prepare all text areas → begin pass → draw chrome/icons → render text → submit → `atlas.trim()`. Each `prepare()` clears previously prepared glyph vertices. Never trim between preparation and rendering. [Glyphon API](https://docs.rs/glyphon/0.12.0/glyphon/struct.TextRenderer.html)
+- **`src/gpu.rs:81–98`, `src/lib.rs:80–86`** — Keep cosmic-text metrics and layout logical. Set glyphon viewport to physical `(w,h)`, multiply origins and clipping bounds by scale, and set `TextArea.scale = scale`. Avoid double scaling.
+- **`src/scene.rs:38–48,154–155`** — Fixed placeholder widths and cap-height offsets cannot substitute for shaped text measurements. Measure menu hitboxes, establish line metrics, and constrain overflow.
+
+## P1 — Icon atlas and compositing
+
+- **`src/lib.rs:51–78`, `src/scene.rs:63,120`** — Scene contract lacks text payloads, icon identities, and texture references. Counts and colors cannot represent actual applications, favorites, or labels.
+- **`src/gpu.rs:94–98,132–135`** — Single SDF batch currently consumes every visible quad. Exclude replaced `TextBar`/`Icon` placeholders. Preserve explicit ordering of background/selection → textured icons → foreground indicators → glyphon text. Use `Load` for subsequent passes.
+- **`src/gpu.rs:63–65`, `src/lib.rs:39`** — resvg/tiny-skia produces premultiplied RGBA. Reusing straight-alpha SDF blending will darken icon edges. Use premultiplied blending for icons and padded atlas entries to prevent filtering bleed.
+- **`src/scene.rs:92–105,113–115`** — Magnified neighboring icons overlap. Draw the focused icon last. Rasterize at existing peak-size helper resolution and cache by asset and physical size.
+- **`src/gpu.rs:126`** — Opaque wallpaper clear destroys output transparency. Valid for the current proof only. Production compositor surfaces require transparent clear.
+
+## P1/P2 — Locked decisions and polish
+
+- **`src/lib.rs:12`, `src/scene.rs:119,159,166,226–229` — Wrong shortcut.** Replace Ctrl+K references with **Mod+K**. First-screen gating is correct. Existing test checks quad count only and cannot detect incorrect shortcut text.
+- **`src/scene.rs:135–155`** — Favorites and airy two-line geometry exist, but identical colored tiles and text bars remain placeholders. Preserve this structure with real icons and shaped labels.
+- **`src/scene.rs:147–161`** — Row overflow check occurs after emission. Without favorites, the eighth row ends at `538`, overlapping the footer divider at `512`. Check row bottom before drawing.
+- **`src/scene.rs:89`, `src/gpu.rs:94`** — Dock hairline has zero alpha and is immediately filtered out. Dead decoration.
+- **`src/lib.rs:111`, `src/gpu.rs:93–97`** — WGSL comment incorrectly labels physical instance coordinates as logical.
+
+**Locked decisions passing:** glass opacity `0.88` (`lib.rs:98–101`), compositor-owned blur regions (`scene.rs:34,87,128`), dock peak `1.4` (`scene.rs:94–95,197–204`), and clear untinted menu bar (`scene.rs:31–35`).
+
+Static read-only audit. No edits or build performed.
+exit:0

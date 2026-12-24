@@ -1,0 +1,49 @@
+   Compiling matcha-render v0.2.0 (/home/hatch/workspace/swarm2-renderer)
+    Finished `test` profile [unoptimized] target(s) in 2.10s
+     Running unittests src/lib.rs (target/debug/build/matcha-render/6d9474348299e82e/out/matcha_render-6d9474348299e82e)
+
+running 29 tests
+test cpu::tests::dock_peak_icon_present_headroom_clear ... ok
+test cpu::tests::glass_pixel_is_088_blend ... ok
+test icons::tests::async_loader_fills_cache ... ok
+test icons::tests::atlas_grows_until_shelf_packing_fits ... ok
+test icons::tests::atlas_packs_without_overlap ... ok
+test icons::tests::breeze_svg_rasterizes_at_magnification_size ... ok
+test icons::tests::cache_keyed_by_scale_and_prewarm_no_pop_in ... ok
+test icons::tests::cache_retain_and_invalidate ... ok
+test cpu::tests::real_text_and_icons_draw_pixels ... ok
+test icons::tests::png_icon_decodes_and_resizes ... ok
+test icons::tests::symbolic_tray_icon_has_alpha_shape ... ok
+test scene::tests::clear_bar_has_no_glass_no_blur_real_text_and_tray ... ok
+test scene::tests::dock_icon_texture_sizes ... ok
+test scene::tests::dock_magnification_peak_and_headroom ... ok
+test scene::tests::hidden_dock_is_trigger_strip_only ... ok
+test scene::tests::icon_raster_px_is_ceil_logical_scale_headroom ... ok
+test scene::tests::launcher_first_screen_modk_only ... ok
+test scene::tests::tinted_bar_glass_is_088 ... ok
+test tests::fractional_buffer_sizes ... ok
+test tests::locked_tokens_flow_into_glass ... ok
+test tests::shader_has_sdf_aa_and_dither ... ok
+test tests::zero_idle_redraws ... ok
+test icons::tests::owned_svg_rasterizes ... ok
+test cpu::tests::solid_toggle_is_opaque ... ok
+test text::tests::glyphs_rasterize_to_pixels ... ok
+test text::tests::font_report_is_honest ... ok
+test text::tests::mono_digits_are_tabular_width ... ok
+test text::tests::shaping_measures_real_text ... ok
+test cpu::tests::fractional_scale_renders ... ok
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.50s
+
+     Running unittests src/main.rs (target/debug/build/matcha-render/1be488dfd6a16443/out/matcha_render-1be488dfd6a16443)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests matcha_render
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

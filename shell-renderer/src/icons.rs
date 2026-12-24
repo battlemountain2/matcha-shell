@@ -1,0 +1,409 @@
+//! Real icon textures: Breeze SVG (existing apps, untouched), Matcha-owned
+//! SVG (shell surfaces only), PNG icons. Rasterized with resvg at
+//! ceil(logical * scale * headroom) px; dock headroom is the locked 1.4
+//! magnification peak, so the peak frame downsamples, never upscales.
+//!
+//! Cache is keyed by (path, raster_px) — scale changes re-rasterize once,
+//! magnification animation never does. `IconLoader` rasterizes on a worker
+//! thread; callers `prewarm` the visible set before first frame so icons
+//! never pop in, and `poll` folds finished rasters into the cache.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct RgbaImage {
+    pub w: u32,
+    pub h: u32,
+    /// Straight (non-premultiplied) RGBA8, sRGB.
+    pub rgba: Vec<u8>,
+}
+impl RgbaImage {
+    /// Fraction of pixels with meaningful alpha (proof an icon drew).
+    pub fn coverage(&self) -> f32 {
+        let n = self.rgba.chunks_exact(4).filter(|p| p[3] > 16).count();
+        n as f32 / (self.w * self.h).max(1) as f32
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct IconKey {
+    pub path: PathBuf,
+    pub px: u32,
+}
+impl IconKey {
+    pub fn new(path: impl Into<PathBuf>, px: u32) -> Self {
+        Self { path: path.into(), px }
+    }
+}
+
+/// Rasterize one icon file to a square `px` image. SVG via resvg
+/// (aspect preserved, centered); PNG decoded then bilinear-resized.
+pub fn rasterize(path: &Path, px: u32) -> Result<RgbaImage, String> {
+    let px = px.max(1);
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "svg" => rasterize_svg(path, px),
+        "png" => {
+            let img = decode_png(path)?;
+            Ok(resize_bilinear(&img, px, px))
+        }
+        other => Err(format!("unsupported icon format .{other}: {}", path.display())),
+    }
+}
+
+fn rasterize_svg(path: &Path, px: u32) -> Result<RgbaImage, String> {
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let opt = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(&data, &opt, &resvg::usvg::Resolvers::default())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let size = tree.size();
+    let scale = (px as f32 / size.width()).min(px as f32 / size.height());
+    let (dw, dh) = (size.width() * scale, size.height() * scale);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(px, px)
+        .ok_or_else(|| format!("pixmap {px}x{px} failed"))?;
+    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale)
+        .post_translate((px as f32 - dw) / 2.0, (px as f32 - dh) / 2.0);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    // tiny-skia is premultiplied; demultiply to straight alpha.
+    let mut rgba = pixmap.take();
+    for p in rgba.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a > 0 && a < 255 {
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    Ok(RgbaImage { w: px, h: px, rgba })
+}
+
+fn decode_png(path: &Path) -> Result<RgbaImage, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+        .read_info().map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut buf = vec![0u8; reader.output_buffer_size().ok_or("png too large")?];
+    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    buf.truncate(info.buffer_size());
+    let (w, h) = (info.width, info.height);
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => buf.chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        png::ColorType::GrayscaleAlpha => buf.chunks_exact(2)
+            .flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        png::ColorType::Grayscale => buf.iter()
+            .flat_map(|&v| [v, v, v, 255]).collect(),
+        other => return Err(format!("{}: unsupported png color type {other:?}", path.display())),
+    };
+    if info.bit_depth != png::BitDepth::Eight {
+        return Err(format!("{}: unsupported png bit depth {:?}", path.display(), info.bit_depth));
+    }
+    Ok(RgbaImage { w, h, rgba })
+}
+
+/// Bilinear resize with alpha-weighted color (no dark fringes).
+pub fn resize_bilinear(src: &RgbaImage, dw: u32, dh: u32) -> RgbaImage {
+    let mut rgba = vec![0u8; (dw * dh * 4) as usize];
+    for y in 0..dh {
+        let sy = (y as f32 + 0.5) * src.h as f32 / dh as f32 - 0.5;
+        for x in 0..dw {
+            let sx = (x as f32 + 0.5) * src.w as f32 / dw as f32 - 0.5;
+            let (x0, y0) = (sx.floor() as i32, sy.floor() as i32);
+            let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+            let mut acc = [0f32; 4];
+            for (dx, dy, wgt) in [
+                (0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)),
+                (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy),
+            ] {
+                let cx = (x0 + dx).clamp(0, src.w as i32 - 1) as u32;
+                let cy = (y0 + dy).clamp(0, src.h as i32 - 1) as u32;
+                let i = ((cy * src.w + cx) * 4) as usize;
+                let a = src.rgba[i + 3] as f32 / 255.0;
+                for c in 0..3 { acc[c] += src.rgba[i + c] as f32 * a * wgt; }
+                acc[3] += src.rgba[i + 3] as f32 * wgt;
+            }
+            let o = ((y * dw + x) * 4) as usize;
+            let a = acc[3] / 255.0;
+            for c in 0..3 {
+                rgba[o + c] = if a > 0.001 { (acc[c] / a).round().min(255.0) as u8 } else { 0 };
+            }
+            rgba[o + 3] = acc[3].round().min(255.0) as u8;
+        }
+    }
+    RgbaImage { w: dw, h: dh, rgba }
+}
+
+/// Synchronous cache + stats. The render loop only reads; fills happen in
+/// `prewarm` (before first frame) or `IconLoader::poll` (between frames).
+#[derive(Default)]
+pub struct IconCache {
+    map: HashMap<IconKey, Arc<RgbaImage>>,
+    pub hits: u64,
+    pub misses: u64,
+}
+impl IconCache {
+    pub fn get(&mut self, key: &IconKey) -> Option<Arc<RgbaImage>> {
+        match self.map.get(key) {
+            Some(img) => { self.hits += 1; Some(img.clone()) }
+            None => { self.misses += 1; None }
+        }
+    }
+    pub fn contains(&self, key: &IconKey) -> bool { self.map.contains_key(key) }
+    pub fn len(&self) -> usize { self.map.len() }
+    pub fn is_empty(&self) -> bool { self.map.is_empty() }
+    pub fn insert(&mut self, key: IconKey, img: RgbaImage) {
+        self.map.insert(key, Arc::new(img));
+    }
+    /// Drop rasters not in `keep` (scale change / app set change), so the
+    /// cache cannot grow without bound across a long session.
+    pub fn retain(&mut self, keep: &HashSet<IconKey>) {
+        self.map.retain(|k, _| keep.contains(k));
+    }
+    /// Drop every raster of one path (icon file replaced on disk).
+    pub fn invalidate(&mut self, path: &Path) {
+        self.map.retain(|k, _| k.path != path);
+    }
+    /// Rasterize every missing key now. Returns per-key errors; a missing
+    /// icon must degrade to a placeholder tile, never crash the shell.
+    pub fn prewarm(&mut self, keys: &[IconKey]) -> Vec<String> {
+        let mut errors = Vec::new();
+        for key in keys {
+            if self.map.contains_key(key) { continue; }
+            match rasterize(&key.path, key.px) {
+                Ok(img) => { self.map.insert(key.clone(), Arc::new(img)); }
+                Err(e) => errors.push(e),
+            }
+        }
+        errors
+    }
+}
+
+/// Async rasterizer: worker thread, no pop-in when combined with prewarm
+/// of the initially visible set. Requests dedupe while in flight.
+pub struct IconLoader {
+    tx: Sender<IconKey>,
+    rx: Receiver<(IconKey, Result<RgbaImage, String>)>,
+    in_flight: HashSet<IconKey>,
+}
+impl IconLoader {
+    pub fn spawn() -> Self {
+        let (tx, req_rx) = channel::<IconKey>();
+        let (res_tx, rx) = channel();
+        std::thread::Builder::new()
+            .name("matcha-icon-raster".into())
+            .spawn(move || {
+                while let Ok(key) = req_rx.recv() {
+                    let res = rasterize(&key.path, key.px);
+                    if res_tx.send((key, res)).is_err() { break; }
+                }
+            })
+            .expect("spawn icon worker");
+        Self { tx, rx, in_flight: HashSet::new() }
+    }
+    pub fn request(&mut self, cache: &IconCache, key: IconKey) {
+        if cache.contains(&key) || self.in_flight.contains(&key) { return; }
+        if self.tx.send(key.clone()).is_ok() { self.in_flight.insert(key); }
+    }
+    /// Fold finished rasters into the cache. Returns (loaded, errors).
+    pub fn poll(&mut self, cache: &mut IconCache) -> (usize, Vec<String>) {
+        let mut loaded = 0;
+        let mut errors = Vec::new();
+        while let Ok((key, res)) = self.rx.try_recv() {
+            self.in_flight.remove(&key);
+            match res {
+                Ok(img) => { cache.insert(key, img); loaded += 1; }
+                Err(e) => errors.push(e),
+            }
+        }
+        (loaded, errors)
+    }
+    pub fn in_flight(&self) -> usize { self.in_flight.len() }
+}
+
+/// Shelf-pack icon images into one atlas (GPU path). Returns atlas image
+/// and per-key uv rects (u, v, w, h in 0..1). 2px padding, linear-safe.
+pub fn pack_atlas(
+    images: &[(IconKey, Arc<RgbaImage>)],
+) -> (RgbaImage, HashMap<IconKey, [f32; 4]>) {
+    // Area alone does not guarantee shelf packing fits; retry larger.
+    let mut side = 256u32;
+    loop {
+        if let Some(packed) = try_pack(images, side) { return packed; }
+        side *= 2;
+        assert!(side <= 8192, "icon atlas exceeds 8192px for {} icons", images.len());
+    }
+}
+
+fn try_pack(
+    images: &[(IconKey, Arc<RgbaImage>)],
+    side: u32,
+) -> Option<(RgbaImage, HashMap<IconKey, [f32; 4]>)> {
+    let pad = 2u32;
+    let mut atlas = RgbaImage { w: side, h: side, rgba: vec![0; (side * side * 4) as usize] };
+    let mut uvs = HashMap::new();
+    let (mut x, mut y, mut row_h) = (pad, pad, 0u32);
+    let mut sorted: Vec<_> = images.iter().collect();
+    sorted.sort_by_key(|(_, i)| std::cmp::Reverse(i.h));
+    for (key, img) in sorted {
+        if x + img.w + pad > side { x = pad; y += row_h + pad; row_h = 0; }
+        if y + img.h + pad > side || img.w + 2 * pad > side { return None; }
+        for row in 0..img.h {
+            for col in 0..img.w {
+                let src = ((row * img.w + col) * 4) as usize;
+                let dst = (((y + row) * side + x + col) * 4) as usize;
+                // Premultiply: linear filtering then blends without the
+                // dark fringe straight-alpha filtering produces at edges.
+                let a = img.rgba[src + 3] as u32;
+                for c in 0..3 {
+                    atlas.rgba[dst + c] = (img.rgba[src + c] as u32 * a / 255) as u8;
+                }
+                atlas.rgba[dst + 3] = img.rgba[src + 3];
+            }
+        }
+        uvs.insert(key.clone(), [
+            x as f32 / side as f32, y as f32 / side as f32,
+            img.w as f32 / side as f32, img.h as f32 / side as f32,
+        ]);
+        x += img.w + pad;
+        row_h = row_h.max(img.h);
+    }
+    Some((atlas, uvs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn breeze(rel: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../astra-icon-passes/breeze-6.33/icons").join(rel)
+    }
+    fn owned(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../icon-redo-owned/svg").join(name)
+    }
+
+    #[test]
+    fn breeze_svg_rasterizes_at_magnification_size() {
+        // Dock: ceil(48 * scale * 1.4) = 68/84/101/135.
+        for (scale, px) in [(1.0, 68), (1.25, 84), (1.5, 101), (2.0, 135)] {
+            assert_eq!((48.0f32 * scale * 1.4).ceil() as u32, px);
+            let img = rasterize(&breeze("apps/48/system-file-manager.svg"), px).unwrap();
+            assert_eq!((img.w, img.h), (px, px));
+            assert!(img.coverage() > 0.25, "file manager coverage {} at {px}px", img.coverage());
+        }
+    }
+
+    #[test]
+    fn owned_svg_rasterizes() {
+        for name in ["launcher.svg", "settings.svg", "clipboard.svg"] {
+            let img = rasterize(&owned(name), 96).unwrap();
+            assert!(img.coverage() > 0.15, "{name} coverage {}", img.coverage());
+        }
+    }
+
+    #[test]
+    fn symbolic_tray_icon_has_alpha_shape() {
+        let img = rasterize(&breeze("status/22/audio-volume-high-symbolic.svg"), 32).unwrap();
+        assert!(img.coverage() > 0.05 && img.coverage() < 0.9);
+    }
+
+    #[test]
+    fn png_icon_decodes_and_resizes() {
+        // Encode a real PNG fixture, then load it through the icon path.
+        let dir = std::env::temp_dir().join("matcha-icon-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.png");
+        {
+            let f = std::fs::File::create(&path).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(f), 64, 64);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let mut data = vec![0u8; 64 * 64 * 4];
+            for p in data.chunks_exact_mut(4) { p.copy_from_slice(&[200, 80, 40, 255]); }
+            w.write_image_data(&data).unwrap();
+        }
+        let img = rasterize(&path, 135).unwrap();
+        assert_eq!((img.w, img.h), (135, 135));
+        let c = ((67 * 135 + 67) * 4) as usize;
+        assert!(img.rgba[c] > 180 && img.rgba[c + 3] == 255, "center {:?}", &img.rgba[c..c + 4]);
+    }
+
+    #[test]
+    fn cache_keyed_by_scale_and_prewarm_no_pop_in() {
+        let path = breeze("apps/48/utilities-terminal.svg");
+        let keys = vec![IconKey::new(&path, 68), IconKey::new(&path, 135)];
+        let mut cache = IconCache::default();
+        assert!(cache.get(&keys[0]).is_none());
+        let errors = cache.prewarm(&keys);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(cache.len(), 2, "same icon, two scales, two rasters");
+        assert!(cache.get(&keys[0]).is_some() && cache.get(&keys[1]).is_some());
+        // Missing file: error reported, cache untouched, no panic.
+        let bad = IconKey::new("/nonexistent/nope.svg", 48);
+        assert_eq!(cache.prewarm(&[bad]).len(), 1);
+    }
+
+    #[test]
+    fn async_loader_fills_cache() {
+        let mut cache = IconCache::default();
+        let mut loader = IconLoader::spawn();
+        let key = IconKey::new(breeze("apps/48/internet-web-browser.svg"), 84);
+        loader.request(&cache, key.clone());
+        loader.request(&cache, key.clone()); // deduped in flight
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cache.contains(&key) {
+            loader.poll(&mut cache);
+            assert!(std::time::Instant::now() < deadline, "icon worker timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(loader.in_flight(), 0);
+    }
+
+    #[test]
+    fn atlas_packs_without_overlap() {
+        let mut cache = IconCache::default();
+        let keys: Vec<_> = ["system-file-manager", "utilities-terminal", "internet-web-browser"]
+            .iter().map(|n| IconKey::new(breeze(&format!("apps/48/{n}.svg")), 101)).collect();
+        assert!(cache.prewarm(&keys).is_empty());
+        let images: Vec<_> = keys.iter()
+            .map(|k| (k.clone(), cache.get(k).unwrap())).collect();
+        let (atlas, uvs) = pack_atlas(&images);
+        assert_eq!(uvs.len(), 3);
+        for uv in uvs.values() {
+            assert!(uv[0] >= 0.0 && uv[1] >= 0.0 && uv[0] + uv[2] <= 1.0 && uv[1] + uv[3] <= 1.0);
+        }
+        assert!(atlas.coverage() > 0.05);
+    }
+
+    #[test]
+    fn atlas_grows_until_shelf_packing_fits() {
+        // Regression (Codex review): ten 76px dock rasters at 1.125x
+        // overflow a 256px shelf atlas despite fitting by area.
+        let img = Arc::new(RgbaImage { w: 76, h: 76, rgba: vec![200; 76 * 76 * 4] });
+        let images: Vec<_> = (0..10)
+            .map(|i| (IconKey::new(format!("icon{i}.svg"), 76), img.clone())).collect();
+        let (atlas, uvs) = pack_atlas(&images);
+        assert_eq!(uvs.len(), 10);
+        assert!(atlas.w >= 512, "atlas grew to {}", atlas.w);
+    }
+
+    #[test]
+    fn cache_retain_and_invalidate() {
+        let mut cache = IconCache::default();
+        let a = IconKey::new(breeze("apps/48/kate.svg"), 68);
+        let b = IconKey::new(breeze("apps/48/kate.svg"), 135);
+        let c = IconKey::new(breeze("apps/48/ark.svg"), 68);
+        assert!(cache.prewarm(&[a.clone(), b.clone(), c.clone()]).is_empty());
+        cache.retain(&[a.clone(), c.clone()].into_iter().collect());
+        assert_eq!(cache.len(), 2);
+        cache.invalidate(&a.path);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains(&c));
+    }
+}

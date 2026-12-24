@@ -1,0 +1,1164 @@
+Reading additional input from stdin. Close stdin to start the turn.
+WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.
+- To review requests yourself, run this turn from the TUI.
+- To change the thread's saved reviewer, pass `--config 'approvals_reviewer="auto_review"'` to `codex exec resume`.
+- To disable approval prompts for this and future turns, pass `--config 'approval_policy="never"'` to `codex exec resume`.
+OpenAI Codex v0.179.0
+--------
+workdir: /home/hatch/workspace/swarm2-renderer
+model: gpt-6.3-astra
+provider: openai
+approval: on-request
+sandbox: read-only
+reasoning effort: none
+reasoning summaries: none
+session id: 01a2a67f-cac8-76a1-8d52-b042e588ac52
+--------
+user
+Read-only final review, do NOT edit. This crate upgraded wgpu 24->30, added cosmic-text 0.19/glyphon 0.12 text (src/text.rs, gpu.rs) and resvg icon cache/atlas (src/icons.rs), real scene content (src/scene.rs). Tests 27/27, proof images render. Review for correctness bugs, hi-DPI mistakes, cache/atlas lifetime issues, locked-decision violations (glass 0.88, compositor blur, dock 1.4, clear bar, Mod+K first screen only, favorites, airy rows, real Breeze icons untouched, owned icons only for shell). Concise findings with file:line, severity, or say clean per area.
+codex
+I’ll review the rendering paths and locked decisions read-only, then report findings with file and line references.
+exec
+/bin/bash -lc 'wc -l src/*.rs; cat -n src/text.rs; grep -nE "fn |atlas|scale|text|clear" src/gpu.rs' in /home/hatch/workspace/swarm2-renderer
+ succeeded in 0ms:
+  228 src/cpu.rs
+  435 src/gpu.rs
+  359 src/icons.rs
+  297 src/lib.rs
+   93 src/main.rs
+  360 src/scene.rs
+  262 src/text.rs
+ 2034 total
+     1	//! Real text: cosmic-text shaping + swash glyph rasterization.
+     2	//!
+     3	//! Geist (UI) and Maple Mono (numbers/clock) are requested by family name
+     4	//! from the theme tokens. On machines without them (this VM) cosmic-text
+     5	//! falls back through fontconfig to system sans/mono; `font_report`
+     6	//! states what actually matched so proofs never claim Geist they lack.
+     7	//!
+     8	//! Hi-DPI rule: shape and rasterize at physical size (logical * scale).
+     9	//! Glyphs are cached by cosmic-text's SwashCache (the CPU glyph atlas);
+    10	//! on GPU glyphon owns its atlas but consumes the same shaped buffers.
+    11	
+    12	use crate::{Color, TextItem};
+    13	use cosmic_text::{
+    14	    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
+    15	};
+    16	
+    17	pub struct TextEngine {
+    18	    pub font_system: FontSystem,
+    19	    pub swash: SwashCache,
+    20	    geist_present: bool,
+    21	    maple_present: bool,
+    22	}
+    23	
+    24	impl Default for TextEngine {
+    25	    fn default() -> Self { Self::new() }
+    26	}
+    27	
+    28	impl TextEngine {
+    29	    pub fn new() -> Self {
+    30	        let font_system = FontSystem::new();
+    31	        let has = |name: &str| font_system.db().faces()
+    32	            .any(|f| f.families.iter().any(|(fam, _)| fam.eq_ignore_ascii_case(name)));
+    33	        let (geist_present, maple_present) =
+    34	            (has(matcha_theme::FONT_UI), has(matcha_theme::FONT_MONO));
+    35	        Self { font_system, swash: SwashCache::new(), geist_present, maple_present }
+    36	    }
+    37	
+    38	    fn family(&self, mono: bool) -> Family<'_> {
+    39	        // Locked families by name when installed; generic fallback class
+    40	        // otherwise (a missing Maple Mono must fall back to *a* mono, not
+    41	        // to sans — cosmic-text does not infer that from the name).
+    42	        match (mono, self.maple_present, self.geist_present) {
+    43	            (true, true, _) => Family::Name(matcha_theme::FONT_MONO),
+    44	            (true, false, _) => Family::Monospace,
+    45	            (false, _, true) => Family::Name(matcha_theme::FONT_UI),
+    46	            (false, _, false) => Family::SansSerif,
+    47	        }
+    48	    }
+    49	
+    50	    pub fn attrs(&self, item: &TextItem) -> Attrs<'_> {
+    51	        Attrs::new()
+    52	            .family(self.family(item.mono))
+    53	            .weight(Weight(item.weight))
+    54	    }
+    55	
+    56	    /// Shape one run at physical px. Returns the cosmic buffer (glyphon
+    57	    /// consumes this directly on GPU) laid out for `item.w * scale` width.
+    58	    pub fn shape(&mut self, item: &TextItem, scale: f32) -> Buffer {
+    59	        let size = item.size * scale;
+    60	        let mut buf = Buffer::new(&mut self.font_system, Metrics::new(size, size * 1.35));
+    61	        buf.set_size(Some(item.w * scale), Some(size * 1.6));
+    62	        let attrs = self.attrs(item);
+    63	        buf.set_text(&item.text, &attrs, Shaping::Advanced, None);
+    64	        buf.shape_until_scroll(&mut self.font_system, false);
+    65	        buf
+    66	    }
+    67	
+    68	    /// Shaped width in logical px (for right-alignment and hitboxes).
+    69	    pub fn measure(&mut self, item: &TextItem, scale: f32) -> f32 {
+    70	        let buf = self.shape(item, scale);
+    71	        let w = buf.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max);
+    72	        w / scale
+    73	    }
+    74	
+    75	    /// What fontdb actually has: locked families present or fallback.
+    76	    pub fn font_report(&mut self) -> FontReport {
+    77	        let (geist_present, maple_present) = {
+    78	            let db = self.font_system.db();
+    79	            let has = |name: &str| db.faces()
+    80	                .any(|f| f.families.iter().any(|(fam, _)| fam.eq_ignore_ascii_case(name)));
+    81	            (has(matcha_theme::FONT_UI), has(matcha_theme::FONT_MONO))
+    82	        };
+    83	        // Actual matched family: shape a probe and read the glyph's face.
+    84	        let probe = |engine: &mut Self, mono: bool| -> String {
+    85	            let item = TextItem::new(0.0, 0.0, 100.0, "Ag09", 14.0, primary());
+    86	            let item = if mono { item.mono() } else { item };
+    87	            let buf = engine.shape(&item, 1.0);
+    88	            let font_id = buf.layout_runs()
+    89	                .flat_map(|r| r.glyphs.iter().map(|g| g.font_id)).next();
+    90	            match font_id.and_then(|id| engine.font_system.db().face(id)) {
+    91	                Some(face) => face.families.first().map(|f| f.0.clone())
+    92	                    .unwrap_or_else(|| "(unknown)".into()),
+    93	                None => "(none)".into(),
+    94	            }
+    95	        };
+    96	        let ui_matched = probe(self, false);
+    97	        let mono_matched = probe(self, true);
+    98	        FontReport {
+    99	            geist_present,
+   100	            maple_present,
+   101	            ui_matched,
+   102	            mono_matched,
+   103	        }
+   104	    }
+   105	
+   106	    /// CPU glyph-atlas draw: rasterize each shaped glyph via swash and
+   107	    /// alpha-composite into `img` (RGBA8) at physical coordinates.
+   108	    /// This is the reference path glyphon mirrors on GPU.
+   109	    pub fn draw_cpu(
+   110	        &mut self,
+   111	        item: &TextItem,
+   112	        scale: f32,
+   113	        img_w: u32,
+   114	        img_h: u32,
+   115	        rgba: &mut [u8],
+   116	    ) {
+   117	        let buf = self.shape(item, scale);
+   118	        let line_w = buf.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max);
+   119	        let origin_x = if item.align_right {
+   120	            (item.x + item.w) * scale - line_w
+   121	        } else if item.align_center {
+   122	            item.x * scale + (item.w * scale - line_w) / 2.0
+   123	        } else {
+   124	            item.x * scale
+   125	        };
+   126	        let origin_y = item.y * scale;
+   127	        for run in buf.layout_runs() {
+   128	            for glyph in run.glyphs {
+   129	                let phys = glyph.physical((origin_x, origin_y + run.line_y), 1.0);
+   130	                let Some(image) = self.swash.get_image(&mut self.font_system, phys.cache_key)
+   131	                else { continue };
+   132	                let (iw, ih) = (image.placement.width as i32, image.placement.height as i32);
+   133	                if iw <= 0 || ih <= 0 { continue; }
+   134	                let gx = phys.x + image.placement.left;
+   135	                let gy = phys.y - image.placement.top;
+   136	                let color = item.color;
+   137	                match image.content {
+   138	                    cosmic_text::SwashContent::Mask => {
+   139	                        for row in 0..ih {
+   140	                            for col in 0..iw {
+   141	                                let a = image.data[(row * iw + col) as usize] as f32 / 255.0
+   142	                                    * color.3;
+   143	                                blend(rgba, img_w, img_h, gx + col, gy + row,
+   144	                                      color.0, color.1, color.2, a);
+   145	                            }
+   146	                        }
+   147	                    }
+   148	                    cosmic_text::SwashContent::Color => {
+   149	                        for row in 0..ih {
+   150	                            for col in 0..iw {
+   151	                                let i = ((row * iw + col) * 4) as usize;
+   152	                                let a = image.data[i + 3] as f32 / 255.0 * color.3;
+   153	                                blend(rgba, img_w, img_h, gx + col, gy + row,
+   154	                                      image.data[i] as f32 / 255.0,
+   155	                                      image.data[i + 1] as f32 / 255.0,
+   156	                                      image.data[i + 2] as f32 / 255.0, a);
+   157	                            }
+   158	                        }
+   159	                    }
+   160	                    cosmic_text::SwashContent::SubpixelMask => {
+   161	                        // Treat as mask at 1/3 width resolution fallback:
+   162	                        // data is RGB triplets; use max channel as alpha.
+   163	                        for row in 0..ih {
+   164	                            for col in 0..iw {
+   165	                                let i = ((row * iw + col) * 3) as usize;
+   166	                                let m = image.data[i].max(image.data[i + 1]).max(image.data[i + 2]);
+   167	                                let a = m as f32 / 255.0 * color.3;
+   168	                                blend(rgba, img_w, img_h, gx + col, gy + row,
+   169	                                      color.0, color.1, color.2, a);
+   170	                            }
+   171	                        }
+   172	                    }
+   173	                }
+   174	            }
+   175	        }
+   176	    }
+   177	}
+   178	
+   179	#[derive(Clone, Debug)]
+   180	pub struct FontReport {
+   181	    pub geist_present: bool,
+   182	    pub maple_present: bool,
+   183	    pub ui_matched: String,
+   184	    pub mono_matched: String,
+   185	}
+   186	impl FontReport {
+   187	    pub fn summary(&self) -> String {
+   188	        format!(
+   189	            "Geist present={} (matched: {}), Maple Mono present={} (matched: {})",
+   190	            self.geist_present, self.ui_matched, self.maple_present, self.mono_matched
+   191	        )
+   192	    }
+   193	}
+   194	
+   195	fn blend(rgba: &mut [u8], w: u32, h: u32, x: i32, y: i32, r: f32, g: f32, b: f32, a: f32) {
+   196	    if a <= 0.0 || x < 0 || y < 0 || x >= w as i32 || y >= h as i32 { return; }
+   197	    let i = ((y as u32 * w + x as u32) * 4) as usize;
+   198	    for (ch, src) in [r, g, b].iter().enumerate() {
+   199	        let dst = rgba[i + ch] as f32 / 255.0;
+   200	        rgba[i + ch] = ((src * a + dst * (1.0 - a)) * 255.0).round() as u8;
+   201	    }
+   202	    rgba[i + 3] = 255;
+   203	}
+   204	
+   205	pub fn primary() -> Color { Color::from_rgba(matcha_theme::DARK.text_primary) }
+   206	pub fn secondary() -> Color { Color::from_rgba(matcha_theme::DARK.text_secondary) }
+   207	
+   208	#[cfg(test)]
+   209	mod tests {
+   210	    use super::*;
+   211	
+   212	    fn item(text: &str, size: f32) -> TextItem {
+   213	        TextItem::new(0.0, 0.0, 400.0, text, size, primary())
+   214	    }
+   215	
+   216	    #[test]
+   217	    fn shaping_measures_real_text() {
+   218	        let mut e = TextEngine::new();
+   219	        let short = e.measure(&item("Files", 13.0), 1.0);
+   220	        let long = e.measure(&item("Files and Folders", 13.0), 1.0);
+   221	        assert!(short > 15.0 && long > short * 2.0, "short {short} long {long}");
+   222	        // Wider at bigger size, same logical width at 2x shaping.
+   223	        assert!(e.measure(&item("Files", 26.0), 1.0) > short * 1.7);
+   224	        let at2 = e.measure(&item("Files", 13.0), 2.0);
+   225	        assert!((at2 - short).abs() < 2.0, "logical width stable across scale: {short} vs {at2}");
+   226	    }
+   227	
+   228	    #[test]
+   229	    fn mono_digits_are_tabular_width() {
+   230	        let mut e = TextEngine::new();
+   231	        let a = e.measure(&item("10:12 PM", 13.0).mono(), 1.0);
+   232	        let b = e.measure(&item("11:11 PM", 13.0).mono(), 1.0);
+   233	        assert!((a - b).abs() < 1.5, "clock must not jitter: {a} vs {b}");
+   234	    }
+   235	
+   236	    #[test]
+   237	    fn glyphs_rasterize_to_pixels() {
+   238	        let mut e = TextEngine::new();
+   239	        let (w, h) = (200u32, 40u32);
+   240	        let mut rgba = vec![0u8; (w * h * 4) as usize];
+   241	        for px in rgba.chunks_exact_mut(4) { px.copy_from_slice(&[30, 30, 30, 255]); }
+   242	        e.draw_cpu(&item("Matcha", 16.0), 1.0, w, h, &mut rgba);
+   243	        let lit = rgba.chunks_exact(4).filter(|p| p[0] > 120).count();
+   244	        assert!(lit > 80, "expected real glyph coverage, got {lit} lit px");
+   245	        // Blank string draws nothing.
+   246	        let mut blank = vec![30u8; (w * h * 4) as usize];
+   247	        e.draw_cpu(&item("", 16.0), 1.0, w, h, &mut blank);
+   248	        assert!(blank.chunks_exact(4).all(|p| p[0] == 30));
+   249	    }
+   250	
+   251	    #[test]
+   252	    fn font_report_is_honest() {
+   253	        let mut e = TextEngine::new();
+   254	        let r = e.font_report();
+   255	        // Whatever the machine has, a matched family must be named.
+   256	        assert!(!r.ui_matched.is_empty() && !r.mono_matched.is_empty(), "{r:?}");
+   257	        if !r.geist_present {
+   258	            assert!(!r.ui_matched.eq_ignore_ascii_case("Geist"),
+   259	                    "must not claim Geist when absent: {r:?}");
+   260	        }
+   261	    }
+   262	}
+2://! in one pass, painter's order: SDF quads -> icon atlas -> glyphon text.
+4://! the swapchain; pipelines/shaders/draw list unchanged, clear becomes
+5://! transparent there — the opaque wallpaper clear is proof-only).
+9://! Text: cosmic-text buffers shaped at physical size (logical * scale),
+10://! glyphon TextArea scale 1.0 — glyphs rasterize at device px, never
+11://! upscaled. Icon atlas rebuilt per proof frame from the prewarmed cache;
+12://! production keeps a persistent atlas keyed like the cache.
+15:use crate::icons::{pack_atlas, IconCache, IconKey};
+16:use crate::text::TextEngine;
+40:    // Persistent text state: caches must survive frames (glyphon audit).
+41:    // Kept alive: atlas/viewport bind groups reference its shader/sampler.
+45:    atlas: glyphon::TextAtlas,
+46:    text_renderer: glyphon::TextRenderer,
+54:    pub fn new() -> Result<Self, String> {
+149:        let mut atlas = glyphon::TextAtlas::new(&device, &queue, &glyph_cache, FORMAT);
+150:        let text_renderer = glyphon::TextRenderer::new(
+151:            &mut atlas, &device, wgpu::MultisampleState::default(), None,
+156:            glyph_cache, viewport, atlas, text_renderer,
+162:    fn uniform_bind(&self, pipeline: &wgpu::RenderPipeline, w: u32, h: u32) -> wgpu::BindGroup {
+179:    fn instance_buffer<T: bytemuck::Pod>(&self, label: &str, data: &[T]) -> wgpu::Buffer {
+192:    /// Render a surface offscreen at fractional scale, read back RGBA.
+193:    /// Icons come from the prewarmed cache; text shapes at physical px.
+194:    pub fn render_offscreen(
+197:        scale: f32,
+199:        text: &mut TextEngine,
+201:        let (w, h) = surface.buffer_size(scale);
+202:        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+218:                rect: [q.rect.x * scale, q.rect.y * scale, q.rect.w * scale, q.rect.h * scale],
+220:                radius: q.radius * scale,
+227:        // --- icons: pack prewarmed rasters into one atlas ---
+230:            let key = IconKey::new(item.path.clone(), item.raster_px(scale));
+236:        let (atlas_img, uvs) = pack_atlas(&images);
+237:        let atlas_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+238:            label: Some("matcha-icon-atlas"),
+239:            size: wgpu::Extent3d { width: atlas_img.w, height: atlas_img.h, depth_or_array_layers: 1 },
+247:        self.queue.write_texture(
+249:                texture: &atlas_tex, mip_level: 0,
+252:            &atlas_img.rgba,
+255:                bytes_per_row: Some(atlas_img.w * 4),
+256:                rows_per_image: Some(atlas_img.h),
+258:            wgpu::Extent3d { width: atlas_img.w, height: atlas_img.h, depth_or_array_layers: 1 },
+260:        let atlas_view = atlas_tex.create_view(&Default::default());
+274:                let key = IconKey::new(item.path.clone(), item.raster_px(scale));
+277:                    rect: [item.rect.x * scale, item.rect.y * scale,
+278:                           item.rect.w * scale, item.rect.h * scale],
+302:                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+311:        // --- text: shape at physical px, glyphon scale 1.0 ---
+312:        let buffers: Vec<(glyphon::Buffer, f32, f32, glyphon::Color)> = surface.texts.iter()
+314:                let buf = text.shape(item, scale);
+317:                    (item.x + item.w) * scale - line_w
+319:                    item.x * scale + (item.w * scale - line_w) / 2.0
+321:                    item.x * scale
+328:                (buf, left, item.y * scale, color)
+332:        self.text_renderer.prepare(
+335:            &mut text.font_system,
+336:            &mut self.atlas,
+342:                scale: 1.0,
+349:            &mut text.swash,
+353:        // --- one pass: quads -> icons -> text ---
+370:                        // Proof-only wallpaper stand-in; production clear
+395:            self.text_renderer
+396:                .render(&self.atlas, &self.viewport, &mut pass)
+399:        enc.copy_texture_to_buffer(
+401:                texture: &tex, mip_level: 0,
+416:        self.atlas.trim();
+
+exec
+/bin/bash -lc 'cat -n src/icons.rs | head -260; cat -n src/scene.rs | head -285' in /home/hatch/workspace/swarm2-renderer
+ succeeded in 0ms:
+     1	//! Real icon textures: Breeze SVG (existing apps, untouched), Matcha-owned
+     2	//! SVG (shell surfaces only), PNG icons. Rasterized with resvg at
+     3	//! ceil(logical * scale * headroom) px; dock headroom is the locked 1.4
+     4	//! magnification peak, so the peak frame downsamples, never upscales.
+     5	//!
+     6	//! Cache is keyed by (path, raster_px) — scale changes re-rasterize once,
+     7	//! magnification animation never does. `IconLoader` rasterizes on a worker
+     8	//! thread; callers `prewarm` the visible set before first frame so icons
+     9	//! never pop in, and `poll` folds finished rasters into the cache.
+    10	
+    11	use std::collections::{HashMap, HashSet};
+    12	use std::path::{Path, PathBuf};
+    13	use std::sync::mpsc::{channel, Receiver, Sender};
+    14	use std::sync::Arc;
+    15	
+    16	#[derive(Clone, Debug)]
+    17	pub struct RgbaImage {
+    18	    pub w: u32,
+    19	    pub h: u32,
+    20	    /// Straight (non-premultiplied) RGBA8, sRGB.
+    21	    pub rgba: Vec<u8>,
+    22	}
+    23	impl RgbaImage {
+    24	    /// Fraction of pixels with meaningful alpha (proof an icon drew).
+    25	    pub fn coverage(&self) -> f32 {
+    26	        let n = self.rgba.chunks_exact(4).filter(|p| p[3] > 16).count();
+    27	        n as f32 / (self.w * self.h).max(1) as f32
+    28	    }
+    29	}
+    30	
+    31	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    32	pub struct IconKey {
+    33	    pub path: PathBuf,
+    34	    pub px: u32,
+    35	}
+    36	impl IconKey {
+    37	    pub fn new(path: impl Into<PathBuf>, px: u32) -> Self {
+    38	        Self { path: path.into(), px }
+    39	    }
+    40	}
+    41	
+    42	/// Rasterize one icon file to a square `px` image. SVG via resvg
+    43	/// (aspect preserved, centered); PNG decoded then bilinear-resized.
+    44	pub fn rasterize(path: &Path, px: u32) -> Result<RgbaImage, String> {
+    45	    let px = px.max(1);
+    46	    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    47	    match ext.as_str() {
+    48	        "svg" => rasterize_svg(path, px),
+    49	        "png" => {
+    50	            let img = decode_png(path)?;
+    51	            Ok(resize_bilinear(&img, px, px))
+    52	        }
+    53	        other => Err(format!("unsupported icon format .{other}: {}", path.display())),
+    54	    }
+    55	}
+    56	
+    57	fn rasterize_svg(path: &Path, px: u32) -> Result<RgbaImage, String> {
+    58	    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    59	    let opt = resvg::usvg::Options::default();
+    60	    let tree = resvg::usvg::Tree::from_data(&data, &opt, &resvg::usvg::Resolvers::default())
+    61	        .map_err(|e| format!("{}: {e}", path.display()))?;
+    62	    let size = tree.size();
+    63	    let scale = (px as f32 / size.width()).min(px as f32 / size.height());
+    64	    let (dw, dh) = (size.width() * scale, size.height() * scale);
+    65	    let mut pixmap = resvg::tiny_skia::Pixmap::new(px, px)
+    66	        .ok_or_else(|| format!("pixmap {px}x{px} failed"))?;
+    67	    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale)
+    68	        .post_translate((px as f32 - dw) / 2.0, (px as f32 - dh) / 2.0);
+    69	    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    70	    // tiny-skia is premultiplied; demultiply to straight alpha.
+    71	    let mut rgba = pixmap.take();
+    72	    for p in rgba.chunks_exact_mut(4) {
+    73	        let a = p[3] as u32;
+    74	        if a > 0 && a < 255 {
+    75	            for c in &mut p[..3] {
+    76	                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+    77	            }
+    78	        }
+    79	    }
+    80	    Ok(RgbaImage { w: px, h: px, rgba })
+    81	}
+    82	
+    83	fn decode_png(path: &Path) -> Result<RgbaImage, String> {
+    84	    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    85	    let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+    86	        .read_info().map_err(|e| format!("{}: {e}", path.display()))?;
+    87	    let mut buf = vec![0u8; reader.output_buffer_size().ok_or("png too large")?];
+    88	    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    89	    buf.truncate(info.buffer_size());
+    90	    let (w, h) = (info.width, info.height);
+    91	    let rgba = match info.color_type {
+    92	        png::ColorType::Rgba => buf,
+    93	        png::ColorType::Rgb => buf.chunks_exact(3)
+    94	            .flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+    95	        png::ColorType::GrayscaleAlpha => buf.chunks_exact(2)
+    96	            .flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+    97	        png::ColorType::Grayscale => buf.iter()
+    98	            .flat_map(|&v| [v, v, v, 255]).collect(),
+    99	        other => return Err(format!("{}: unsupported png color type {other:?}", path.display())),
+   100	    };
+   101	    if info.bit_depth != png::BitDepth::Eight {
+   102	        return Err(format!("{}: unsupported png bit depth {:?}", path.display(), info.bit_depth));
+   103	    }
+   104	    Ok(RgbaImage { w, h, rgba })
+   105	}
+   106	
+   107	/// Bilinear resize with alpha-weighted color (no dark fringes).
+   108	pub fn resize_bilinear(src: &RgbaImage, dw: u32, dh: u32) -> RgbaImage {
+   109	    let mut rgba = vec![0u8; (dw * dh * 4) as usize];
+   110	    for y in 0..dh {
+   111	        let sy = (y as f32 + 0.5) * src.h as f32 / dh as f32 - 0.5;
+   112	        for x in 0..dw {
+   113	            let sx = (x as f32 + 0.5) * src.w as f32 / dw as f32 - 0.5;
+   114	            let (x0, y0) = (sx.floor() as i32, sy.floor() as i32);
+   115	            let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+   116	            let mut acc = [0f32; 4];
+   117	            for (dx, dy, wgt) in [
+   118	                (0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)),
+   119	                (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy),
+   120	            ] {
+   121	                let cx = (x0 + dx).clamp(0, src.w as i32 - 1) as u32;
+   122	                let cy = (y0 + dy).clamp(0, src.h as i32 - 1) as u32;
+   123	                let i = ((cy * src.w + cx) * 4) as usize;
+   124	                let a = src.rgba[i + 3] as f32 / 255.0;
+   125	                for c in 0..3 { acc[c] += src.rgba[i + c] as f32 * a * wgt; }
+   126	                acc[3] += src.rgba[i + 3] as f32 * wgt;
+   127	            }
+   128	            let o = ((y * dw + x) * 4) as usize;
+   129	            let a = acc[3] / 255.0;
+   130	            for c in 0..3 {
+   131	                rgba[o + c] = if a > 0.001 { (acc[c] / a).round().min(255.0) as u8 } else { 0 };
+   132	            }
+   133	            rgba[o + 3] = acc[3].round().min(255.0) as u8;
+   134	        }
+   135	    }
+   136	    RgbaImage { w: dw, h: dh, rgba }
+   137	}
+   138	
+   139	/// Synchronous cache + stats. The render loop only reads; fills happen in
+   140	/// `prewarm` (before first frame) or `IconLoader::poll` (between frames).
+   141	#[derive(Default)]
+   142	pub struct IconCache {
+   143	    map: HashMap<IconKey, Arc<RgbaImage>>,
+   144	    pub hits: u64,
+   145	    pub misses: u64,
+   146	}
+   147	impl IconCache {
+   148	    pub fn get(&mut self, key: &IconKey) -> Option<Arc<RgbaImage>> {
+   149	        match self.map.get(key) {
+   150	            Some(img) => { self.hits += 1; Some(img.clone()) }
+   151	            None => { self.misses += 1; None }
+   152	        }
+   153	    }
+   154	    pub fn contains(&self, key: &IconKey) -> bool { self.map.contains_key(key) }
+   155	    pub fn len(&self) -> usize { self.map.len() }
+   156	    pub fn is_empty(&self) -> bool { self.map.is_empty() }
+   157	    pub fn insert(&mut self, key: IconKey, img: RgbaImage) {
+   158	        self.map.insert(key, Arc::new(img));
+   159	    }
+   160	    /// Rasterize every missing key now. Returns per-key errors; a missing
+   161	    /// icon must degrade to a placeholder tile, never crash the shell.
+   162	    pub fn prewarm(&mut self, keys: &[IconKey]) -> Vec<String> {
+   163	        let mut errors = Vec::new();
+   164	        for key in keys {
+   165	            if self.map.contains_key(key) { continue; }
+   166	            match rasterize(&key.path, key.px) {
+   167	                Ok(img) => { self.map.insert(key.clone(), Arc::new(img)); }
+   168	                Err(e) => errors.push(e),
+   169	            }
+   170	        }
+   171	        errors
+   172	    }
+   173	}
+   174	
+   175	/// Async rasterizer: worker thread, no pop-in when combined with prewarm
+   176	/// of the initially visible set. Requests dedupe while in flight.
+   177	pub struct IconLoader {
+   178	    tx: Sender<IconKey>,
+   179	    rx: Receiver<(IconKey, Result<RgbaImage, String>)>,
+   180	    in_flight: HashSet<IconKey>,
+   181	}
+   182	impl IconLoader {
+   183	    pub fn spawn() -> Self {
+   184	        let (tx, req_rx) = channel::<IconKey>();
+   185	        let (res_tx, rx) = channel();
+   186	        std::thread::Builder::new()
+   187	            .name("matcha-icon-raster".into())
+   188	            .spawn(move || {
+   189	                while let Ok(key) = req_rx.recv() {
+   190	                    let res = rasterize(&key.path, key.px);
+   191	                    if res_tx.send((key, res)).is_err() { break; }
+   192	                }
+   193	            })
+   194	            .expect("spawn icon worker");
+   195	        Self { tx, rx, in_flight: HashSet::new() }
+   196	    }
+   197	    pub fn request(&mut self, cache: &IconCache, key: IconKey) {
+   198	        if cache.contains(&key) || self.in_flight.contains(&key) { return; }
+   199	        if self.tx.send(key.clone()).is_ok() { self.in_flight.insert(key); }
+   200	    }
+   201	    /// Fold finished rasters into the cache. Returns (loaded, errors).
+   202	    pub fn poll(&mut self, cache: &mut IconCache) -> (usize, Vec<String>) {
+   203	        let mut loaded = 0;
+   204	        let mut errors = Vec::new();
+   205	        while let Ok((key, res)) = self.rx.try_recv() {
+   206	            self.in_flight.remove(&key);
+   207	            match res {
+   208	                Ok(img) => { cache.insert(key, img); loaded += 1; }
+   209	                Err(e) => errors.push(e),
+   210	            }
+   211	        }
+   212	        (loaded, errors)
+   213	    }
+   214	    pub fn in_flight(&self) -> usize { self.in_flight.len() }
+   215	}
+   216	
+   217	/// Shelf-pack icon images into one atlas (GPU path). Returns atlas image
+   218	/// and per-key uv rects (u, v, w, h in 0..1). 2px padding, linear-safe.
+   219	pub fn pack_atlas(
+   220	    images: &[(IconKey, Arc<RgbaImage>)],
+   221	) -> (RgbaImage, HashMap<IconKey, [f32; 4]>) {
+   222	    let pad = 2u32;
+   223	    let total_area: u64 = images.iter()
+   224	        .map(|(_, i)| (i.w + pad) as u64 * (i.h + pad) as u64).sum();
+   225	    let mut side = 256u32;
+   226	    while (side as u64) * (side as u64) < total_area && side < 4096 { side *= 2; }
+   227	    let mut atlas = RgbaImage { w: side, h: side, rgba: vec![0; (side * side * 4) as usize] };
+   228	    let mut uvs = HashMap::new();
+   229	    let (mut x, mut y, mut row_h) = (pad, pad, 0u32);
+   230	    // Largest first keeps shelves tight.
+   231	    let mut sorted: Vec<_> = images.iter().collect();
+   232	    sorted.sort_by_key(|(_, i)| std::cmp::Reverse(i.h));
+   233	    for (key, img) in sorted {
+   234	        if x + img.w + pad > side { x = pad; y += row_h + pad; row_h = 0; }
+   235	        assert!(y + img.h + pad <= side, "icon atlas overflow at {side}px");
+   236	        for row in 0..img.h {
+   237	            let src = (row * img.w * 4) as usize;
+   238	            let dst = (((y + row) * side + x) * 4) as usize;
+   239	            atlas.rgba[dst..dst + (img.w * 4) as usize]
+   240	                .copy_from_slice(&img.rgba[src..src + (img.w * 4) as usize]);
+   241	        }
+   242	        uvs.insert(key.clone(), [
+   243	            x as f32 / side as f32, y as f32 / side as f32,
+   244	            img.w as f32 / side as f32, img.h as f32 / side as f32,
+   245	        ]);
+   246	        x += img.w + pad;
+   247	        row_h = row_h.max(img.h);
+   248	    }
+   249	    (atlas, uvs)
+   250	}
+   251	
+   252	#[cfg(test)]
+   253	mod tests {
+   254	    use super::*;
+   255	    use std::path::PathBuf;
+   256	
+   257	    fn breeze(rel: &str) -> PathBuf {
+   258	        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+   259	            .join("../astra-icon-passes/breeze-6.33/icons").join(rel)
+   260	    }
+     1	//! Scene builders: bar, dock, launcher draw lists in logical px.
+     2	//! Real text runs and real icon paths; no placeholder bars or tiles.
+     3	//! Existing apps keep their real/Breeze icons; Matcha-owned SVG only for
+     4	//! shell surfaces (launcher, settings, clipboard, control center, crafts).
+     5	
+     6	use super::*;
+     7	use matcha_theme::DARK;
+     8	use std::path::PathBuf;
+     9	
+    10	pub const BAR_H: f32 = 32.0;
+    11	pub const DOCK_ICON: f32 = 48.0;
+    12	pub const DOCK_GAP: f32 = 8.0;
+    13	pub const DOCK_PAD: f32 = 12.0;
+    14	pub const DOCK_SLAB_H: f32 = DOCK_ICON + 2.0 * DOCK_PAD; // 72
+    15	/// Transparent headroom above the slab so a 1.4x icon (67.2) + shadow
+    16	/// never clips. Input/blur regions exclude it (click-through, clear).
+    17	pub const DOCK_HEADROOM: f32 = 28.0;
+    18	pub const DOCK_BOTTOM_MARGIN: f32 = 10.0;
+    19	pub const LAUNCHER_W: f32 = 880.0;
+    20	pub const LAUNCHER_H: f32 = 560.0;
+    21	
+    22	/// Icon roots. On matcha these resolve through the icon theme / desktop
+    23	/// entries; in the VM proof they point at the vendored Breeze 6.33 tree
+    24	/// and the Matcha-owned masters next to this crate.
+    25	pub fn breeze_icon(rel: &str) -> PathBuf {
+    26	    if let Ok(root) = std::env::var("MATCHA_BREEZE_ICONS") {
+    27	        return PathBuf::from(root).join(rel);
+    28	    }
+    29	    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    30	        .join("../astra-icon-passes/breeze-6.33/icons").join(rel)
+    31	}
+    32	pub fn owned_icon(name: &str) -> PathBuf {
+    33	    if let Ok(root) = std::env::var("MATCHA_OWNED_ICONS") {
+    34	        return PathBuf::from(root).join(name);
+    35	    }
+    36	    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    37	        .join("../icon-redo-owned/svg").join(name)
+    38	}
+    39	
+    40	fn primary() -> Color { Color::from_rgba(DARK.text_primary) }
+    41	fn secondary() -> Color { Color::from_rgba(DARK.text_secondary) }
+    42	
+    43	/// Menu bar: clear default = NO background quad, NO blur region (locked).
+    44	/// Tinted = glass slab + blur region. Input = menu/tray hitboxes only,
+    45	/// never the full strip. Exclusive zone 32. Tray glyphs are real Breeze
+    46	/// symbolic icons tinted to text color; clock is Maple Mono.
+    47	pub fn menu_bar(width: f32, tinted: bool, solid: bool) -> Surface {
+    48	    let mut s = Surface { logical_size: (width, BAR_H), exclusive_zone: 32, ..Default::default() };
+    49	    if tinted {
+    50	        let slab = Rect::new(0.0, 0.0, width, BAR_H);
+    51	        s.quads.push(Quad::new(slab, 0.0, glass_color(solid), QuadKind::Glass));
+    52	        if !solid { s.blur_regions.push(slab); }
+    53	    }
+    54	    // App name (semibold) + menus, left. Widths are generous hitboxes;
+    55	    // shaped text sits inside them.
+    56	    let menus: [(&str, f32, u16); 6] = [
+    57	        ("Files", 52.0, 600), ("File", 34.0, 400), ("Edit", 34.0, 400),
+    58	        ("View", 40.0, 400), ("Go", 28.0, 400), ("Window", 58.0, 400),
+    59	    ];
+    60	    let mut x = 14.0;
+    61	    for (label, w, weight) in menus {
+    62	        s.input_regions.push(Rect::new(x - 6.0, 2.0, w + 12.0, BAR_H - 4.0));
+    63	        s.texts.push(TextItem::new(x, 8.0, w + 8.0, label, 13.0, primary()).weight(weight));
+    64	        x += w + 18.0;
+    65	    }
+    66	    // Tray + clock, right.
+    67	    let clock = "Wed Dec 23  10:12 PM";
+    68	    let clock_w = 150.0;
+    69	    let mut rx = width - 14.0 - clock_w;
+    70	    s.input_regions.push(Rect::new(rx - 6.0, 2.0, clock_w + 12.0, BAR_H - 4.0));
+    71	    s.texts.push(TextItem::new(rx, 8.5, clock_w, clock, 12.5, primary()).mono().right());
+    72	    for rel in [
+    73	        "status/22/battery-100-symbolic.svg",
+    74	        "status/22/audio-volume-high-symbolic.svg",
+    75	        "status/22/network-wireless-connected-100-symbolic.svg",
+    76	    ] {
+    77	        rx -= 30.0;
+    78	        s.input_regions.push(Rect::new(rx - 4.0, 2.0, 26.0, BAR_H - 4.0));
+    79	        s.icons.push(
+    80	            IconItem::new(Rect::new(rx, 8.0, 16.0, 16.0), breeze_icon(rel))
+    81	                .tinted(primary()).headroom(1.4),
+    82	        );
+    83	    }
+    84	    // Control center (Matcha-owned) at the far right of the tray cluster.
+    85	    rx -= 32.0;
+    86	    s.input_regions.push(Rect::new(rx - 4.0, 2.0, 26.0, BAR_H - 4.0));
+    87	    s.icons.push(IconItem::new(
+    88	        Rect::new(rx, 7.0, 18.0, 18.0), owned_icon("control-center.svg"),
+    89	    ).headroom(1.4));
+    90	    s
+    91	}
+    92	
+    93	pub struct DockApp {
+    94	    pub name: &'static str,
+    95	    pub icon: PathBuf,
+    96	    pub running: bool,
+    97	    pub progress: Option<f32>,
+    98	}
+    99	
+   100	/// Proof dock set: Breeze icons for existing apps (stand-ins for the real
+   101	/// app icons on matcha), owned icons for shell surfaces.
+   102	pub fn proof_dock_apps() -> Vec<DockApp> {
+   103	    let app = |name, icon: PathBuf, running| DockApp { name, icon, running, progress: None };
+   104	    vec![
+   105	        app("Launcher", owned_icon("launcher.svg"), false),
+   106	        app("Files", breeze_icon("apps/48/system-file-manager.svg"), true),
+   107	        app("Browser", breeze_icon("apps/48/internet-web-browser.svg"), true),
+   108	        app("Terminal", breeze_icon("apps/48/utilities-terminal.svg"), true),
+   109	        app("Text Editor", breeze_icon("apps/48/kate.svg"), false),
+   110	        app("Music", breeze_icon("apps/48/amarok.svg"), true),
+   111	        app("Photos", breeze_icon("apps/48/gwenview.svg"), false),
+   112	        app("Archive", breeze_icon("apps/48/ark.svg"), false),
+   113	        app("Clipboard", owned_icon("clipboard.svg"), false),
+   114	        app("Settings", owned_icon("settings.svg"), false),
+   115	    ]
+   116	}
+   117	
+   118	/// Dock: fixed slab, icons grow in place (centers at rest, peak 1.4),
+   119	/// overflow into headroom. Hidden = 2px trigger strip surface only.
+   120	/// Smart auto-hide exclusive zone 0; pinned 82. Icons rasterize at
+   121	/// ceil(48 * scale * 1.4) once (headroom), whatever the animation does.
+   122	pub fn dock(apps: &[DockApp], pointer_x: Option<f32>, visible: bool, pinned: bool, solid: bool) -> Surface {
+   123	    let n = apps.len().max(1) as f32;
+   124	    let slab_w = n * DOCK_ICON + (n - 1.0) * DOCK_GAP + 2.0 * DOCK_PAD;
+   125	    if !visible {
+   126	        return Surface {
+   127	            logical_size: (slab_w, 2.0),
+   128	            input_regions: vec![Rect::new(0.0, 0.0, slab_w, 2.0)],
+   129	            exclusive_zone: 0,
+   130	            ..Default::default()
+   131	        };
+   132	    }
+   133	    let surf_h = DOCK_HEADROOM + DOCK_SLAB_H;
+   134	    let slab = Rect::new(0.0, DOCK_HEADROOM, slab_w, DOCK_SLAB_H);
+   135	    let mut s = Surface {
+   136	        logical_size: (slab_w, surf_h),
+   137	        exclusive_zone: if pinned { (DOCK_SLAB_H + DOCK_BOTTOM_MARGIN) as i32 } else { 0 },
+   138	        input_regions: vec![slab],
+   139	        ..Default::default()
+   140	    };
+   141	    if !solid { s.blur_regions.push(slab.inset(2.0)); }
+   142	    s.quads.push(Quad::new(slab, DARK.radius_dock, glass_color(solid), QuadKind::Glass));
+   143	    let base_y = DOCK_HEADROOM + DOCK_PAD + DOCK_ICON;
+   144	    for (i, app) in apps.iter().enumerate() {
+   145	        let cx = DOCK_PAD + DOCK_ICON / 2.0 + i as f32 * (DOCK_ICON + DOCK_GAP);
+   146	        let scale = pointer_x.map_or(1.0, |px| dock_scale((px - cx).abs()));
+   147	        let size = DOCK_ICON * scale;
+   148	        let icon = Rect::new(cx - size / 2.0, base_y - size, size, size);
+   149	        // Raster key uses the rest size + 1.4 headroom, not animated size:
+   150	        // one texture per (icon, display scale), stable through magnification.
+   151	        let mut item = IconItem::new(icon, app.icon.clone()).headroom(1.4);
+   152	        item.raster_logical = DOCK_ICON;
+   153	        s.icons.push(item);
+   154	        if app.running {
+   155	            s.quads.push(Quad::new(Rect::new(cx - 2.0, base_y + 5.0, 4.0, 4.0), 2.0,
+   156	                                   primary().with_alpha(0.95), QuadKind::Dot));
+   157	        }
+   158	        if let Some(p) = app.progress {
+   159	            let w = DOCK_ICON * p.clamp(0.0, 1.0);
+   160	            s.quads.push(Quad::new(Rect::new(cx - DOCK_ICON / 2.0, base_y + 4.0, w, 3.0), 1.5,
+   161	                                   Color::from_rgba(DARK.accent_sage), QuadKind::Solid));
+   162	        }
+   163	    }
+   164	    s
+   165	}
+   166	
+   167	/// Icon texture size needed at max magnification + fractional scale:
+   168	/// ceil(48 * 1.4 * scale). 68/84/101/135 at 1/1.25/1.5/2x.
+   169	pub fn dock_icon_texture_px(scale: f32) -> u32 {
+   170	    (DOCK_ICON * 1.4 * scale).ceil() as u32
+   171	}
+   172	
+   173	pub struct LauncherRow {
+   174	    pub title: &'static str,
+   175	    pub subtitle: &'static str,
+   176	    pub icon: PathBuf,
+   177	}
+   178	
+   179	pub fn proof_launcher_rows() -> Vec<LauncherRow> {
+   180	    vec![
+   181	        LauncherRow { title: "Files", subtitle: "Home folder",
+   182	                      icon: breeze_icon("apps/48/system-file-manager.svg") },
+   183	        LauncherRow { title: "Terminal", subtitle: "Ghostty",
+   184	                      icon: breeze_icon("apps/48/utilities-terminal.svg") },
+   185	        LauncherRow { title: "Settings", subtitle: "Appearance, displays, sound",
+   186	                      icon: owned_icon("settings.svg") },
+   187	        LauncherRow { title: "Clipboard", subtitle: "Recent copies",
+   188	                      icon: owned_icon("clipboard.svg") },
+   189	        LauncherRow { title: "PdfCraft", subtitle: "Open a PDF",
+   190	                      icon: owned_icon("pdfcraft.svg") },
+   191	    ]
+   192	}
+   193	
+   194	pub fn proof_favorites() -> Vec<(&'static str, PathBuf)> {
+   195	    vec![
+   196	        ("Files", breeze_icon("apps/48/system-file-manager.svg")),
+   197	        ("Browser", breeze_icon("apps/48/internet-web-browser.svg")),
+   198	        ("Terminal", breeze_icon("apps/48/utilities-terminal.svg")),
+   199	        ("Music", breeze_icon("apps/48/amarok.svg")),
+   200	        ("Photos", breeze_icon("apps/48/gwenview.svg")),
+   201	        ("Settings", owned_icon("settings.svg")),
+   202	    ]
+   203	}
+   204	
+   205	/// Launcher: Raycast language. One search field, quiet sections, favorites
+   206	/// row (real icons + names), airy two-line rows (default density), flat
+   207	/// selection wash, footer with one primary action + subtle Mod+K hint
+   208	/// ONLY on the first screen (locked: Mod+K, not Ctrl+K).
+   209	pub fn launcher(
+   210	    rows: &[LauncherRow],
+   211	    selected: usize,
+   212	    favorites: &[(&str, PathBuf)],
+   213	    first_screen: bool,
+   214	    solid: bool,
+   215	) -> Surface {
+   216	    let panel = Rect::new(0.0, 0.0, LAUNCHER_W, LAUNCHER_H);
+   217	    let mut s = Surface {
+   218	        logical_size: (LAUNCHER_W, LAUNCHER_H),
+   219	        exclusive_zone: -1,
+   220	        input_regions: vec![panel],
+   221	        ..Default::default()
+   222	    };
+   223	    if !solid { s.blur_regions.push(panel.inset(3.0)); }
+   224	    s.quads.push(Quad::new(panel, DARK.radius_launcher, glass_color(solid), QuadKind::Glass));
+   225	    // Search field
+   226	    s.quads.push(Quad::new(Rect::new(20.0, 18.0, LAUNCHER_W - 40.0, 52.0), 14.0,
+   227	                           Color::hex(0xffffff, 0.06), QuadKind::Solid));
+   228	    s.texts.push(TextItem::new(44.0, 33.0, 500.0, "Search apps and files", 17.0,
+   229	                               secondary().with_alpha(0.85)));
+   230	    let mut y = 86.0;
+   231	    if !favorites.is_empty() {
+   232	        s.texts.push(TextItem::new(24.0, y, 200.0, "Favorites", 12.0,
+   233	                                   secondary().with_alpha(0.9)).weight(500));
+   234	        y += 24.0;
+   235	        for (i, (name, icon)) in favorites.iter().take(6).enumerate() {
+   236	            let x = 24.0 + i as f32 * 76.0;
+   237	            s.icons.push(IconItem::new(Rect::new(x + 8.0, y, 44.0, 44.0), icon.clone())
+   238	                .headroom(1.4));
+   239	            s.texts.push(TextItem::new(x - 8.0, y + 48.0, 76.0, name, 11.5, secondary()).center());
+   240	        }
+   241	        y += 78.0;
+   242	    }
+   243	    s.texts.push(TextItem::new(24.0, y, 200.0, "Suggestions", 12.0,
+   244	                               secondary().with_alpha(0.9)).weight(500));
+   245	    y += 24.0;
+   246	    for (i, row) in rows.iter().enumerate() {
+   247	        if y + 52.0 > LAUNCHER_H - 56.0 { break; } // never under the footer
+   248	        let row_rect = Rect::new(12.0, y, LAUNCHER_W - 24.0, 52.0);
+   249	        if i == selected {
+   250	            s.quads.push(Quad::new(row_rect, 12.0, Color::hex(0xffffff, 0.09), QuadKind::Selection));
+   251	        }
+   252	        s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 40.0, 40.0), row.icon.clone())
+   253	            .headroom(1.4));
+   254	        // Airy two-line row: title 15 medium, subtitle 12.5 secondary.
+   255	        s.texts.push(TextItem::new(78.0, y + 7.0, 600.0, row.title, 15.0, primary()).weight(500));
+   256	        s.texts.push(TextItem::new(78.0, y + 28.0, 600.0, row.subtitle, 12.5, secondary()));
+   257	        y += 54.0;
+   258	    }
+   259	    // Footer: primary action right, subtle Mod+K first screen only.
+   260	    let fy = LAUNCHER_H - 40.0;
+   261	    s.quads.push(Quad::new(Rect::new(0.0, fy - 8.0, LAUNCHER_W, 1.0), 0.0,
+   262	                           edge_color().with_alpha(0.35), QuadKind::Hairline));
+   263	    s.texts.push(TextItem::new(LAUNCHER_W - 174.0, fy + 2.0, 150.0, "Open  \u{21b5}", 13.0,
+   264	                               primary()).weight(500).right());
+   265	    if first_screen {
+   266	        s.texts.push(TextItem::new(24.0, fy + 3.0, 120.0, "Mod+K", 11.0,
+   267	                                   secondary().with_alpha(0.65)).mono());
+   268	    }
+   269	    s
+   270	}
+   271	
+   272	#[cfg(test)]
+   273	mod tests {
+   274	    use super::*;
+   275	    #[test]
+   276	    fn clear_bar_has_no_glass_no_blur_real_text_and_tray() {
+   277	        let s = menu_bar(1920.0, false, false);
+   278	        assert!(s.quads.iter().all(|q| q.kind != QuadKind::Glass));
+   279	        assert!(s.blur_regions.is_empty());
+   280	        assert_eq!(s.exclusive_zone, 32);
+   281	        let input_area: f32 = s.input_regions.iter().map(|r| r.w * r.h).sum();
+   282	        assert!(input_area < 1920.0 * BAR_H * 0.6, "input {input_area}");
+   283	        assert!(s.texts.iter().any(|t| t.text == "Files" && t.weight == 600));
+   284	        assert!(s.texts.iter().any(|t| t.mono && t.text.contains("PM")), "mono clock");
+   285	        assert_eq!(s.icons.len(), 4, "3 breeze tray + owned control center");
+
+exec
+/bin/bash -lc "sed -n '227,246p;260,287p;340,351p' src/gpu.rs; grep -nE 'glass_color|0.88|dock_scale|1.4|raster_px' src/lib.rs; grep -nE 'icon|cache|else' src/cpu.rs; grep -nE 'textureSample|return vec4' src/*.wgsl; cat src/main.rs | head -65" in /home/hatch/workspace/swarm2-renderer
+ succeeded in 0ms:
+        // --- icons: pack prewarmed rasters into one atlas ---
+        let mut keys: Vec<IconKey> = Vec::new();
+        for item in &surface.icons {
+            let key = IconKey::new(item.path.clone(), item.raster_px(scale));
+            if !keys.contains(&key) { keys.push(key); }
+        }
+        let images: Vec<_> = keys.iter()
+            .filter_map(|k| cache.get(k).map(|img| (k.clone(), img)))
+            .collect();
+        let (atlas_img, uvs) = pack_atlas(&images);
+        let atlas_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("matcha-icon-atlas"),
+            size: wgpu::Extent3d { width: atlas_img.w, height: atlas_img.h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let atlas_view = atlas_tex.create_view(&Default::default());
+        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("matcha-icon-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        // Smallest first: magnified dock icon draws last, wins overlaps.
+        let mut order: Vec<usize> = (0..surface.icons.len()).collect();
+        order.sort_by(|&a, &b| surface.icons[a].rect.w
+            .partial_cmp(&surface.icons[b].rect.w).unwrap_or(std::cmp::Ordering::Equal));
+        let icon_instances: Vec<IconInstance> = order.iter()
+            .filter_map(|&idx| {
+                let item = &surface.icons[idx];
+                let key = IconKey::new(item.path.clone(), item.raster_px(scale));
+                let uv = uvs.get(&key)?;
+                Some(IconInstance {
+                    rect: [item.rect.x * scale, item.rect.y * scale,
+                           item.rect.w * scale, item.rect.h * scale],
+                    uv: *uv,
+                    tint: match item.tint {
+                        Some(t) => [t.0, t.1, t.2, 1.0],
+                        None => [1.0, 1.0, 1.0, 0.0],
+                    },
+                })
+            })
+            .collect();
+        let icon_buf = self.instance_buffer("icon-instances", &icon_instances);
+                left: *left,
+                top: *top,
+                scale: 1.0,
+                bounds: glyphon::TextBounds {
+                    left: 0, top: 0, right: w as i32, bottom: h as i32,
+                },
+                default_color: *color,
+                custom_glyphs: &[],
+            }),
+            &mut text.swash,
+        )
+        .map_err(|e| format!("glyphon prepare: {e:?}"))?;
+9://! Locked decisions honored: frosted glass fixed 0.88 (solid toggle),
+11://! dock magnification peak 1.4, clear menu bar default, Raycast launcher
+21:use matcha_theme::{dock_scale, DARK, GLASS_OPACITY};
+107:/// ceil(logical * scale * headroom), headroom 1.4 for the dock so the
+126:    pub fn raster_px(&self, scale: f32) -> u32 {
+169:pub fn glass_color(solid: bool) -> Color {
+228:/// is always a downsample (no blurry upscale at the 1.4 dock peak).
+269:        assert_eq!(GLASS_OPACITY, 0.88);
+271:        assert!((glass_color(false).3 - 0.88).abs() < 1e-6);
+272:        assert_eq!(glass_color(true).3, 1.0, "solid toggle");
+273:        assert!((dock_scale(0.0) - 1.4).abs() < 1e-6);
+281:        assert_eq!(s.buffer_size(2.0), (1760, 144));
+1://! CPU rasterizer mirroring the WGSL SDF math, plus real icon textures
+7://! -> icons (smallest first, magnified dock icon last) -> text.
+10:use crate::icons::{IconCache, IconKey};
+55:/// `cache` (see `prewarm_surface`); a missing icon draws a neutral tile
+60:    cache: &mut IconCache,
+85:    // 2. Icons, smallest first so the magnified dock icon wins overlaps.
+86:    let mut order: Vec<usize> = (0..surface.icons.len()).collect();
+87:    order.sort_by(|&a, &b| surface.icons[a].rect.w
+88:        .partial_cmp(&surface.icons[b].rect.w).unwrap_or(std::cmp::Ordering::Equal));
+90:        let item = &surface.icons[idx];
+92:        match cache.get(&key) {
+93:            Some(icon) => draw_icon(&mut img, item, &icon, scale),
+112:fn draw_icon(img: &mut Image, item: &IconItem, icon: &crate::icons::RgbaImage, scale: f32) {
+119:        let sx = (x as f32 + 0.5 - dx) / dw * icon.w as f32 - 0.5;
+120:        let sy = (y as f32 + 0.5 - dy) / dh * icon.h as f32 - 0.5;
+128:            let cx = (ix + ox).clamp(0, icon.w as i32 - 1) as u32;
+129:            let cy = (iy + oy).clamp(0, icon.h as i32 - 1) as u32;
+130:            let i = ((cy * icon.w + cx) * 4) as usize;
+131:            let a = icon.rgba[i + 3] as f32 / 255.0;
+132:            for c in 0..3 { acc[c] += icon.rgba[i + c] as f32 / 255.0 * a * wgt; }
+154:/// Prewarm every icon a surface needs at `scale` (no pop-in first frame).
+155:pub fn prewarm_surface(surface: &Surface, scale: f32, cache: &mut IconCache) -> Vec<String> {
+156:    let keys: Vec<IconKey> = surface.icons.iter()
+158:    cache.prewarm(&keys)
+171:        let (mut cache, mut text) = engines();
+172:        assert!(prewarm_surface(&s, 1.0, &mut cache).is_empty());
+173:        let img = render(&s, 1.0, &mut cache, &mut text);
+182:        let (mut cache, mut text) = engines();
+183:        prewarm_surface(&s, 1.0, &mut cache);
+184:        let img = render(&s, 1.0, &mut cache, &mut text);
+188:    fn real_text_and_icons_draw_pixels() {
+190:        let (mut cache, mut text) = engines();
+191:        assert!(prewarm_surface(&s, 1.0, &mut cache).is_empty());
+192:        let img = render(&s, 1.0, &mut cache, &mut text);
+197:        // First favorite icon (Files) region: saturated/colored, not glass.
+200:        assert!(colored > 100, "favorite icon colored px={colored}");
+201:        assert_eq!(cache.misses, 0, "prewarmed: zero misses in frame");
+204:    fn dock_peak_icon_present_headroom_clear() {
+208:        let (mut cache, mut text) = engines();
+209:        assert!(prewarm_surface(&s, 1.0, &mut cache).is_empty());
+210:        let img = render(&s, 1.0, &mut cache, &mut text);
+211:        // Peak icon (Terminal) center: dark terminal body, not wallpaper.
+214:        assert!(p[0] < 110 && p[1] < 120, "peak icon pixel {p:?}");
+221:        let (mut cache, mut text) = engines();
+223:            assert!(prewarm_surface(&s, scale, &mut cache).is_empty());
+224:            let img = render(&s, scale, &mut cache, &mut text);
+grep: src/*.wgsl: No such file or directory
+//! Proof binary: composite clear bar + launcher + magnified dock over a
+//! wallpaper stand-in, real text and real icons, glass at locked 0.88.
+//! CPU always (proof-cpu.png + proof-cpu@2x.png); wgpu 30 when
+//! `--features gpu` and an adapter exists (proof-gpu.png).
+//! Blur is NOT faked: wallpaper bleed is sharp, Umbriel owns blur 52.
+
+use matcha_render::icons::IconCache;
+use matcha_render::scene::*;
+use matcha_render::text::TextEngine;
+use matcha_render::*;
+
+fn composite() -> Surface {
+    let mut s = Surface { logical_size: (1600.0, 1000.0), ..Default::default() };
+    let bar = menu_bar(1600.0, false, false);
+    s.quads.extend(bar.quads);
+    s.texts.extend(bar.texts);
+    s.icons.extend(bar.icons);
+
+    let mut l = launcher(&proof_launcher_rows(), 0, &proof_favorites(), true, false);
+    l.offset((1600.0 - LAUNCHER_W) / 2.0, 120.0);
+    s.quads.extend(l.quads);
+    s.texts.extend(l.texts);
+    s.icons.extend(l.icons);
+    s.blur_regions.extend(l.blur_regions);
+
+    let apps = proof_dock_apps();
+    // Pointer over Terminal (index 3): peak 1.4 magnification.
+    let cx = DOCK_PAD + DOCK_ICON / 2.0 + 3.0 * (DOCK_ICON + DOCK_GAP);
+    let mut d = dock(&apps, Some(cx), true, false, false);
+    d.offset(
+        (1600.0 - d.logical_size.0) / 2.0,
+        1000.0 - DOCK_BOTTOM_MARGIN - d.logical_size.1,
+    );
+    s.quads.extend(d.quads);
+    s.texts.extend(d.texts);
+    s.icons.extend(d.icons);
+    s.blur_regions.extend(d.blur_regions);
+    s
+}
+
+fn main() {
+    let s = composite();
+    let mut text = TextEngine::new();
+    println!("fonts: {}", text.font_report().summary());
+    println!(
+        "quads={} texts={} icons={} blur_regions={} glass_opacity={}",
+        s.quads.len(), s.texts.len(), s.icons.len(), s.blur_regions.len(),
+        matcha_theme::GLASS_OPACITY
+    );
+
+    let mut cache = IconCache::default();
+    for scale in [1.0f32, 2.0] {
+        let errors = cpu::prewarm_surface(&s, scale, &mut cache);
+        for e in &errors { eprintln!("icon prewarm error: {e}"); }
+        println!("prewarm @{scale}x: {} rasters cached, {} errors", cache.len(), errors.len());
+    }
+
+    let img = cpu::render(&s, 1.0, &mut cache, &mut text);
+    img.write_png(std::path::Path::new("proof-cpu.png")).expect("write proof-cpu.png");
+    println!("cpu proof: {}x{} -> proof-cpu.png (cache hits={} misses={})",
+             img.w, img.h, cache.hits, cache.misses);
+
+    let img2 = cpu::render(&s, 2.0, &mut cache, &mut text);
+    img2.write_png(std::path::Path::new("proof-cpu@2x.png")).expect("write proof-cpu@2x.png");
+    println!("cpu proof @2x: {}x{} -> proof-cpu@2x.png", img2.w, img2.h);
+
+exec
+/bin/bash -lc "grep -nE 'textureSample|return vec4|tint' shaders/*; grep -n 'BLENDING' src/gpu.rs; sed -n '124,130p' src/lib.rs; sed -n '112,122p' src/cpu.rs" in /home/hatch/workspace/swarm2-renderer
+ succeeded in 0ms:
+grep: shaders/*: No such file or directory
+101:                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+135:                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+    pub fn headroom(mut self, h: f32) -> Self { self.headroom = h; self }
+    /// Physical raster px for this icon at fractional `scale`.
+    pub fn raster_px(&self, scale: f32) -> u32 {
+        (self.raster_logical * scale * self.headroom).ceil().max(1.0) as u32
+    }
+}
+
+fn draw_icon(img: &mut Image, item: &IconItem, icon: &crate::icons::RgbaImage, scale: f32) {
+    let (dx, dy) = (item.rect.x * scale, item.rect.y * scale);
+    let (dw, dh) = (item.rect.w * scale, item.rect.h * scale);
+    let (x0, y0) = (dx.floor().max(0.0) as u32, dy.floor().max(0.0) as u32);
+    let (x1, y1) = (((dx + dw).ceil() as u32).min(img.w), ((dy + dh).ceil() as u32).min(img.h));
+    for y in y0..y1 { for x in x0..x1 {
+        // Bilinear sample, alpha-weighted (raster is >= display size).
+        let sx = (x as f32 + 0.5 - dx) / dw * icon.w as f32 - 0.5;
+        let sy = (y as f32 + 0.5 - dy) / dh * icon.h as f32 - 0.5;
+        let (ix, iy) = (sx.floor() as i32, sy.floor() as i32);
+        let (fx, fy) = (sx - ix as f32, sy - iy as f32);
+
+exec
+/bin/bash -lc "grep -rn 'textureSample' src; grep -n 'include_str' src/gpu.rs" in /home/hatch/workspace/swarm2-renderer
+ exited 1 in 0ms:
+src/lib.rs:258:  let tex = textureSample(atlas, samp, in.uv);
+
+codex
+**One high-severity bug and four medium-severity findings.**
+
+| Severity | Location | Finding |
+|---|---|---|
+| High | `src/icons.rs:223–235` | Atlas sizing by total area does not guarantee shelf packing fits. The ten-icon proof dock at 1.125× produces ten 76px rasters, selects a 256px atlas, fits only nine, then panics. Retry packing with a larger atlas and handle capacity exhaustion gracefully. |
+| Medium | `src/icons.rs:70–80`, `src/gpu.rs:261–265`, `src/lib.rs:258` | Linear filtering of straight-alpha textures produces dark fringes along transparent icon edges. CPU sampling correctly weights by alpha. GPU should filter premultiplied pixels with matching blending. |
+| Medium | `src/text.rs:60–64`, `src/gpu.rs:343–345` | Single-line labels retain default wrapping and lack item-level clipping. Long titles can overlap subtitles, and a wider clock fallback can wrap. Disable wrapping and enforce label bounds or ellipsis on both paths. |
+| Medium | `src/icons.rs:142–169` | Icon cache has no eviction or invalidation. Scale changes and changing application sets accumulate rasters indefinitely. Replacing an icon at the same path also leaves stale pixels. |
+| Medium | `src/gpu.rs:233–235,275` | Missing icons silently disappear on GPU, unlike the CPU placeholder fallback. Failed prewarming therefore produces inconsistent scenes. |
+
+**Clean areas**
+
+- **Hi-DPI sizing:** Physical text shaping with glyphon scale 1.0, stable dock raster keys, and 1.4× magnification headroom are correct.
+- **GPU lifetime:** Persistent glyphon state, atlas trimming, and per-frame icon texture ownership look sound. Icon atlas rebuilding is a performance limitation, not a lifetime defect.
+- **Locked decisions:** Glass 0.88, compositor-owned blur, clear default bar, dock peak 1.4, first-screen-only Mod+K, favorites, airy rows, and existing-app versus shell icon ownership are preserved.
+
+**Verdict:** Fix the atlas panic before sign-off. Static read-only review only. No files changed or tests rerun.
+tokens used
+22,726
+**One high-severity bug and four medium-severity findings.**
+
+| Severity | Location | Finding |
+|---|---|---|
+| High | `src/icons.rs:223–235` | Atlas sizing by total area does not guarantee shelf packing fits. The ten-icon proof dock at 1.125× produces ten 76px rasters, selects a 256px atlas, fits only nine, then panics. Retry packing with a larger atlas and handle capacity exhaustion gracefully. |
+| Medium | `src/icons.rs:70–80`, `src/gpu.rs:261–265`, `src/lib.rs:258` | Linear filtering of straight-alpha textures produces dark fringes along transparent icon edges. CPU sampling correctly weights by alpha. GPU should filter premultiplied pixels with matching blending. |
+| Medium | `src/text.rs:60–64`, `src/gpu.rs:343–345` | Single-line labels retain default wrapping and lack item-level clipping. Long titles can overlap subtitles, and a wider clock fallback can wrap. Disable wrapping and enforce label bounds or ellipsis on both paths. |
+| Medium | `src/icons.rs:142–169` | Icon cache has no eviction or invalidation. Scale changes and changing application sets accumulate rasters indefinitely. Replacing an icon at the same path also leaves stale pixels. |
+| Medium | `src/gpu.rs:233–235,275` | Missing icons silently disappear on GPU, unlike the CPU placeholder fallback. Failed prewarming therefore produces inconsistent scenes. |
+
+**Clean areas**
+
+- **Hi-DPI sizing:** Physical text shaping with glyphon scale 1.0, stable dock raster keys, and 1.4× magnification headroom are correct.
+- **GPU lifetime:** Persistent glyphon state, atlas trimming, and per-frame icon texture ownership look sound. Icon atlas rebuilding is a performance limitation, not a lifetime defect.
+- **Locked decisions:** Glass 0.88, compositor-owned blur, clear default bar, dock peak 1.4, first-screen-only Mod+K, favorites, airy rows, and existing-app versus shell icon ownership are preserved.
+
+**Verdict:** Fix the atlas panic before sign-off. Static read-only review only. No files changed or tests rerun.
+exit:0

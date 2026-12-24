@@ -1,0 +1,26 @@
+[package]
+name = "matcha-render"
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Matcha Shell thin wgpu renderer: bar, dock, launcher, real text + icons"
+
+[dependencies]
+matcha-theme = { path = "../matcha-shell-prototype/crates/matcha-theme" }
+# Text shaping/layout (Geist UI / Maple Mono numbers, system fallback).
+# glyphon 0.12 pins cosmic-text 0.19 and wgpu 30, so all three move together.
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "fontconfig"] }
+# Icon rasterization: real Breeze SVG + Matcha-owned SVG, PNG icons.
+resvg = { version = "0.51", default-features = false }
+png = "0.18"
+wgpu = { version = "30", optional = true }
+glyphon = { version = "0.12", optional = true }
+pollster = { version = "0.4", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+
+[features]
+default = []
+gpu = ["dep:wgpu", "dep:glyphon", "dep:pollster", "dep:bytemuck"]
+
+[profile.dev]
+debug = 0
