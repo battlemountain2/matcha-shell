@@ -288,6 +288,105 @@ pub const KEYMAP: &[(&str, &[&str])] = &[
     ("music_player", &[]),
 ];
 
+// ------------------------------------------------- folder icons + picker
+// Brayan 2026-12-24: sidebar keeps real icons (Home, Pictures,
+// Downloads...), folders get a picker, Hermes identity stays.
+// Icons are system Breeze place names, never redrawn artwork.
+// Resolution: per-folder override > standard place > Matcha default.
+pub const DEFAULT_FOLDER_ICON: &str = "folder-green"; // Matcha folder
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IconCategory { Places, Colors, Work, Media }
+#[derive(Clone, Copy, Debug)]
+pub struct FolderIconChoice { pub icon: &'static str, pub label: &'static str,
+                              pub category: IconCategory }
+const fn c(icon: &'static str, label: &'static str, category: IconCategory)
+    -> FolderIconChoice { FolderIconChoice { icon, label, category } }
+use IconCategory::*;
+/// Picker catalog: real breeze-dark places/64 names, verified on disk.
+/// Integrator renders these via GtkIconTheme lookup at 32/48/64,
+/// depth = contact shadow only, artwork untouched.
+pub const FOLDER_ICON_CATALOG: &[FolderIconChoice] = &[
+    c("user-home", "Home", Places), c("user-desktop", "Desktop", Places),
+    c("folder-documents", "Documents", Places),
+    c("folder-downloads", "Downloads", Places),
+    c("folder-pictures", "Pictures", Places),
+    c("folder-music", "Music", Places), c("folder-video", "Videos", Places),
+    c("folder-favorites", "Favorites", Places),
+    c("folder-recent", "Recent", Places), c("folder-cloud", "Cloud", Places),
+    c("folder-green", "Matcha", Colors), c("folder-blue", "Blue", Colors),
+    c("folder-cyan", "Cyan", Colors), c("folder-magenta", "Magenta", Colors),
+    c("folder-orange", "Orange", Colors), c("folder-red", "Red", Colors),
+    c("folder-grey", "Grey", Colors), c("folder-black", "Black", Colors),
+    c("folder-development", "Development", Work),
+    c("folder-git", "Git", Work), c("folder-database", "Database", Work),
+    c("folder-design", "Design", Work), c("folder-notes", "Notes", Work),
+    c("folder-book", "Books", Work), c("folder-chart", "Charts", Work),
+    c("folder-important", "Important", Work),
+    c("folder-image", "Images", Media), c("folder-sound", "Audio", Media),
+    c("folder-games", "Games", Media), c("folder-podcast", "Podcasts", Media),
+    c("folder-presentation", "Slides", Media),
+    c("folder-text", "Text", Media),
+];
+pub fn catalog_icon(name: &str) -> Option<&'static FolderIconChoice> {
+    FOLDER_ICON_CATALOG.iter().find(|x| x.icon == name)
+}
+/// Picker search: label or icon name, case-insensitive, catalog order.
+pub fn search_folder_icons(query: &str) -> Vec<&'static FolderIconChoice> {
+    let q = query.trim().to_ascii_lowercase();
+    FOLDER_ICON_CATALOG.iter()
+        .filter(|x| q.is_empty() || x.label.to_ascii_lowercase().contains(&q)
+                    || x.icon.contains(&q)).collect()
+}
+/// Standard XDG places keep their Breeze identity icons in sidebar.
+pub fn standard_place_icon(folder_name: &str) -> Option<&'static str> {
+    match folder_name {
+        "Home" => Some("user-home"), "Desktop" => Some("user-desktop"),
+        "Documents" => Some("folder-documents"),
+        "Downloads" => Some("folder-downloads"),
+        "Pictures" => Some("folder-pictures"),
+        "Music" => Some("folder-music"), "Videos" => Some("folder-video"),
+        "Trash" => Some("user-trash"), _ => None,
+    }
+}
+/// Per-folder icon overrides, persisted as simple `path = icon` lines
+/// (integrator stores in config dir; reset = remove line).
+#[derive(Clone, Debug, Default)]
+pub struct FolderIcons { pub overrides: BTreeMap<String, String> }
+impl FolderIcons {
+    pub fn icon_for(&self, path: &str, folder_name: &str) -> &str {
+        if let Some(i) = self.overrides.get(path) { return i; }
+        standard_place_icon(folder_name).unwrap_or(DEFAULT_FOLDER_ICON)
+    }
+    /// Apply picker choice. Only catalog icons; unknown rejected so a
+    /// stale config can never blank a sidebar row.
+    pub fn set(&mut self, path: &str, icon: &str) -> bool {
+        if catalog_icon(icon).is_none() { return false; }
+        self.overrides.insert(path.into(), icon.into()); true
+    }
+    pub fn reset(&mut self, path: &str) { self.overrides.remove(path); }
+    pub fn serialize(&self) -> String {
+        self.overrides.iter().map(|(p, i)| format!("{p} = {i}\n")).collect()
+    }
+    pub fn parse(raw: &str) -> Self {
+        let mut overrides = BTreeMap::new();
+        for line in raw.lines() {
+            if let Some((p, i)) = line.split_once('=') {
+                let (p, i) = (p.trim(), i.trim());
+                if !p.is_empty() && catalog_icon(i).is_some() {
+                    overrides.insert(p.into(), i.into());
+                }
+            }
+        }
+        Self { overrides }
+    }
+}
+/// Sidebar row icon box: 22px icon in 28px optical box, label baseline
+/// centered. Picker tiles 56px, icon 40px. Depth shadow renderer-side.
+pub const SIDEBAR_ICON_PX: u32 = 22;
+pub const SIDEBAR_ICON_BOX_PX: u32 = 28;
+pub const PICKER_TILE_PX: u32 = 56;
+pub const PICKER_ICON_PX: u32 = 40;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +482,29 @@ mod tests {
         let q2 = quicklook_actions("/home/a.pdf", Some("PdfCraft"), false);
         assert_eq!(q2.secondaries, vec!["Reveal in folder"]); // no dead buttons
         assert!(KEYMAP.iter().any(|(k, v)| *k == "quicklook" && *v == ["space"]));
+    }
+    #[test] fn sidebar_places_keep_breeze_icons() {
+        let f = FolderIcons::default();
+        assert_eq!(f.icon_for("/home/bry", "Home"), "user-home");
+        assert_eq!(f.icon_for("/home/bry/Pictures", "Pictures"), "folder-pictures");
+        assert_eq!(f.icon_for("/home/bry/Downloads", "Downloads"), "folder-downloads");
+        assert_eq!(f.icon_for("/home/bry/GIS", "GIS"), DEFAULT_FOLDER_ICON);
+        assert!(FOLDER_ICON_CATALOG.iter().all(|x| !x.icon.is_empty()));
+        assert_eq!(search_folder_icons("pic").len(), 1);
+        assert!(search_folder_icons("").len() >= 30);
+    }
+    #[test] fn folder_icon_picker_override_persist_reset() {
+        let mut f = FolderIcons::default();
+        assert!(f.set("/home/bry/GIS", "folder-chart"));
+        assert!(!f.set("/home/bry/GIS", "not-a-real-icon"));
+        assert_eq!(f.icon_for("/home/bry/GIS", "GIS"), "folder-chart");
+        let back = FolderIcons::parse(&f.serialize());
+        assert_eq!(back.icon_for("/home/bry/GIS", "GIS"), "folder-chart");
+        // Stale/unknown config lines dropped, row never blanks.
+        let stale = FolderIcons::parse("/x = nope\n/y = folder-blue\n");
+        assert_eq!(stale.icon_for("/x", "X"), DEFAULT_FOLDER_ICON);
+        assert_eq!(stale.icon_for("/y", "Y"), "folder-blue");
+        f.reset("/home/bry/GIS");
+        assert_eq!(f.icon_for("/home/bry/GIS", "GIS"), DEFAULT_FOLDER_ICON);
     }
 }

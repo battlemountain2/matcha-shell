@@ -268,3 +268,27 @@ window.matcha-solid .quicklook-panel { background: @matcha_surface; }
   background: transparent; border: none; box-shadow: none;
   color: @matcha_accent; font-weight: 600;
 }
+
+/* ---------- sidebar place icons + folder icon picker ----------
+   Real Breeze place icons (user-home, folder-pictures, ...), never
+   placeholder tiles. 22px icon in 28px optical box, centered. */
+.sidebar-row image, .sidebar-place image {
+  -gtk-icon-size: 22px;
+  min-width: 28px; min-height: 28px;
+  filter: drop-shadow(0 1px 2px alpha(black, 0.45));
+}
+.folder-icon-picker {
+  background: @matcha_header_tint;
+  border: 1px solid alpha(@matcha_border, 0.8);
+  border-radius: 16px; padding: 16px;
+  box-shadow: 0 24px 60px alpha(black, 0.55);
+}
+.folder-icon-picker .tile {
+  min-width: 56px; min-height: 56px; border-radius: 12px;
+  background: alpha(white, 0.05); border: 2px solid transparent;
+}
+.folder-icon-picker .tile image { -gtk-icon-size: 40px; }
+.folder-icon-picker .tile:hover { background: alpha(white, 0.10); }
+.folder-icon-picker .tile.picked {
+  border-color: @matcha_accent; background: alpha(@matcha_accent, 0.18);
+}
