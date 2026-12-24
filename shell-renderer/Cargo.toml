@@ -6,7 +6,7 @@ license = "MIT OR Apache-2.0"
 description = "Matcha Shell thin wgpu renderer: bar, dock, launcher, real text + icons"
 
 [dependencies]
-matcha-theme = { path = "../matcha-shell-prototype/crates/matcha-theme" }
+matcha-theme = { path = "../crates/matcha-theme" }
 # Text shaping/layout (Geist UI / Maple Mono numbers, system fallback).
 # glyphon 0.12 pins cosmic-text 0.19 and wgpu 30, so all three move together.
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "fontconfig"] }
