@@ -1,0 +1,365 @@
+diff --git a/data/themes/matcha-dark.toml b/data/themes/matcha-dark.toml
+new file mode 100644
+index 0000000..93a4dc2
+--- /dev/null
++++ b/data/themes/matcha-dark.toml
+@@ -0,0 +1,10 @@
++name = "Matcha Dark"
++background = "#202228"
++surface = "#26282f"
++text = "#f2efe9"
++accent = "#8fb573"
++danger = "#e5484d"
++muted = "#33363f"
++highlight = "#3a3e47"
++border = "#454954"
++dim_text = "#a49f95"
+diff --git a/src/style.css b/src/style.css
+index e7e8d32..630a1c2 100644
+--- a/src/style.css
++++ b/src/style.css
+@@ -3145,3 +3145,21 @@ button.music-cover-button:focus-visible {
+ .music-queue-action {
+   padding: 4px;
+ }
++
++/* ---- Matcha Files glass (solid default; .matcha-glass only after
++   Umbriel blur ack for sidebar+header regions) ---- */
++window.matcha-solid { background: @theme_background; }
++window.matcha-glass { background: transparent; }
++window.matcha-glass headerbar, window.matcha-glass .tab-strip {
++  background: alpha(@theme_surface, 0.88);
++}
++window.matcha-glass .sidebar, window.matcha-glass .sidebar-scroll,
++window.matcha-glass .sidebar-scroll viewport {
++  background: alpha(@theme_surface, 0.62);
++}
++/* file list opaque in both states */
++.mode-explorer, .directory-column, .grid-pane, .quicklook-panel {
++  background: @theme_background;
++}
++.tag-chip { border-radius: 999px; padding: 1px 7px; }
++.sidebar-pin-insertion-zone:drop(active) { background: alpha(@theme_accent, 0.35); }
+diff --git a/src/ui/browser.rs b/src/ui/browser.rs
+index 8f6551c..64eba20 100644
+--- a/src/ui/browser.rs
++++ b/src/ui/browser.rs
+@@ -3089,7 +3089,7 @@ impl ViewState {
+             row.add_controller(motion);
+ 
+             let drag = gtk::DragSource::builder()
+-                .actions(gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE)
++                .actions(gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE | gtk::gdk::DragAction::LINK)
+                 .build();
+             let weak_state_for_drag = weak_state.clone();
+             let dragged_item = item.downgrade();
+diff --git a/src/ui/browser_modes.rs b/src/ui/browser_modes.rs
+index c28b8f0..ccf0025 100644
+--- a/src/ui/browser_modes.rs
++++ b/src/ui/browser_modes.rs
+@@ -54,10 +54,10 @@ type TransferHandlerSlot = Rc<RefCell<Option<TransferHandler>>>;
+ 
+ #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+ pub enum BrowserMode {
++    Columns, // optional, kept first-class
++    Grid,    // Gallery
+     #[default]
+-    Columns,
+-    Grid,
+-    Explorer,
++    Explorer, // Details, the Matcha Files default
+ }
+ 
+ impl BrowserMode {
+@@ -88,9 +88,9 @@ pub(super) fn view_options_content(popover: &gtk::Popover) -> gtk::Box {
+     content.append(&heading);
+     let mut checks = Vec::new();
+     for (mode, label, icon) in [
+-        (BrowserMode::Columns, "List", crate::assets::icons::LIST),
+-        (BrowserMode::Grid, "Grid", crate::assets::icons::GRID),
+-        (BrowserMode::Explorer, "Explorer", crate::assets::icons::ROWS),
++        (BrowserMode::Explorer, "Details", crate::assets::icons::ROWS),
++        (BrowserMode::Grid, "Gallery", crate::assets::icons::GRID),
++        (BrowserMode::Columns, "Columns", crate::assets::icons::LIST),
+     ] {
+         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+         row.append(&crate::assets::primary_icon(icon, 16));
+@@ -2249,7 +2249,7 @@ fn install_explorer_drag_drop(
+     position_map: Option<(gtk::StringList, gio::ListModel)>,
+ ) {
+     let drag = gtk::DragSource::builder()
+-        .actions(gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE)
++        .actions(gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE | gtk::gdk::DragAction::LINK)
+         .build();
+     drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+     let dragged_item = item.downgrade();
+diff --git a/src/ui/preview.rs b/src/ui/preview.rs
+index 7d22a81..cb0c397 100644
+--- a/src/ui/preview.rs
++++ b/src/ui/preview.rs
+@@ -74,6 +74,7 @@ impl PreviewDrawer {
+     pub fn new(provider: Rc<dyn PreviewProvider>) -> Self {
+         let pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
+         pane.add_css_class("preview-pane");
++        pane.add_css_class("quicklook-panel"); // Matcha Quick Look: spacebar, zoom-from-file, one Open + two quiet
+         pane.set_size_request(MIN_WIDTH, -1);
+         pane.set_hexpand(true);
+         pane.set_vexpand(true);
+@@ -95,6 +96,7 @@ impl PreviewDrawer {
+             16,
+         )));
+         open.add_css_class("preview-header-action");
++        open.add_css_class("quicklook-open");
+         let close = gtk::Button::builder()
+             .tooltip_text("Close preview (Space)")
+             .valign(gtk::Align::Center)
+diff --git a/src/ui/theme.rs b/src/ui/theme.rs
+index bc760e0..d439e40 100644
+--- a/src/ui/theme.rs
++++ b/src/ui/theme.rs
+@@ -20,7 +20,11 @@ thread_local! {
+     static SOURCE_BUFFERS: RefCell<Vec<glib::WeakRef<sourceview5::Buffer>>> = const { RefCell::new(Vec::new()) };
+ }
+ 
+-const BUILTIN_THEMES: [(&str, &str); 6] = [
++const BUILTIN_THEMES: [(&str, &str); 7] = [
++    (
++        "matcha-dark",
++        include_str!("../../data/themes/matcha-dark.toml"),
++    ),
+     (
+         "azure-glow",
+         include_str!("../../data/themes/azure-glow.toml"),
+@@ -97,7 +101,7 @@ impl Default for Preferences {
+     fn default() -> Self {
+         Self {
+             mode: "theme".to_owned(),
+-            theme: "azure-glow".to_owned(),
++            theme: "matcha-dark".to_owned(),
+             single_click_previews: true,
+             search_open_files_directly: false,
+             show_recent_files: false,
+@@ -120,7 +124,9 @@ fn default_recent_folders_limit() -> u32 {
+ }
+ 
+ fn default_browser_mode() -> String {
+-    "columns".to_owned()
++    // Matcha Files: Details default. Persisted "columns" still honored
++    // in browser_mode() below; existing Columns users keep Columns.
++    "explorer".to_owned()
+ }
+ 
+ fn default_browser_density() -> String {
+@@ -164,7 +170,7 @@ impl ThemeManager {
+         let omarchy_available = load_omarchy_theme().is_some();
+         let mut preferences = read_preferences().unwrap_or_default();
+         if !themes.iter().any(|theme| theme.id == preferences.theme) {
+-            preferences.theme = "azure-glow".to_owned();
++            preferences.theme = "matcha-dark".to_owned();
+         }
+         if preferences.mode == "omarchy" && !omarchy_available {
+             preferences.mode = "theme".to_owned();
+@@ -295,9 +301,9 @@ impl ThemeManager {
+ 
+     pub fn browser_mode(&self) -> super::browser_modes::BrowserMode {
+         match self.preferences.borrow().browser_mode.as_str() {
+-            "grid" => super::browser_modes::BrowserMode::Grid,
+-            "explorer" => super::browser_modes::BrowserMode::Explorer,
+-            _ => super::browser_modes::BrowserMode::Columns,
++            "grid" | "gallery" => super::browser_modes::BrowserMode::Grid,
++            "columns" | "list" => super::browser_modes::BrowserMode::Columns,
++            _ => super::browser_modes::BrowserMode::Explorer,
+         }
+     }
+ 
+diff --git a/src/ui/theme/tests.rs b/src/ui/theme/tests.rs
+index 4ec40c7..b5c6d02 100644
+--- a/src/ui/theme/tests.rs
++++ b/src/ui/theme/tests.rs
+@@ -73,7 +73,7 @@ theme = "azure-glow"
+ 
+     assert!(preferences.single_click_previews);
+     assert!(!preferences.search_open_files_directly);
+-    assert_eq!(preferences.browser_mode, "columns");
++    assert_eq!(preferences.browser_mode, "explorer"); // Details default
+     assert_eq!(preferences.browser_density, "compact");
+     assert_eq!(preferences.interface_font, "maple");
+ }
+diff --git a/src/ui/window.rs b/src/ui/window.rs
+index 7130730..724c0c7 100644
+--- a/src/ui/window.rs
++++ b/src/ui/window.rs
+@@ -77,6 +77,10 @@ pub fn present_location(application: &gtk::Application, location: Option<PathBuf
+         .default_width(1200)
+         .default_height(760)
+         .build();
++    // Matcha Files glass contract: solid until Umbriel acks blur regions
++    // (ext-background-effect-v1, sidebar+header). Only then swap to
++    // .matcha-glass. Alpha without blur is never a shipping state.
++    window.add_css_class("matcha-solid");
+ 
+     let browser = BrowserView::new(Rc::new(RoutedFileSource::new()), PeekBehavior::default());
+     let initial_view = trails.active_view().unwrap_or_default();
+@@ -135,7 +139,8 @@ pub fn present_location(application: &gtk::Application, location: Option<PathBuf
+     });
+ 
+     let header = gtk::HeaderBar::new();
+-    header.set_show_title_buttons(false);
++    header.set_show_title_buttons(true);
++    header.set_decoration_layout(Some("close,minimize,maximize:")); // traffic lights
+     header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+     let music_toggle = gtk::ToggleButton::builder()
+         .tooltip_text("Music player · Ctrl+M")
+@@ -520,7 +525,7 @@ pub fn present_location(application: &gtk::Application, location: Option<PathBuf
+         }
+     });
+     window.add_action(&search_action);
+-    application.set_accels_for_action("win.search", &["<Control>k"]);
++    application.set_accels_for_action("win.search", &["<Control><Shift>f"]);
+     let music_search_action = gio::SimpleAction::new("search-music", None);
+     let music_search_dialog = search_dialog.clone();
+     let music_search_root = blurred_root.clone();
+@@ -531,7 +536,16 @@ pub fn present_location(application: &gtk::Application, location: Option<PathBuf
+         music_search_dialog.show_music();
+     });
+     window.add_action(&music_search_action);
+-    application.set_accels_for_action("win.search-music", &["<Control><Shift>k"]);
++    // Matcha Files: music parked, no search-music accel. Mod+K page actions:
++    application.set_accels_for_action("win.page-actions", &["<Super>k", "<Control>k"]);
++    let page_actions = gio::SimpleAction::new("page-actions", None);
++    page_actions.connect_activate(|_, _| {
++        // TODO(matcha): Mod+K menu (Open, Pin, Tags, Move to, Share
++        // via LocalSend, Reveal, Trash). Accel + action land first so
++        // Ctrl+K stops meaning search today.
++        tracing::info!("matcha page actions requested");
++    });
++    window.add_action(&page_actions);
+ 
+     let weak_sidebar = Rc::downgrade(&sidebar.state);
+     let weak_folder_tree = folder_tree.downgrade();
+@@ -1292,7 +1306,7 @@ impl SidebarState {
+             .cloned()
+             .collect::<Vec<_>>();
+         self.append_separator();
+-        self.append_heading("PINNED");
++        self.append_heading("FAVORITES");
+         for (location, name) in &pinned {
+             self.append_pin_insertion_zone(Some(location.clone()), false);
+             self.append_pinned_place(name, location.clone());
+@@ -1359,7 +1373,7 @@ impl SidebarState {
+             zone.add_css_class("sidebar-pin-drop-zone");
+             zone.set_size_request(-1, 56);
+             zone.append(&crate::assets::primary_icon(crate::assets::icons::PIN, 14));
+-            let label = gtk::Label::new(Some("Drop folders here to pin"));
++            let label = gtk::Label::new(Some("Drop files or folders here to pin"));
+             label.set_xalign(0.0);
+             label.set_wrap(true);
+             zone.append(&label);
+@@ -1367,10 +1381,10 @@ impl SidebarState {
+             zone.add_css_class("sidebar-pin-insertion-zone");
+             zone.set_size_request(-1, 10);
+         }
+-        zone.set_tooltip_text(Some("Drop folders here to add or arrange pins"));
++        zone.set_tooltip_text(Some("Drop here to pin to Favorites or arrange pins"));
+         let drop = gtk::DropTarget::new(
+             gtk::gdk::FileList::static_type(),
+-            gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE,
++            gtk::gdk::DragAction::LINK,
+         );
+         drop.connect_enter(|target, _, _| pin_drop_action(target));
+         drop.connect_motion(|target, _, _| pin_drop_action(target));
+@@ -1400,7 +1414,7 @@ impl SidebarState {
+             true
+         });
+         zone.add_controller(drop);
+-        let reorder = gtk::DropTarget::new(String::static_type(), gtk::gdk::DragAction::MOVE);
++        let reorder = gtk::DropTarget::new(String::static_type(), gtk::gdk::DragAction::LINK);
+         reorder.connect_accept(|_, offered| sidebar_reorder_formats(&offered.formats()));
+         let weak_state = Rc::downgrade(self);
+         reorder.connect_drop(move |_, value, _, _| {
+@@ -1557,7 +1571,7 @@ impl SidebarState {
+ 
+     fn install_reorder_controllers(self: &Rc<Self>, row: &gtk::Button, id: &'static str) {
+         let drag = gtk::DragSource::builder()
+-            .actions(gtk::gdk::DragAction::MOVE)
++            .actions(gtk::gdk::DragAction::LINK)
+             .build();
+         drag.connect_prepare(move |_, _, _| {
+             Some(gtk::gdk::ContentProvider::for_value(
+@@ -1849,7 +1863,7 @@ impl SidebarState {
+     fn append_pinned_place(self: &Rc<Self>, name: &str, location: Location) {
+         let row = self.append_place(crate::assets::icons::FOLDER, name, location.clone());
+         let drag = gtk::DragSource::builder()
+-            .actions(gtk::gdk::DragAction::MOVE)
++            .actions(gtk::gdk::DragAction::LINK)
+             .build();
+         let uri = location
+             .native_path()
+@@ -2040,11 +2054,14 @@ fn pin_drop_action(target: &gtk::DropTarget) -> gtk::gdk::DragAction {
+         })
+ }
+ 
+-fn preferred_pin_drop_action(actions: gtk::gdk::DragAction, local: bool) -> gtk::gdk::DragAction {
+-    if actions.contains(gtk::gdk::DragAction::COPY) {
+-        gtk::gdk::DragAction::COPY
+-    } else if local && actions.contains(gtk::gdk::DragAction::MOVE) {
+-        gtk::gdk::DragAction::MOVE
++/// Matcha Files: pinning is a Favorites shortcut, the file stays put.
++/// Negotiate LINK only, never MOVE: a negotiated MOVE tells the source
++/// drag-end(delete=true) and the original can be deleted. Drag sources
++/// offer LINK alongside COPY|MOVE so this drop is accepted at all.
++/// Tag rows use the same rule (see files-hermes/core resolve_drop).
++fn preferred_pin_drop_action(actions: gtk::gdk::DragAction, _local: bool) -> gtk::gdk::DragAction {
++    if actions.contains(gtk::gdk::DragAction::LINK) {
++        gtk::gdk::DragAction::LINK
+     } else {
+         gtk::gdk::DragAction::empty()
+     }
+@@ -2086,7 +2103,7 @@ fn preferred_sidebar_drop_action(
+     }
+ }
+ 
+-async fn dropped_folder_bookmarks(sources: Vec<Location>) -> Vec<(Location, String)> {
++async fn dropped_folder_bookmarks /* Favorites pins: files + folders */(sources: Vec<Location>) -> Vec<(Location, String)> {
+     let mut folders = Vec::new();
+     for location in sources {
+         let Some(path) = location.native_path() else {
+@@ -2103,8 +2120,9 @@ async fn dropped_folder_bookmarks(sources: Vec<Location>) -> Vec<(Location, Stri
+                 glib::Priority::DEFAULT,
+             )
+             .await
+-            && info.file_type() == gio::FileType::Directory
++            && info.file_type() != gio::FileType::Unknown
+         {
++            // Matcha Files: files pin too, not just folders.
+             folders.push((location, info.display_name().to_string()));
+         }
+     }
+diff --git a/src/ui/window/tests.rs b/src/ui/window/tests.rs
+index de9991c..aab2ec3 100644
+--- a/src/ui/window/tests.rs
++++ b/src/ui/window/tests.rs
+@@ -36,15 +36,17 @@ fn view_mode_action_names_round_trip_and_reject_unknown_values() {
+ }
+ 
+ #[test]
+-fn pin_drops_negotiate_copy_without_moving_the_source() {
++fn pin_drops_negotiate_link_never_move() {
+     use gtk::gdk::DragAction;
++    // Matcha Files: pin/tag/reorder LINK only. MOVE would tell the
++    // source drag-end(delete=true); COPY would duplicate semantics.
+     assert_eq!(
+-        preferred_pin_drop_action(DragAction::COPY | DragAction::MOVE, true),
+-        DragAction::COPY
++        preferred_pin_drop_action(DragAction::COPY | DragAction::MOVE | DragAction::LINK, true),
++        DragAction::LINK
+     );
+-    assert_eq!(preferred_pin_drop_action(DragAction::COPY, false), DragAction::COPY);
+-    assert_eq!(preferred_pin_drop_action(DragAction::MOVE, true), DragAction::MOVE);
+-    assert_eq!(preferred_pin_drop_action(DragAction::MOVE, false), DragAction::empty());
++    assert_eq!(preferred_pin_drop_action(DragAction::LINK, false), DragAction::LINK);
++    assert_eq!(preferred_pin_drop_action(DragAction::COPY, false), DragAction::empty());
++    assert_eq!(preferred_pin_drop_action(DragAction::MOVE, true), DragAction::empty());
+     assert_eq!(
+         preferred_pin_drop_action(DragAction::empty(), true),
+         DragAction::empty()
