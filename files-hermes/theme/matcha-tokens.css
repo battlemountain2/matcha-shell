@@ -1,0 +1,35 @@
+/* GENERATED from tokens/matcha-tokens.json by tools/generate_tokens.py. Do not edit. */
+@define-color matcha_accent #8fb573;
+@define-color matcha_accent_strong #5d8a5a;
+@define-color matcha_bg #202228;
+@define-color matcha_border #454954;
+@define-color matcha_danger #e5484d;
+@define-color matcha_dim_text #a49f95;
+@define-color matcha_header_tint #26282e;
+@define-color matcha_highlight #3a3e47;
+@define-color matcha_info #7aa2c9;
+@define-color matcha_muted #33363f;
+@define-color matcha_selection #44503c;
+@define-color matcha_sidebar_tint #22252b;
+@define-color matcha_success #7fb069;
+@define-color matcha_surface #26282f;
+@define-color matcha_text #f2efe9;
+@define-color matcha_traffic_close #e0655f;
+@define-color matcha_traffic_maximize #6fae6a;
+@define-color matcha_traffic_minimize #e0b45c;
+@define-color matcha_warning #e0a458;
+@define-color matcha_folder_clay #c08a6d;
+@define-color matcha_folder_matcha #8fb573;
+@define-color matcha_folder_rose #b57a8f;
+@define-color matcha_folder_sage #9db89a;
+@define-color matcha_folder_sand #c9a86a;
+@define-color matcha_folder_slate #7d8ca3;
+@define-color matcha_folder_stone #8a8d94;
+@define-color matcha_tag_clay #c08a6d;
+@define-color matcha_tag_rose #b57a8f;
+@define-color matcha_tag_sage #9db89a;
+@define-color matcha_tag_sand #c9a86a;
+@define-color matcha_tag_slate #7d8ca3;
+@define-color matcha_tag_stone #8a8d94;
+/* glass: sidebar alpha 0.62, header 0.88, frosted 0.88, Umbriel blur 52px sat 1.25 */
+/* fonts: ui "Geist", "Noto Sans", sans-serif | mono "Maple Mono", "Maple Mono Normal", monospace */

@@ -1,0 +1,11 @@
+Created the self-contained dark-mode `2400x1500` HTML render proof and screenshot instructions inside `render/`:
+
+- [index.html](file:///home/hatch/workspace/swarm2-hermes/render/index.html) — zero external assets, no JS frameworks, `2400x1500` `overflow: hidden` body:
+  - Calm dark topographic contour wallpaper (inline SVG + layered soft moss/clay/slate gradients) with subtle ambient blooms behind the glass sidebar.
+  - Rounded floating window (`2120x1280`) with left glass sidebar (`rgba(34,37,43,0.62)`, `backdrop-filter: blur(52px)`), muted red/amber/green traffic lights, **Favorites** (`Home`, `Desktop`, `Documents`, `Downloads`, `Pictures` active/drop target, `Music`, `GIS` pinned), **Tags** (`school`, `gis`, `career` with muted dots), and **Locations** (`matcha`, `Trash`).
+  - Translucent header bar (`rgba(38,40,46,0.88)` with blur), `Pictures` title, `Details` (active) / `Gallery` / `Columns` segmented control, and `Search Pictures` field.
+  - Fully opaque `#202228` Details table (`Name` / `Modified` / `Size` / `Kind`) with 14 rows, pure CSS muted **matcha / sage / clay** tabbed folders, CSS thumbnails/document icons, single-row tag chips capped at 3 + `+2` (`Cartography Plates`), `Maple Mono` fallback monospace for dates/sizes, `Geist` fallback sans for UI, one selected row (`cascadia_dem_hillshade.tif`), a `Move into Pictures` drag-ghost pill tucked cleanly below-right of the `Pictures` row, and a quiet status bar (`matcha › Users › hana › Pictures` and item/disk metadata).
+  - Visually verified with headless Chrome at `2400x1500` and fixed folder-tab stacking (`isolation: isolate`) plus drag-ghost pill clearance so it overlaps neither `Music` nor the file list; temporary PNG removed.
+- [README.md](file:///home/hatch/workspace/swarm2-hermes/render/README.md) — exact `chrome-headless-shell --screenshot --window-size=2400,1500` command (plus a note to pass `--no-sandbox` when running as `root` in a container).
+
+Nothing outside `render/` was modified (existing [tokens.css](file:///home/hatch/workspace/swarm2-hermes/render/tokens.css) was also left untouched).

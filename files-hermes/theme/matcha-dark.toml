@@ -1,0 +1,11 @@
+# GENERATED from tokens/matcha-tokens.json. Hermes theme: Matcha Dark
+name = "Matcha Dark"
+background = "#202228"
+surface = "#26282f"
+text = "#f2efe9"
+accent = "#8fb573"
+danger = "#e5484d"
+muted = "#33363f"
+highlight = "#3a3e47"
+border = "#454954"
+dim_text = "#a49f95"
