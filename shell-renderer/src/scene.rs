@@ -274,7 +274,7 @@ pub fn dock(apps: &[DockApp], pointer_x: Option<f32>, visible: bool, pinned: boo
         let sh_w = size * 0.78;
         s.quads.push(Quad::new(
             Rect::new(cx - sh_w / 2.0, base_y + 1.0, sh_w, 7.0),
-            3.5, Color::hex(0x000000, 0.34), QuadKind::Solid));
+            3.5, Color::hex(0x000000, 0.22), QuadKind::Solid));
         let mut item = IconItem::new(icon, app.icon.clone()).headroom(1.4);
         item.raster_logical = DOCK_ICON;
         s.icons.push(item);

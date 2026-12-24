@@ -102,11 +102,21 @@ fn icon_path(icon: &IconRef, name: &str) -> PathBuf {
                 }
             }
             let home = std::env::var("HOME").unwrap_or_default();
-            for rel in [format!("{home}/.local/share/icons/hicolor/scalable/apps/{n}.svg"),
+            for rel in [format!("/usr/share/pixmaps/{n}.png"),
+                        format!("/usr/share/pixmaps/{n}.svg"),
+                        format!("{home}/.local/share/icons/hicolor/scalable/apps/{n}.svg"),
                         format!("{home}/.local/share/icons/hicolor/512x512/apps/{n}.png"),
                         format!("{home}/.local/share/icons/hicolor/256x256/apps/{n}.png")] {
                 let p = PathBuf::from(&rel);
                 if p.exists() { return p; }
+            }
+            if let Ok(rd) = std::fs::read_dir(format!("{home}/.local/share/icons")) {
+                for e in rd.flatten() {
+                    for rel in [format!("apps/scalable/{n}.svg"), format!("scalable/apps/{n}.svg")] {
+                        let p = e.path().join(&rel);
+                        if p.exists() { return p; }
+                    }
+                }
             }
             breeze_icon("apps/48/system-file-manager.svg")
         }
@@ -178,7 +188,7 @@ fn build_dock(apps: &[DesktopApp]) -> Vec<DockApp> {
                 .max(comms.get(&app.name.to_lowercase()).copied().unwrap_or(0));
             let mut d = DockApp::new(&app.name, icon_path(&app.icon, &app.name), wins > 0);
             d.action = app.id.clone();
-            d.windows = wins;
+            d.windows = if wins > 0 { 1 } else { 0 };
             d.tooltip = Some(app.name.clone());
             pinned.push(d);
         }
@@ -189,12 +199,12 @@ fn build_dock(apps: &[DesktopApp]) -> Vec<DockApp> {
     for app in apps {
         if pinned_ids.contains(app.id.as_str()) { continue; }
         let base = exec_base(&app.exec);
-        if base.len() < 3 { continue; }
+        if base.len() < 3 || base == "noctalia" || base.starts_with("matcha-") { continue; }
         if !seen_base.insert(base.clone()) { continue; }
         if let Some(&wins) = comms.get(&base) {
             let mut d = DockApp::new(&app.name, icon_path(&app.icon, &app.name), true);
             d.action = app.id.clone();
-            d.windows = wins;
+            d.windows = 1;
             d.tooltip = Some(app.name.clone());
             running.push(d);
             if running.len() >= 6 { break; }
