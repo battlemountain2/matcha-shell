@@ -15,6 +15,7 @@ pub mod notifications;
 pub mod overview;
 pub mod probe;
 pub mod sound;
+pub mod system_controls;
 pub mod tokens;
 pub mod tray;
 

@@ -37,7 +37,7 @@ use matcha_shell_ui::{aggregate_windows, app_id_matches, Panel, ShellState, Wind
 use smithay_client_toolkit::foreign_toplevel_list::{
     ForeignToplevelList, ForeignToplevelListHandler,
 };
-use surfaces_core::control_center::{ControlCenter, Tile};
+use surfaces_core::control_center::{ControlCenter, KeyboardState, Tile};
 use wayland_client::backend::ObjectId;
 use wayland_client::Dispatch;
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
@@ -458,6 +458,13 @@ fn favorites(apps: &[DesktopApp], icon_paths: &HashMap<String, PathBuf>) -> Vec<
         .take(6).map(|a| (a.name.clone(), icon_paths.get(&a.id).cloned().unwrap_or_else(|| icon_path(&a.icon, &a.name)))).collect()
 }
 
+enum DaemonControl {
+    Ok(Vec<String>),
+    NotConnected,
+    Refused,
+    Indeterminate,
+}
+
 impl App {
     fn scene_for(&mut self, kind: Kind, width: u32, height: u32) -> Surface {
         match kind {
@@ -652,11 +659,32 @@ impl App {
             Panel::Clipboard => self.refresh_clipboard(),
             Panel::Notifications => self.refresh_notifications(),
             Panel::ControlCenter => {
-                if let Some(b) = surfaces_core::probe::brightness() {
-                    self.cc.set_brightness(b);
-                }
-                if let Some(up) = surfaces_core::probe::wifi_up() {
-                    self.cc.wifi = up;
+                // Real system state on show: daemon snapshot (live
+                // probes there), local probes if the daemon is down.
+                if let Some(fields) = self.daemon(&["control-center", "snapshot"]) {
+                    self.apply_cc_fields(&fields);
+                } else {
+                    let snap = surfaces_core::system_controls::Controls::from_env()
+                        .snapshot();
+                    if let Some(b) = snap.brightness { self.cc.brightness = b; }
+                    if let Some(v) = snap.volume { self.cc.volume = v; }
+                    if let Some(m) = snap.muted { self.cc.muted = m; }
+                    if let Some(w) = snap.wifi { self.cc.wifi = w; }
+                    if let Some(b) = snap.bluetooth { self.cc.bluetooth = b; }
+                    if let Some(d) = snap.dark { self.cc.dark = d; }
+                    if let Some(k) = snap.keyboard {
+                        self.cc.keyboard_backlight = Some(k);
+                        self.cc.keyboard_state = KeyboardState::Known;
+                    } else if snap.keyboard_absent {
+                        self.cc.keyboard_backlight = None;
+                        self.cc.keyboard_state = KeyboardState::Absent;
+                    } else {
+                        self.cc.keyboard_backlight = None;
+                        self.cc.keyboard_state = KeyboardState::Unknown;
+                    }
+                    if snap.localsend_known {
+                        self.cc.localsend_available = snap.localsend_available;
+                    }
                 }
             }
             Panel::Launcher => self.hint.on_open(),
@@ -672,6 +700,29 @@ impl App {
     fn daemon(&self, args: &[&str]) -> Option<Vec<String>> {
         let path = matcha_daemon_ipc::socket_path(None).ok()?;
         matcha_daemon_ipc::client(&path, args).ok()
+    }
+
+    /// Control verbs must distinguish:
+    /// - confirmed pre-delivery connect failure (`NotConnected`, local fallback ok),
+    /// - daemon protocol refusal (`Refused`, never retry locally),
+    /// - indeterminate post-delivery timeout/drop (`Indeterminate`, NEVER retry
+    ///   locally; reconcile via snapshot).
+    fn daemon_control(&self, args: &[&str]) -> DaemonControl {
+        let Ok(path) = matcha_daemon_ipc::socket_path(None) else {
+            return DaemonControl::NotConnected;
+        };
+        match matcha_daemon_ipc::client_checked(&path, args) {
+            Ok(fields) => DaemonControl::Ok(fields),
+            Err(matcha_daemon_ipc::ClientError::Connect(_)) => DaemonControl::NotConnected,
+            Err(matcha_daemon_ipc::ClientError::Protocol { .. }) => DaemonControl::Refused,
+            Err(matcha_daemon_ipc::ClientError::Indeterminate(_)) => DaemonControl::Indeterminate,
+        }
+    }
+
+    fn reconcile_controls(&mut self) {
+        if let Some(fields) = self.daemon(&["control-center", "snapshot"]) {
+            self.apply_cc_fields(&fields);
+        }
     }
 
     fn hide_panel(&mut self, qh: &QueueHandle<Self>) {
@@ -693,19 +744,7 @@ impl App {
         }
         self.dnd = get("dnd=") == Some("1");
         self.cc.focus = self.dnd;
-        for (key, tile) in [("tile_wifi=", Tile::Wifi), ("tile_bluetooth=", Tile::Bluetooth),
-                            ("tile_dark=", Tile::Dark), ("tile_airplane=", Tile::Airplane)] {
-            if let Some(v) = get(key) {
-                let on = v == "1";
-                match tile {
-                    Tile::Wifi => self.cc.wifi = on,
-                    Tile::Bluetooth => self.cc.bluetooth = on,
-                    Tile::Dark => self.cc.dark = on,
-                    Tile::Airplane => self.cc.airplane = on,
-                    Tile::Focus => {}
-                }
-            }
-        }
+        self.apply_cc_fields(fields);
         if let Some(current) = get("wallpaper_current=") {
             if let Some(w) = wp_catalog::wallpaper(current) {
                 self.picker.select(w.id);
@@ -731,6 +770,145 @@ impl App {
         if self.state.panel == Panel::Notifications {
             self.refresh_notifications();
         }
+    }
+
+    /// Tile/slider/pill fields from a daemon status or snapshot frame.
+    fn apply_cc_fields(&mut self, fields: &[String]) {
+        let get = |k: &str| fields.iter().find_map(|f| f.strip_prefix(k));
+        if let Some(v) = get("dnd=") {
+            self.dnd = v == "1";
+            self.cc.focus = self.dnd;
+        }
+        for (key, tile) in [("tile_wifi=", Tile::Wifi), ("tile_bluetooth=", Tile::Bluetooth),
+                            ("tile_dark=", Tile::Dark), ("tile_airplane=", Tile::Airplane)] {
+            if let Some(v) = get(key) {
+                let on = v == "1";
+                match tile {
+                    Tile::Wifi => self.cc.wifi = on,
+                    Tile::Bluetooth => self.cc.bluetooth = on,
+                    Tile::Dark => self.cc.dark = on,
+                    Tile::Airplane => self.cc.airplane = on,
+                    Tile::Focus => {}
+                }
+            }
+        }
+        if let Some(v) = get("brightness=").and_then(|v| v.parse::<f32>().ok()) {
+            self.cc.brightness = (v / 100.0).clamp(0.0, 1.0);
+        }
+        if let Some(v) = get("volume=").and_then(|v| v.parse::<f32>().ok()) {
+            self.cc.volume = (v / 100.0).clamp(0.0, 1.0);
+        }
+        if let Some(v) = get("muted=") { self.cc.muted = v == "1"; }
+        if let Some(v) = get("keyboard=") {
+            self.cc.keyboard_backlight =
+                v.parse::<f32>().ok().map(|n| (n / 100.0).clamp(0.0, 1.0));
+        }
+        if let Some(v) = get("keyboard_state=") {
+            self.cc.keyboard_state = match v {
+                "known" => KeyboardState::Known,
+                "absent" => KeyboardState::Absent,
+                _ => KeyboardState::Unknown,
+            };
+        } else if get("keyboard=").is_some() {
+            self.cc.keyboard_state = if self.cc.keyboard_backlight.is_some() {
+                KeyboardState::Known
+            } else {
+                KeyboardState::Unknown
+            };
+        }
+        if let Some(v) = get("localsend=") {
+            self.cc.localsend_available = v == "1";
+        }
+        for (key, is_wifi) in [
+            ("airplane_wifi_before=", true),
+            ("airplane_bluetooth_before=", false),
+        ] {
+            if let Some(v) = get(key) {
+                let parsed = match v {
+                    "1" => Some(true),
+                    "0" => Some(false),
+                    _ => None,
+                };
+                let (rw, rb) = self.cc.remembered_radios();
+                if is_wifi {
+                    self.cc.set_remembered_radios(parsed, rb);
+                } else {
+                    self.cc.set_remembered_radios(rw, parsed);
+                }
+            }
+        }
+    }
+
+    /// Slider set: model first for responsiveness, then the real
+    /// system via daemon verb (local controls if daemon is down).
+    /// A failed live command reverts to the previous value and
+    /// best-effort re-syncs from the daemon snapshot.
+    fn apply_slider(&mut self, is_brightness: bool, v: f32) {
+        let (prev_b, prev_v, prev_m) =
+            (self.cc.brightness, self.cc.volume, self.cc.muted);
+        if is_brightness { self.cc.set_brightness(v); }
+        else { self.cc.set_volume(v); }
+        let pct = ((if is_brightness { self.cc.brightness } else { self.cc.volume })
+                   * 100.0).round() as i32;
+        let verb = if is_brightness { "brightness" } else { "volume" };
+        match self.daemon_control(&["control-center", verb, &pct.to_string()]) {
+            DaemonControl::Ok(fields) => self.apply_cc_fields(&fields),
+            DaemonControl::NotConnected => {
+                let mut controls =
+                    surfaces_core::system_controls::Controls::from_env();
+                let res = if is_brightness {
+                    controls.set_brightness(self.cc.brightness)
+                } else {
+                    controls.set_volume(self.cc.volume)
+                };
+                if res.is_err() {
+                    self.cc.brightness = prev_b;
+                    self.cc.volume = prev_v;
+                    self.cc.muted = prev_m;
+                }
+            }
+            DaemonControl::Refused => {
+                // Tool refused: revert immediately, then refresh truth.
+                self.cc.brightness = prev_b;
+                self.cc.volume = prev_v;
+                self.cc.muted = prev_m;
+                self.reconcile_controls();
+            }
+            DaemonControl::Indeterminate => {
+                // Post-delivery timeout/drop: never retry locally.
+                self.cc.brightness = prev_b;
+                self.cc.volume = prev_v;
+                self.cc.muted = prev_m;
+                self.reconcile_controls();
+            }
+        }
+        self.mark_panel_dirty();
+    }
+
+    fn toggle_mute(&mut self) {
+        match self.daemon_control(&["control-center", "mute", "toggle"]) {
+            DaemonControl::Ok(fields) => self.apply_cc_fields(&fields),
+            DaemonControl::NotConnected => {
+                let mut controls = surfaces_core::system_controls::Controls::from_env();
+                let target = if controls.is_live() {
+                    match controls.muted() {
+                        Ok(cur) => !cur,
+                        Err(_) => {
+                            self.mark_panel_dirty();
+                            return;
+                        }
+                    }
+                } else {
+                    !self.cc.muted
+                };
+                if controls.set_muted(target).is_ok() {
+                    self.cc.muted = target;
+                }
+            }
+            DaemonControl::Refused => {}
+            DaemonControl::Indeterminate => self.reconcile_controls(),
+        }
+        self.mark_panel_dirty();
     }
 
     /// Subscribe to daemon revision events; reconnect with backoff.
@@ -1068,11 +1246,112 @@ impl App {
             Tile::Focus => "focus", Tile::Dark => "dark",
             Tile::Airplane => "airplane",
         };
-        // Daemon owns tile state; subscribe event mirrors it back.
-        // Local toggle keeps the panel responsive if daemon is down.
-        if self.daemon(&["control-center", "tile", name, "toggle"]).is_none() {
-            self.cc.toggle(tile);
-            self.dnd = self.cc.focus;
+        // Daemon owns tile state and runs the real system command;
+        // subscribe event mirrors it back. Local fallback runs only on
+        // confirmed pre-delivery connect failure and shares the backend
+        // airplane transition and fresh toggle read rules.
+        match self.daemon_control(&["control-center", "tile", name, "toggle"]) {
+            DaemonControl::Ok(_) | DaemonControl::Refused => {}
+            DaemonControl::Indeterminate => self.reconcile_controls(),
+            DaemonControl::NotConnected => {
+                let mut controls = surfaces_core::system_controls::Controls::from_env();
+                if tile == Tile::Focus {
+                    let want = !self.cc.focus;
+                    if controls.set_focus(want).is_ok() {
+                        self.cc.focus = want;
+                        self.dnd = want;
+                    }
+                } else if tile == Tile::Airplane {
+                    let want = !self.cc.airplane;
+                    if want {
+                        let rep = controls.apply_airplane(
+                            true,
+                            surfaces_core::system_controls::RadioState {
+                                wifi: Some(self.cc.wifi),
+                                bluetooth: Some(self.cc.bluetooth),
+                            },
+                        );
+                        if rep.error.is_none() {
+                            self.cc.set_airplane_state(
+                                true,
+                                rep.radios.wifi,
+                                rep.radios.bluetooth,
+                            );
+                        } else {
+                            if let surfaces_core::system_controls::RadioOp::Applied(w) = rep.wifi {
+                                self.cc.wifi = w;
+                            } else if let Ok(w) = controls.wifi() {
+                                self.cc.wifi = w;
+                            }
+                            if let surfaces_core::system_controls::RadioOp::Applied(b) = rep.bluetooth {
+                                self.cc.bluetooth = b;
+                            } else if let Ok(b) = controls.bluetooth() {
+                                self.cc.bluetooth = b;
+                            }
+                            if let Some(e) = rep.error {
+                                eprintln!("matcha-shell-ui: airplane enter failed: {e}");
+                            }
+                        }
+                    } else {
+                        let (rw, rb) = self.cc.remembered_radios();
+                        if rw.is_none() && rb.is_none() {
+                            eprintln!("matcha-shell-ui: refusing local airplane exit (remembered radio state unknown)");
+                        } else {
+                            let rep = controls.apply_airplane(
+                                false,
+                                surfaces_core::system_controls::RadioState {
+                                    wifi: rw,
+                                    bluetooth: rb,
+                                },
+                            );
+                            if rep.error.is_none() {
+                                self.cc.set_airplane_state(
+                                    false,
+                                    rep.radios.wifi,
+                                    rep.radios.bluetooth,
+                                );
+                            } else {
+                                let rec = controls.reconcile_airplane_exit(&rep);
+                                if !rec.stay_in_airplane {
+                                    self.cc.airplane = false;
+                                    self.cc.set_remembered_radios(None, None);
+                                }
+                                if let Some(w) = rec.wifi { self.cc.wifi = w; }
+                                if let Some(b) = rec.bluetooth { self.cc.bluetooth = b; }
+                                if let Some(e) = rep.error {
+                                    if rec.readback_confirmed_on {
+                                        eprintln!("matcha-shell-ui: airplane exit failed but readback confirmed active radio(s); exited airplane: {e}");
+                                    } else if rec.stay_in_airplane {
+                                        eprintln!("matcha-shell-ui: airplane exit failed: {e}");
+                                    } else {
+                                        eprintln!("matcha-shell-ui: airplane exit incomplete: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if self.cc.tile_enabled(tile) {
+                    let want = if controls.is_live() {
+                        match controls.read_tile(tile) {
+                            Ok(cur) => !cur,
+                            Err(_) => {
+                                self.mark_panel_dirty();
+                                return;
+                            }
+                        }
+                    } else {
+                        !self.cc.is_on(tile)
+                    };
+                    if controls.set_tile(tile, want).is_ok() {
+                        match tile {
+                            Tile::Wifi => self.cc.wifi = want,
+                            Tile::Bluetooth => self.cc.bluetooth = want,
+                            Tile::Dark => self.cc.dark = want,
+                            Tile::Focus | Tile::Airplane => {}
+                        }
+                    }
+                }
+            }
         }
         self.mark_panel_dirty();
     }
@@ -1434,9 +1713,14 @@ impl KeyboardHandler for App {
                     self.activate_selected(qh); return;
                 }
                 Keysym::plus | Keysym::equal => {
-                    self.cc.set_volume(self.cc.volume + 0.05);
+                    let v = self.cc.volume + 0.05;
+                    self.apply_slider(false, v);
                 }
-                Keysym::minus => self.cc.set_volume(self.cc.volume - 0.05),
+                Keysym::minus => {
+                    let v = self.cc.volume - 0.05;
+                    self.apply_slider(false, v);
+                }
+                Keysym::m => self.toggle_mute(),
                 _ => {}
             },
             Panel::Notifications => match event.keysym {
@@ -1664,21 +1948,87 @@ impl App {
                         return;
                     }
                 }
-                // Slider cards: click sets value (local model; no
-                // system setter wired yet).
+                // Slider cards: click sets value and applies it to
+                // the real display/sink (daemon verb, local fallback).
                 for (card, is_brightness) in
                     [(layout.brightness_card, true), (layout.volume_card, false)] {
                     if lx >= card.x && lx < card.x + card.w
                         && ly >= card.y && ly < card.y + card.h {
                         let v = ((lx - card.x - 16.0) / (card.w - 32.0)).clamp(0.0, 1.0); // capsule track
-                        if is_brightness {
-                            self.cc.set_brightness(v);
-                        } else {
-                            self.cc.set_volume(v);
-                        }
-                        self.mark_panel_dirty();
+                        self.apply_slider(is_brightness, v);
                         return;
                     }
+                }
+                // Keyboard pill: cycle backlight off/half/full.
+                let k = layout.keyboard_card;
+                if lx >= k.x && lx < k.x + k.w && ly >= k.y && ly < k.y + k.h {
+                    match self.daemon_control(
+                        &["control-center", "keyboard", "cycle"]) {
+                        DaemonControl::Ok(fields) => {
+                            if fields.iter().any(|f| f == "executed=true") {
+                                self.apply_cc_fields(&fields);
+                            }
+                        }
+                        DaemonControl::NotConnected => {
+                            let mut controls =
+                                surfaces_core::system_controls::Controls::from_env();
+                            match controls.cycle_keyboard_backlight() {
+                                Ok((level, outcome)) if outcome.executed => {
+                                    self.cc.keyboard_backlight = Some(level);
+                                    self.cc.keyboard_state = KeyboardState::Known;
+                                }
+                                Ok(_) => {}
+                                Err(surfaces_core::system_controls::ControlError::Unavailable(_))
+                                    if controls.keyboard_confirmed_absent() =>
+                                {
+                                    self.cc.keyboard_backlight = None;
+                                    self.cc.keyboard_state = KeyboardState::Absent;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        DaemonControl::Refused => {} // refused: keep last known level
+                        DaemonControl::Indeterminate => self.reconcile_controls(),
+                    }
+                    self.mark_panel_dirty();
+                    return;
+                }
+                // LocalSend pill: launch it, panel gets out of the way.
+                let l = layout.localsend_card;
+                if lx >= l.x && lx < l.x + l.w && ly >= l.y && ly < l.y + l.h {
+                    match self.daemon_control(
+                        &["control-center", "localsend", "launch"]) {
+                        DaemonControl::Ok(fields) => {
+                            if fields.iter().any(|f| f == "executed=true") {
+                                self.hide_panel(qh);
+                            }
+                        }
+                        DaemonControl::NotConnected => {
+                            match surfaces_core::system_controls::Controls::from_env()
+                                .launch_localsend() {
+                                Ok(o) if o.executed => self.hide_panel(qh),
+                                Ok(_) => {} // dry-run: keep availability as-is
+                                Err(surfaces_core::system_controls::ControlError::Unavailable(_)) => {
+                                    self.cc.localsend_available = false;
+                                    self.mark_panel_dirty();
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        DaemonControl::Refused => {
+                            if let Some(fields) = self.daemon(
+                                &["control-center", "localsend", "status"]) {
+                                self.apply_cc_fields(&fields);
+                            }
+                            self.mark_panel_dirty();
+                        }
+                        DaemonControl::Indeterminate => {
+                            // Never re-launch on indeterminate IPC outcome.
+                            self.reconcile_controls();
+                            self.mark_panel_dirty();
+                        }
+                    }
+                    return;
                 }
             }
             Panel::Notifications => {

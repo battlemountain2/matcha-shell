@@ -104,13 +104,28 @@ pub struct ControlCenter {
     pub dark: bool,
     pub airplane: bool,
     // Radios remembered when airplane mode cuts them, restored on exit.
-    wifi_before_airplane: bool,
-    bluetooth_before_airplane: bool,
+    // `None` means no valid captured state (never entered, or capture failed).
+    wifi_before_airplane: Option<bool>,
+    bluetooth_before_airplane: Option<bool>,
     pub brightness: f32, // 0..=1
     pub volume: f32,     // 0..=1
     pub muted: bool,
     pub sound_output_name: String,
+    /// Keyboard backlight 0..=1; None = unknown or absent (check `keyboard_state`).
+    pub keyboard_backlight: Option<f32>,
+    pub keyboard_state: KeyboardState,
+    pub localsend_available: bool,
     pub surface: Surface,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum KeyboardState {
+    #[default]
+    Unknown,
+    /// Probe succeeded and confirmed no `*kbd*` LED exists.
+    Absent,
+    /// Probe or setter confirmed a keyboard backlight level.
+    Known,
 }
 
 impl Default for ControlCenter {
@@ -121,12 +136,15 @@ impl Default for ControlCenter {
             focus: false,
             dark: true,
             airplane: false,
-            wifi_before_airplane: true,
-            bluetooth_before_airplane: true,
+            wifi_before_airplane: None,
+            bluetooth_before_airplane: None,
             brightness: 0.72,
             volume: 0.55,
             muted: false,
             sound_output_name: "Built-in Output".to_string(),
+            keyboard_backlight: None,
+            keyboard_state: KeyboardState::Unknown,
+            localsend_available: false,
             surface: Surface::Closed,
         }
     }
@@ -161,14 +179,44 @@ impl ControlCenter {
             Tile::Airplane => {
                 if self.airplane {
                     self.airplane = false;
-                    self.wifi = self.wifi_before_airplane;
-                    self.bluetooth = self.bluetooth_before_airplane;
+                    if let Some(w) = self.wifi_before_airplane { self.wifi = w; }
+                    if let Some(b) = self.bluetooth_before_airplane { self.bluetooth = b; }
+                    self.wifi_before_airplane = None;
+                    self.bluetooth_before_airplane = None;
                 } else {
-                    self.wifi_before_airplane = self.wifi;
-                    self.bluetooth_before_airplane = self.bluetooth;
+                    self.wifi_before_airplane = Some(self.wifi);
+                    self.bluetooth_before_airplane = Some(self.bluetooth);
                     self.airplane = true;
                 }
             }
+        }
+    }
+
+    pub fn remembered_radios(&self) -> (Option<bool>, Option<bool>) {
+        (self.wifi_before_airplane, self.bluetooth_before_airplane)
+    }
+
+    pub fn set_remembered_radios(&mut self, wifi_before: Option<bool>, bt_before: Option<bool>) {
+        self.wifi_before_airplane = wifi_before;
+        self.bluetooth_before_airplane = bt_before;
+    }
+
+    pub fn set_airplane_state(
+        &mut self,
+        on: bool,
+        wifi_before: Option<bool>,
+        bt_before: Option<bool>,
+    ) {
+        if on {
+            self.wifi_before_airplane = wifi_before;
+            self.bluetooth_before_airplane = bt_before;
+            self.airplane = true;
+        } else {
+            self.airplane = false;
+            if let Some(w) = wifi_before { self.wifi = w; }
+            if let Some(b) = bt_before { self.bluetooth = b; }
+            self.wifi_before_airplane = None;
+            self.bluetooth_before_airplane = None;
         }
     }
 
@@ -324,6 +372,7 @@ mod tests {
         assert!(cc.wifi && !cc.bluetooth, "underlying radio state must not change");
         cc.toggle(Tile::Airplane);
         assert!(!cc.airplane && cc.is_on(Tile::Wifi) && !cc.is_on(Tile::Bluetooth));
+        assert_eq!(cc.remembered_radios(), (None, None));
     }
 
     #[test]

@@ -18,6 +18,9 @@ No GitHub remote yet: private repo creation waits on Brayan sign-in (passkey/1Pa
 - `files-hermes/` Hermes-as-Files reskin layer (GTK CSS, tokens, pin/move model, patch plan)
 - `settings/` config schema/TOML, control registry, search landing
 - `docs/ROADMAP.md` phases P0-P6, wiring diagram, matcha test sequence
+- `docs/CONTROLS.md` real brightness/volume/Wi-Fi/Bluetooth/Focus/dark/
+  keyboard/LocalSend via brightnessctl/pactl/nmcli/rfkill/bluetoothctl/
+  gsettings; dry-run unless `MATCHA_CONTROLS=live` (matcha autostart)
 
 ## Locked decisions
 - Frosted glass fixed opacity 0.88 + Solid toggle, blur 52 owned by Umbriel, dock magnification cap 1.4

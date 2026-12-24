@@ -9,8 +9,9 @@
 
 use crate::error;
 use matcha_settings_ui::{registry, wallpaper, Picker};
-use surfaces_core::control_center::{ControlCenter, Tile};
+use surfaces_core::control_center::{ControlCenter, KeyboardState, Tile};
 use surfaces_core::notifications::{Action, NotificationCenter};
+use surfaces_core::system_controls::{ControlError, Controls, RadioOp, RadioState};
 
 /// Mutually exclusive panel group. Dock/menu bar are chrome, not panels.
 pub const PANELS: [&str; 9] = [
@@ -25,7 +26,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("commands", "list", "List actions", "Mod+K"),
     ("launcher", VIS, "Control launcher", "Mod+Space"),
     ("clipboard", "toggle|show|hide|status|list [OFFSET] [LIMIT]|add TEXT|pin ID|unpin ID|remove ID|clear", "Manage history", "Super/Mod+V"),
-    ("control-center", "toggle|show|hide|status|tile TILE on|off|toggle", "Control settings panel", ""),
+    ("control-center", "toggle|show|hide|status|snapshot|tile TILE on|off|toggle|brightness PCT|volume PCT|mute on|off|toggle|keyboard cycle|PCT|localsend launch|status", "Control settings panel + real system controls", ""),
     ("notifications", "toggle|show|hide|status|clear|post TEXT|list [LIMIT]|dismiss ID|dnd on|off|toggle", "Manage notifications", ""),
     ("wallpaper", "toggle|show|hide|status|next|set ID_OR_PATH|list|tint", "Control wallpaper", ""),
     ("dock", VIS, "Control dock", ""),
@@ -46,16 +47,30 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("subscribe", "[SINCE_REVISION]", "Stream status events on revision change", ""),
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ControlsKnown {
+    brightness: bool,
+    volume: bool,
+    muted: bool,
+    wifi: bool,
+    bluetooth: bool,
+    dark: bool,
+    keyboard: bool,
+    localsend: bool,
+}
+
 pub struct State {
     panel: Option<&'static str>,
     dock: bool,
     revision: u64,
     cc: ControlCenter,
+    known: ControlsKnown,
     nc: NotificationCenter,
     picker: Picker,
     wallpaper_path: Option<String>,
     wallpaper_counter: u64,
     workspace: u32,
+    controls: Controls,
     serial: u64,
     history: Vec<Entry>,
 }
@@ -63,8 +78,9 @@ impl Default for State {
     fn default() -> Self {
         Self {
             panel: None, dock: true, revision: 0,
-            cc: ControlCenter::default(), nc: NotificationCenter::new(),
-            picker: Picker::default(), wallpaper_path: None,
+            cc: ControlCenter::default(), known: ControlsKnown::default(),
+            nc: NotificationCenter::new(),
+            picker: Picker::default(), wallpaper_path: None, controls: Controls::dry_run(),
             wallpaper_counter: 0, workspace: 1, serial: 0, history: Vec::new(),
         }
     }
@@ -75,17 +91,18 @@ struct Entry {
     pinned: bool,
     text: String,
 }
-type Failure = (&'static str, &'static str);
+type Failure = (&'static str, String);
 type Reply = Result<Vec<String>, Failure>;
-const BAD: Failure = ("E_BAD_ARGS", "invalid arguments");
-const MISSING: Failure = ("E_NOT_FOUND", "entry not found");
+fn bad() -> Failure { ("E_BAD_ARGS", "invalid arguments".into()) }
+fn missing() -> Failure { ("E_NOT_FOUND", "entry not found".into()) }
+fn control_err(e: ControlError) -> Failure { ("E_CONTROL", e.to_string()) }
 
 fn one(value: impl ToString) -> Reply {
     Ok(vec![value.to_string()])
 }
 
 fn increment(n: &mut u64) -> Result<u64, Failure> {
-    *n = n.checked_add(1).ok_or(("E_INTERNAL", "counter exhausted"))?;
+    *n = n.checked_add(1).ok_or(("E_INTERNAL", "counter exhausted".into()))?;
     Ok(*n)
 }
 
@@ -118,8 +135,72 @@ fn tile_name(tile: Tile) -> &'static str {
     }
 }
 
+fn percent(s: &str) -> Option<f32> {
+    let n: f32 = s.parse().ok()?;
+    (n.is_finite() && (0.0..=100.0).contains(&n)).then_some(n / 100.0)
+}
+
+fn opt_bool_field(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "unknown",
+    }
+}
+
 impl State {
+    /// Inject controls (tests use a mock runner; production uses
+    /// `from_env`, live only under MATCHA_CONTROLS=live).
+    pub fn with_controls(mut self, controls: Controls) -> Self {
+        self.controls = controls;
+        self
+    }
+    pub fn from_env() -> Self {
+        Self::default().with_controls(Controls::from_env())
+    }
     pub fn revision(&self) -> u64 { self.revision }
+
+    /// Pull live system state into the model (panel show / snapshot).
+    /// Failed probes clear their `known` flag instead of masquerading as
+    /// fresh readings; returns true on change.
+    fn refresh_controls(&mut self) -> bool {
+        let before = self.status_fields();
+        let snap = self.controls.snapshot();
+        if let Some(b) = snap.brightness { self.cc.brightness = b; }
+        self.known.brightness = snap.brightness.is_some();
+        if let Some(v) = snap.volume { self.cc.volume = v; }
+        self.known.volume = snap.volume.is_some();
+        if let Some(m) = snap.muted { self.cc.muted = m; }
+        self.known.muted = snap.muted.is_some();
+        // Under airplane the radios read off; that must not overwrite
+        // the remembered pre-airplane states restored on exit.
+        if !self.cc.airplane {
+            if let Some(w) = snap.wifi { self.cc.wifi = w; }
+            if let Some(b) = snap.bluetooth { self.cc.bluetooth = b; }
+        }
+        self.known.wifi = snap.wifi.is_some();
+        self.known.bluetooth = snap.bluetooth.is_some();
+        if let Some(d) = snap.dark { self.cc.dark = d; }
+        self.known.dark = snap.dark.is_some();
+        if let Some(k) = snap.keyboard {
+            self.cc.keyboard_backlight = Some(k);
+            self.cc.keyboard_state = KeyboardState::Known;
+            self.known.keyboard = true;
+        } else if snap.keyboard_absent {
+            self.cc.keyboard_backlight = None;
+            self.cc.keyboard_state = KeyboardState::Absent;
+            self.known.keyboard = true;
+        } else {
+            self.cc.keyboard_backlight = None;
+            self.cc.keyboard_state = KeyboardState::Unknown;
+            self.known.keyboard = false;
+        }
+        if snap.localsend_known {
+            self.cc.localsend_available = snap.localsend_available;
+        }
+        self.known.localsend = snap.localsend_known;
+        self.status_fields() != before
+    }
     fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
 
     fn panel_visible(&self, name: &str) -> bool { self.panel == Some(name) }
@@ -156,6 +237,29 @@ impl State {
             format!("tile_focus={}", self.cc.is_on(Tile::Focus) as u8),
             format!("tile_dark={}", self.cc.is_on(Tile::Dark) as u8),
             format!("tile_airplane={}", self.cc.is_on(Tile::Airplane) as u8),
+            format!("airplane_wifi_before={}", opt_bool_field(self.cc.remembered_radios().0)),
+            format!("airplane_bluetooth_before={}", opt_bool_field(self.cc.remembered_radios().1)),
+            format!("brightness={}", (self.cc.brightness * 100.0).round() as i32),
+            format!("brightness_known={}", self.known.brightness as u8),
+            format!("volume={}", (self.cc.volume * 100.0).round() as i32),
+            format!("volume_known={}", self.known.volume as u8),
+            format!("muted={}", self.cc.muted as u8),
+            format!("muted_known={}", self.known.muted as u8),
+            format!("wifi_known={}", self.known.wifi as u8),
+            format!("bluetooth_known={}", self.known.bluetooth as u8),
+            format!("dark_known={}", self.known.dark as u8),
+            format!("keyboard={}", self.cc.keyboard_backlight
+                .map(|v| ((v * 100.0).round() as i32).to_string())
+                .unwrap_or_else(|| "unknown".into())),
+            format!("keyboard_known={}", self.known.keyboard as u8),
+            format!("keyboard_state={}", match self.cc.keyboard_state {
+                KeyboardState::Unknown => "unknown",
+                KeyboardState::Absent => "absent",
+                KeyboardState::Known => "known",
+            }),
+            format!("localsend={}", self.cc.localsend_available as u8),
+            format!("localsend_known={}", self.known.localsend as u8),
+            format!("controls_live={}", self.controls.is_live() as u8),
         ]
     }
 
@@ -177,7 +281,7 @@ impl State {
                 out.extend(values);
                 out
             }
-            Err((code, msg)) => error(&id, code, msg)
+            Err((code, msg)) => error(&id, code, &msg)
         }
     }
 
@@ -206,13 +310,13 @@ impl State {
             ["ping"] => one("pong"),
             ["status"] | ["subscribe"] => Ok(self.status_fields()),
             ["subscribe", since] => {
-                number(since).ok_or(BAD)?;
+                number(since).ok_or_else(bad)?;
                 Ok(self.status_fields())
             }
             ["help"] | ["commands", "list"] => Ok(COMMANDS.iter()
                 .map(|(v, u, d, k)| format!("{v}\t{u}\t{d}\t{k}")).collect()),
             ["panel-toggle" | "panel-hide" | "panel-show", panel] => {
-                let name = PANELS.iter().copied().find(|p| p == panel).ok_or(BAD)?;
+                let name = PANELS.iter().copied().find(|p| p == panel).ok_or_else(bad)?;
                 one(self.set_panel(name, &args[0][6..]))
             }
             ["dock-toggle" | "dock-hide" | "dock-show"] => self.run(&["dock", &args[0][5..]]),
@@ -242,21 +346,302 @@ impl State {
                 one(self.set_panel(name, action))
             }
             ["control-center", "tile", tile, action @ ("on" | "off" | "toggle")] => {
-                let tile = tile_named(tile).ok_or(("E_NOT_FOUND", "unknown tile"))?;
-                let want = match *action {
-                    "on" => true,
-                    "off" => false,
-                    _ => !self.cc.is_on(tile),
-                };
-                if want != self.cc.is_on(tile) && self.cc.tile_enabled(tile) {
-                    self.cc.toggle(tile);
-                    self.sync_focus_dnd();
-                    self.bump();
+                let tile = tile_named(tile).ok_or(("E_NOT_FOUND", "unknown tile".into()))?;
+                let mut executed = false;
+                if tile == Tile::Focus {
+                    // Focus is Matcha's internal notification DND switch.
+                    let want = match *action {
+                        "on" => true,
+                        "off" => false,
+                        _ => !self.cc.focus,
+                    };
+                    let outcome = self.controls.set_focus(want).map_err(control_err)?;
+                    executed = outcome.executed;
+                    if want != self.cc.focus {
+                        self.cc.focus = want;
+                        self.sync_focus_dnd();
+                        self.bump();
+                    }
+                } else if tile == Tile::Airplane {
+                    let want = match *action {
+                        "on" => true,
+                        "off" => false,
+                        _ => !self.cc.airplane,
+                    };
+                    // Idempotent transitions: `airplane off` with no prior entry
+                    // executes zero setters; repeated `airplane on` preserves the
+                    // initial pre-airplane capture until exit.
+                    if want != self.cc.airplane {
+                        if want {
+                            let rep = self.controls.apply_airplane(
+                                true,
+                                RadioState {
+                                    wifi: Some(self.cc.wifi),
+                                    bluetooth: Some(self.cc.bluetooth),
+                                },
+                            );
+                            if let Some(msg) = rep.error {
+                                // Partial/failed entry: keep airplane off and
+                                // reconcile actual hardware state honestly.
+                                if let RadioOp::Applied(w) = rep.wifi {
+                                    self.cc.wifi = w;
+                                    self.known.wifi = true;
+                                } else if let Ok(w) = self.controls.wifi() {
+                                    self.cc.wifi = w;
+                                    self.known.wifi = true;
+                                } else {
+                                    self.known.wifi = false;
+                                }
+                                if let RadioOp::Applied(b) = rep.bluetooth {
+                                    self.cc.bluetooth = b;
+                                    self.known.bluetooth = true;
+                                } else if let Ok(b) = self.controls.bluetooth() {
+                                    self.cc.bluetooth = b;
+                                    self.known.bluetooth = true;
+                                } else {
+                                    self.known.bluetooth = false;
+                                }
+                                self.bump();
+                                return Err(("E_CONTROL", format!("failed: {msg}")));
+                            }
+                            executed = rep.outcome.executed;
+                            self.cc.set_airplane_state(
+                                true,
+                                rep.radios.wifi,
+                                rep.radios.bluetooth,
+                            );
+                            if executed {
+                                self.known.wifi = true;
+                                self.known.bluetooth = true;
+                            }
+                            self.bump();
+                        } else {
+                            let (rw, rb) = self.cc.remembered_radios();
+                            let rep = self.controls.apply_airplane(
+                                false,
+                                RadioState { wifi: rw, bluetooth: rb },
+                            );
+                            if let Some(ref msg) = rep.error {
+                                let rec = self.controls.reconcile_airplane_exit(&rep);
+                                if !rec.stay_in_airplane {
+                                    self.cc.airplane = false;
+                                    self.cc.set_remembered_radios(None, None);
+                                }
+                                if let Some(w) = rec.wifi {
+                                    self.cc.wifi = w;
+                                    self.known.wifi = true;
+                                } else {
+                                    self.known.wifi = false;
+                                }
+                                if let Some(b) = rec.bluetooth {
+                                    self.cc.bluetooth = b;
+                                    self.known.bluetooth = true;
+                                } else {
+                                    self.known.bluetooth = false;
+                                }
+                                self.bump();
+                                let detail = if rec.readback_confirmed_on {
+                                    format!("failed: {msg}; readback confirmed active radio(s), exited airplane")
+                                } else {
+                                    format!("failed: {msg}")
+                                };
+                                return Err(("E_CONTROL", detail));
+                            }
+                            executed = rep.outcome.executed;
+                            self.cc.set_airplane_state(false, rep.radios.wifi, rep.radios.bluetooth);
+                            if executed {
+                                if rw.is_some() { self.known.wifi = true; }
+                                if rb.is_some() { self.known.bluetooth = true; }
+                            }
+                            self.bump();
+                        }
+                    }
+                } else if self.cc.tile_enabled(tile) {
+                    if self.controls.is_live() {
+                        // Explicit on/off always executes even if cached state matches.
+                        // Live toggle resolves direction from a fresh hardware reading.
+                        let want = match *action {
+                            "on" => true,
+                            "off" => false,
+                            _ => !self.controls.read_tile(tile).map_err(control_err)?,
+                        };
+                        let outcome = self.controls.set_tile(tile, want)
+                            .map_err(control_err)?;
+                        executed = outcome.executed;
+                        match tile {
+                            Tile::Wifi => { self.cc.wifi = want; self.known.wifi = true; }
+                            Tile::Bluetooth => { self.cc.bluetooth = want; self.known.bluetooth = true; }
+                            Tile::Dark => { self.cc.dark = want; self.known.dark = true; }
+                            Tile::Focus | Tile::Airplane => {}
+                        }
+                        self.bump();
+                    } else {
+                        let want = match *action {
+                            "on" => true,
+                            "off" => false,
+                            _ => !self.cc.is_on(tile),
+                        };
+                        if want != self.cc.is_on(tile) {
+                            let outcome = self.controls.set_tile(tile, want)
+                                .map_err(control_err)?;
+                            executed = outcome.executed;
+                            self.cc.toggle(tile);
+                            self.bump();
+                        }
+                    }
                 }
                 Ok(vec![
                     format!("tile={}", tile_name(tile)),
                     format!("state={}", if self.cc.is_on(tile) { "on" } else { "off" }),
+                    format!("executed={executed}"),
                 ])
+            }
+            ["control-center", "snapshot"] => {
+                if self.refresh_controls() { self.bump(); }
+                Ok(self.status_fields())
+            }
+            ["control-center", "brightness", pct] => {
+                let v = percent(pct).ok_or_else(bad)?;
+                let outcome = self.controls.set_brightness(v).map_err(control_err)?;
+                self.cc.set_brightness(v);
+                if outcome.executed { self.known.brightness = true; }
+                self.bump();
+                Ok(vec![format!("brightness={}",
+                                 (self.cc.brightness * 100.0).round() as i32),
+                        format!("executed={}", outcome.executed)])
+            }
+            ["control-center", "volume", pct] => {
+                let v = percent(pct).ok_or_else(bad)?;
+                let q = (v * 100.0).round() / 100.0;
+                match self.controls.set_volume(q) {
+                    Ok(outcome) => {
+                        self.cc.set_volume(q);
+                        if outcome.executed {
+                            self.known.volume = true;
+                            if (q * 100.0).round() as u32 > 0 {
+                                self.known.muted = true;
+                            }
+                        }
+                        self.bump();
+                        Ok(vec![format!("volume={}",
+                                         (self.cc.volume * 100.0).round() as i32),
+                                format!("muted={}", self.cc.muted as u8),
+                                format!("executed={}", outcome.executed)])
+                    }
+                    Err(e) => {
+                        // Partial success (volume set, unmute denied): reconcile actual state.
+                        if let Ok((rv, rm)) = self.controls.volume() {
+                            self.cc.volume = rv;
+                            self.cc.muted = rm;
+                            self.known.volume = true;
+                            self.known.muted = true;
+                            self.bump();
+                        }
+                        Err(control_err(e))
+                    }
+                }
+            }
+            ["control-center", "mute", action @ ("on" | "off" | "toggle")] => {
+                let want = match *action {
+                    "on" => true,
+                    "off" => false,
+                    _ if self.controls.is_live() => {
+                        !self.controls.muted().map_err(control_err)?
+                    }
+                    _ => !self.cc.muted,
+                };
+                let outcome = self.controls.set_muted(want).map_err(control_err)?;
+                self.cc.muted = want;
+                if outcome.executed { self.known.muted = true; }
+                self.bump();
+                Ok(vec![format!("muted={}", want as u8),
+                        format!("executed={}", outcome.executed)])
+            }
+            ["control-center", "keyboard", "cycle"] => {
+                match self.controls.cycle_keyboard_backlight() {
+                    Ok((level, outcome)) => {
+                        if outcome.executed {
+                            self.cc.keyboard_backlight = Some(level);
+                            self.cc.keyboard_state = KeyboardState::Known;
+                            self.known.keyboard = true;
+                            self.bump();
+                        }
+                        Ok(vec![format!("keyboard={}",
+                                         (level * 100.0).round() as i32),
+                                format!("executed={}", outcome.executed)])
+                    }
+                    Err(e) => {
+                        if matches!(e, ControlError::Unavailable(_))
+                            && self.controls.keyboard_confirmed_absent()
+                        {
+                            self.cc.keyboard_backlight = None;
+                            self.cc.keyboard_state = KeyboardState::Absent;
+                            self.known.keyboard = true;
+                            self.bump();
+                        }
+                        Err(control_err(e))
+                    }
+                }
+            }
+            ["control-center", "keyboard", pct] => {
+                let v = percent(pct).ok_or_else(bad)?;
+                match self.controls.set_keyboard_backlight(v) {
+                    Ok(outcome) => {
+                        if outcome.executed {
+                            self.cc.keyboard_backlight = Some(v);
+                            self.cc.keyboard_state = KeyboardState::Known;
+                            self.known.keyboard = true;
+                            self.bump();
+                        }
+                        Ok(vec![format!("keyboard={}", (v * 100.0).round() as i32),
+                                format!("executed={}", outcome.executed)])
+                    }
+                    Err(e) => {
+                        if matches!(e, ControlError::Unavailable(_))
+                            && self.controls.keyboard_confirmed_absent()
+                        {
+                            self.cc.keyboard_backlight = None;
+                            self.cc.keyboard_state = KeyboardState::Absent;
+                            self.known.keyboard = true;
+                            self.bump();
+                        }
+                        Err(control_err(e))
+                    }
+                }
+            }
+            ["control-center", "localsend", "launch"] => {
+                let outcome = self.controls.launch_localsend()
+                    .map_err(control_err)?;
+                if outcome.executed {
+                    self.known.localsend = true;
+                }
+                if !self.cc.localsend_available {
+                    self.cc.localsend_available = true;
+                    self.bump();
+                }
+                Ok(vec!["localsend=launch".into(),
+                        format!("executed={}", outcome.executed)])
+            }
+            ["control-center", "localsend", "status"] => {
+                let before_avail = self.cc.localsend_available;
+                let before_known = self.known.localsend;
+                match self.controls.localsend_status() {
+                    Ok(avail) => {
+                        self.cc.localsend_available = avail;
+                        self.known.localsend = true;
+                    }
+                    Err(_) => {
+                        self.known.localsend = false;
+                    }
+                }
+                if self.cc.localsend_available != before_avail
+                    || self.known.localsend != before_known
+                {
+                    self.bump();
+                }
+                Ok(vec![format!("localsend={}",
+                                 self.cc.localsend_available as u8),
+                        format!("localsend_known={}", self.known.localsend as u8)])
             }
             ["notifications", "post", text] if text_ok(text, 512) => {
                 let now = std::time::SystemTime::now()
@@ -268,14 +653,14 @@ impl State {
             }
             ["notifications", "list"] => self.run(&["notifications", "list", "20"]),
             ["notifications", "list", limit] => {
-                let limit = number(limit).ok_or(BAD)? as usize;
-                if limit == 0 || limit > 50 { return Err(BAD); }
+                let limit = number(limit).ok_or_else(bad)? as usize;
+                if limit == 0 || limit > 50 { return Err(bad()); }
                 Ok(self.nc.items().iter().take(limit)
                     .map(|n| format!("{} {} {}", n.id, n.app, n.title)).collect())
             }
             ["notifications", "dismiss", id] => {
-                let id = number(id).ok_or(BAD)?;
-                self.nc.act(id, &Action::Dismiss).ok_or(MISSING)?;
+                let id = number(id).ok_or_else(bad)?;
+                self.nc.act(id, &Action::Dismiss).ok_or_else(missing)?;
                 self.bump();
                 one(id)
             }
@@ -329,7 +714,7 @@ impl State {
                         format!("accent={}", self.picker.palette().accent.hex()),
                     ])
                 } else {
-                    Err(("E_NOT_FOUND", "unknown wallpaper id or missing file"))
+                    Err(("E_NOT_FOUND", "unknown wallpaper id or missing file".into()))
                 }
             }
             ["wallpaper", "list"] => Ok(wallpaper::WALLPAPERS.iter()
@@ -341,9 +726,9 @@ impl State {
             ]),
             ["settings", "open"] => self.run(&["settings", "open", "appearance"]),
             ["settings", "open", page] => {
-                if !text_ok(page, 64) { return Err(BAD); }
+                if !text_ok(page, 64) { return Err(bad()); }
                 let page = registry::page(page)
-                    .ok_or(("E_NOT_FOUND", "unknown settings page"))?;
+                    .ok_or(("E_NOT_FOUND", "unknown settings page".into()))?;
                 self.set_panel("settings", "show");
                 Ok(vec![
                     "delegated=matcha-settings".into(),
@@ -360,8 +745,8 @@ impl State {
                 ])
             }
             ["overview", "workspace", n] => {
-                let n = number(n).ok_or(BAD)?;
-                if n == 0 || n > 9 { return Err(BAD); }
+                let n = number(n).ok_or_else(bad)?;
+                if n == 0 || n > 9 { return Err(bad()); }
                 if n as u32 != self.workspace {
                     self.workspace = n as u32;
                     self.bump();
@@ -382,7 +767,7 @@ impl State {
             ["files", "open"] => Ok(vec![
                 "delegated=matcha-files".into(), "executed=false".into()]),
             ["calculator", "query", expr] if text_ok(expr, 256) => {
-                one(crate::calc::query(expr).ok_or(("E_CALC", "invalid calculation"))?)
+                one(crate::calc::query(expr).ok_or(("E_CALC", "invalid calculation".into()))?)
             }
             ["translate", dir @ ("en-es" | "es-en"), text] if text_ok(text, 512) => {
                 Ok(vec![translate(dir, text), "stub=true".into()])
@@ -390,9 +775,9 @@ impl State {
             ["clipboard", "list"] => self.run(&["clipboard", "list", "0", "20"]),
             ["clipboard", "list", offset] => self.run(&["clipboard", "list", offset, "20"]),
             ["clipboard", "list", offset, limit] => {
-                let (offset, limit) = (number(offset).ok_or(BAD)? as usize,
-                                       number(limit).ok_or(BAD)? as usize);
-                if limit == 0 || limit > 100 { return Err(BAD); }
+                let (offset, limit) = (number(offset).ok_or_else(bad)? as usize,
+                                       number(limit).ok_or_else(bad)? as usize);
+                if limit == 0 || limit > 100 { return Err(bad()); }
                 Ok(self.history.iter().skip(offset).take(limit).map(|e| {
                     let label = if e.pinned { "pinned" } else { "unpinned" };
                     format!("{} {} {}", e.id, label, e.text)
@@ -410,7 +795,7 @@ impl State {
                 } else {
                     if self.history.len() == 100 {
                         let i = self.history.iter().rposition(|e| !e.pinned)
-                            .ok_or(("E_BAD_ARGS", "all entries pinned"))?;
+                            .ok_or(("E_BAD_ARGS", "all entries pinned".into()))?;
                         self.history.remove(i);
                     }
                     Entry {
@@ -425,8 +810,8 @@ impl State {
                 one(id)
             }
             ["clipboard", action @ ("pin" | "unpin" | "remove"), s] => {
-                let id = number(s).ok_or(BAD)?;
-                let i = self.history.iter().position(|e| e.id == id).ok_or(MISSING)?;
+                let id = number(s).ok_or_else(bad)?;
+                let i = self.history.iter().position(|e| e.id == id).ok_or_else(missing)?;
                 if *action == "remove" {
                     self.history.remove(i);
                 } else {
@@ -435,8 +820,8 @@ impl State {
                 self.bump();
                 one(id)
             }
-            [verb, ..] if COMMANDS.iter().any(|c| c.0 == *verb) => Err(BAD),
-            _ => Err(("E_UNKNOWN_VERB", "unknown verb"))
+            [verb, ..] if COMMANDS.iter().any(|c| c.0 == *verb) => Err(bad()),
+            _ => Err(("E_UNKNOWN_VERB", "unknown verb".into()))
         }
     }
 }

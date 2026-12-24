@@ -44,8 +44,39 @@ pub fn battery() -> Option<f32> {
 
 /// True if any wireless interface exists and is up; None if no wireless
 /// hardware (desktop on ethernet: Wi-Fi tile shows off, not an error).
+/// Note: `operstate` reflects connectivity, not radio power; prefer
+/// `wifi_rfkill()` when checking whether the Wi-Fi radio is enabled.
 pub fn wifi_up() -> Option<bool> {
     wifi_up_in(Path::new("/sys/class/net"))
+}
+
+/// Wi-Fi radio power from `/sys/class/rfkill`: `Some(true)` if at least
+/// one `wlan` entry exists and none are soft- or hard-blocked;
+/// `Some(false)` if any `wlan` entry is blocked; `None` if absent.
+/// Enabled-but-disconnected adapters still read `Some(true)`.
+pub fn wifi_rfkill() -> Option<bool> {
+    wifi_rfkill_in(Path::new("/sys/class/rfkill"))
+}
+
+pub fn wifi_rfkill_in(root: &Path) -> Option<bool> {
+    let mut found = false;
+    let mut blocked = false;
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let dir = entry.path();
+        if read_trim(&dir.join("type")).as_deref() == Some("wlan") {
+            let soft = read_trim(&dir.join("soft"))?;
+            let hard = read_trim(&dir.join("hard"))?;
+            match (soft.as_str(), hard.as_str()) {
+                ("0", "0") => found = true,
+                ("1", _) | (_, "1") => {
+                    found = true;
+                    blocked = true;
+                }
+                _ => return None,
+            }
+        }
+    }
+    found.then_some(!blocked)
 }
 
 pub fn wifi_up_in(root: &Path) -> Option<bool> {
@@ -122,6 +153,36 @@ mod tests {
         assert_eq!(wifi_up_in(&root), Some(false));
         fs::write(wlan.join("operstate"), "up\n").unwrap();
         assert_eq!(wifi_up_in(&root), Some(true));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wifi_rfkill_fixture() {
+        let root = tempdir("rfkill");
+        // Empty / ethernet-only -> None (unknown).
+        assert_eq!(wifi_rfkill_in(&root), None);
+        let bt = root.join("rfkill0");
+        fs::create_dir_all(&bt).unwrap();
+        fs::write(bt.join("type"), "bluetooth\n").unwrap();
+        fs::write(bt.join("soft"), "0\n").unwrap();
+        fs::write(bt.join("hard"), "0\n").unwrap();
+        assert_eq!(wifi_rfkill_in(&root), None, "bluetooth-only is unknown for wifi");
+
+        let wlan = root.join("rfkill1");
+        fs::create_dir_all(&wlan).unwrap();
+        fs::write(wlan.join("type"), "wlan\n").unwrap();
+        fs::write(wlan.join("soft"), "0\n").unwrap();
+        fs::write(wlan.join("hard"), "0\n").unwrap();
+        // Enabled-but-disconnected reads Some(true) because rfkill is unblocked.
+        assert_eq!(wifi_rfkill_in(&root), Some(true));
+
+        fs::write(wlan.join("soft"), "1\n").unwrap();
+        assert_eq!(wifi_rfkill_in(&root), Some(false));
+        fs::write(wlan.join("soft"), "0\n").unwrap();
+        fs::write(wlan.join("hard"), "1\n").unwrap();
+        assert_eq!(wifi_rfkill_in(&root), Some(false));
+        fs::write(wlan.join("hard"), "bogus\n").unwrap();
+        assert_eq!(wifi_rfkill_in(&root), None);
         let _ = fs::remove_dir_all(&root);
     }
 

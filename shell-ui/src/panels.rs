@@ -20,7 +20,7 @@ use matcha_settings_ui::wallpaper::{self, Picker, Rgb};
 use matcha_shell_ui::WindowInfo;
 use matcha_theme::DARK;
 use std::path::PathBuf;
-use surfaces_core::control_center::{layout, slider_fill, ControlCenter, Tile};
+use surfaces_core::control_center::{layout, slider_fill, ControlCenter, KeyboardState, Tile};
 
 fn primary() -> Color { Color::from_rgba(DARK.text_primary) }
 fn secondary() -> Color { Color::from_rgba(DARK.text_secondary) }
@@ -161,14 +161,30 @@ pub fn control_center(cc: &ControlCenter, solid: bool) -> Surface {
     };
     slider(&mut s, l.brightness_card, l.brightness_track, "Display", "cc-display.svg", cc.brightness);
     slider(&mut s, l.volume_card, l.volume_track, "Sound", "cc-sound.svg", cc.effective_volume());
-    // Keyboard + LocalSend pills, same grammar as tiles.
-    for (card, icon, title, sub) in [
-        (l.keyboard_card, "cc-keyboard.svg", "Keyboard", "Backlight"),
-        (l.localsend_card, "cc-localsend.svg", "LocalSend", "Share nearby"),
+    // Keyboard + LocalSend pills, same grammar as tiles. Subtitles
+    // are real state: backlight level / hardware absence, LocalSend
+    // installed or not.
+    let keyboard_sub = match (cc.keyboard_state, cc.keyboard_backlight) {
+        (KeyboardState::Known, Some(v)) if v > 0.0 =>
+            format!("Backlight {}%", (v * 100.0).round() as i32),
+        (KeyboardState::Known, Some(_)) => "Backlight off".to_string(),
+        (KeyboardState::Absent, _) => "No backlight".to_string(),
+        (KeyboardState::Unknown, _) | (KeyboardState::Known, None) => "Unknown".to_string(),
+    };
+    let localsend_sub = if cc.localsend_available {
+        "Share nearby"
+    } else {
+        "Not installed"
+    };
+    for (card, icon, title, sub, on) in [
+        (l.keyboard_card, "cc-keyboard.svg", "Keyboard", keyboard_sub.as_str(),
+         cc.keyboard_backlight.is_some_and(|v| v > 0.0)),
+        (l.localsend_card, "cc-localsend.svg", "LocalSend", localsend_sub,
+         cc.localsend_available),
     ] {
         let r = Rect::new(card.x, card.y, card.w, card.h);
         module(&mut s, r, 32.0);
-        glyph_circle(&mut s, r.x + 32.0, r.y + 32.0, 42.0, icon, false);
+        glyph_circle(&mut s, r.x + 32.0, r.y + 32.0, 42.0, icon, on);
         s.texts.push(TextItem::new(r.x + 64.0, r.y + 14.0, 116.0, title, 13.5, primary()).weight(600));
         s.texts.push(TextItem::new(r.x + 64.0, r.y + 35.0, 116.0, sub, 12.0, secondary()).weight(500));
     }
