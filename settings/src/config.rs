@@ -2,9 +2,9 @@
 //!
 //! Locked product decisions encoded here (changing one is a product call,
 //! not a refactor):
-//! - Frosted surfaces are fixed at 0.88 opacity. There is no opacity picker;
+//! - Frosted surfaces are fixed at 0.76 opacity (Raycast calibration, Brayan 2026-12-24; was 0.88). There is no opacity picker;
 //!   the escape hatch is the Solid background toggle. A hand-edited opacity
-//!   other than 0.88 is rejected, not clamped.
+//!   other than 0.76 is rejected (legacy 0.88 normalizes to 0.76), not clamped.
 //! - Menu bar is clear by default. Launcher density is Airy by default.
 //! - Dark first; light is accepted by the schema but unproven in the shell.
 //! - Plugins are local-only. `local_only = false` is rejected outright.
@@ -16,7 +16,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub const SCHEMA_VERSION: i64 = 1;
-pub const FROSTED_OPACITY: f64 = 0.88;
+pub const FROSTED_OPACITY: f64 = 0.76;
+/// Pre-calibration value; accepted on load and normalized.
+pub const LEGACY_FROSTED_OPACITY: f64 = 0.88;
 pub const TEMPLATE_APPS: &[&str] = &["files", "settings", "launcher", "control-center", "artcraft"];
 pub const SIDEBAR_GROUPS: &[&str] = &["personal", "shell", "extensions"];
 /// The complete plugin permission allowlist. Anything else (network,
@@ -435,7 +437,7 @@ fn apply(cfg: &mut Config, section: &str, key: &str, v: &Value) -> Result<(), Co
         }
         ("appearance", "solid_background") => cfg.solid_background = want_bool(section, key, v)?,
         ("appearance", "frosted_opacity") => match v {
-            Value::Float(x) => cfg.frosted_opacity = *x,
+            Value::Float(x) => cfg.frosted_opacity = if (*x - LEGACY_FROSTED_OPACITY).abs() < f64::EPSILON { FROSTED_OPACITY } else { *x },
             Value::Int(n) => cfg.frosted_opacity = *n as f64,
             other => {
                 return Err(bad(format!(

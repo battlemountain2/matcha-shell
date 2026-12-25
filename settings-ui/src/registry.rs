@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn opacity_is_info_only_no_picker_control() {
-        // The 0.88 frost is a fact, not a slider: its control is Info and
+        // The 0.76 frost is a fact, not a slider: its control is Info and
         // disabled with the reason pointing at the Solid toggle.
         let c = control("appearance.frosted_opacity").unwrap();
         assert_eq!(c.kind, Kind::Info);

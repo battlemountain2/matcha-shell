@@ -1,5 +1,5 @@
 //! Settings window state: mode, page, sidebar groups, search landing,
-//! and the appearance facts the window must never contradict (fixed 0.88
+//! and the appearance facts the window must never contradict (fixed 0.76
 //! frost, Solid toggle instead of a picker, sidebar opacity per mode).
 
 use std::collections::BTreeSet;
@@ -118,7 +118,7 @@ impl SettingsWindow {
         }
     }
 
-    /// Shell surface opacity: fixed 0.88 frosted, 1.0 solid. There is no
+    /// Shell surface opacity: fixed 0.76 frosted, 1.0 solid. There is no
     /// other value and no picker to change it.
     pub fn surface_opacity(&self) -> f32 {
         if self.solid_background {
@@ -303,7 +303,7 @@ mod tests {
         let w = SettingsWindow::default();
         assert_eq!(w.mode, Mode::Dark);
         assert!(!w.solid_background);
-        assert_eq!(w.surface_opacity(), 0.88);
+        assert_eq!(w.surface_opacity(), 0.76);
         assert_eq!(w.sidebar_opacity(), 0.62);
         assert_eq!(w.density, Density::Airy);
         assert!(w.menu_bar_clear);
@@ -315,7 +315,7 @@ mod tests {
         assert_eq!(w.sidebar_opacity(), 0.62);
         w.mode = Mode::Light;
         assert_eq!(w.sidebar_opacity(), 0.55);
-        assert_eq!(w.surface_opacity(), 0.88);
+        assert_eq!(w.surface_opacity(), 0.76);
         w.solid_background = true;
         assert_eq!(w.sidebar_opacity(), 1.0);
         assert_eq!(w.surface_opacity(), 1.0);

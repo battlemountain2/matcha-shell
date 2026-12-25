@@ -111,6 +111,7 @@ pub fn actions_for(page: Page, ctx: &ActionContext) -> Vec<Action> {
                 ("page:snippets", "Snippets"),
                 ("page:quicklinks", "Quicklinks"),
                 ("page:windows", "Switch Windows"),
+                ("page:calendar", "Calendar"),
                 ("page:extensions", "Extensions"),
                 ("page:tools", "Tools"),
                 ("page:functions", "Functions"),

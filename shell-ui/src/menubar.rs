@@ -22,9 +22,10 @@ use matcha_render::menu::{
     MenuToggle, MenuView, MENU_ICON_SIZE, MENU_MAX_VISIBLE_ROWS,
 };
 use matcha_render::scene::{
-    owned_icon, BarContent, BarGlass, BarHit, BarIcon, BarTrayItem, BAR_H, BAR_ICON_SIZE,
-    BAR_TEXT_SIZE,
+    owned_icon, BarContent, BarGlass, BarHit, BarIcon, BarStatusItem, BarTrayItem, StatusGlyph,
+    BAR_H, BAR_ICON_SIZE, BAR_TEXT_SIZE,
 };
+use surfaces_core::control_center::{ControlCenter, NetworkState};
 use matcha_render::text::TextEngine;
 use matcha_render::{Color, Rect, Surface, TextItem};
 use matcha_settings::config::{Config, MenuBar};
@@ -481,6 +482,7 @@ pub fn build_bar_content(
     app: &str,
     clock: &str,
     tray: Vec<BarTrayItem>,
+    status: Vec<BarStatusItem>,
     text: &mut TextEngine,
     width_cache: &mut BarWidthCache,
     scale: f32,
@@ -492,8 +494,91 @@ pub fn build_bar_content(
         menus,
         clock: clock.to_string(),
         tray,
+        status,
         label_widths: Some(label_widths),
     }
+}
+
+/// Build the owned status cluster from real probe truth (daemon CC
+/// snapshot + battery sysfs). Unknown hardware is omitted, known-off
+/// is dimmed, Focus only shows when on (macOS behavior). Order left
+/// to right: Focus, Bluetooth, Battery, Network, Volume, then CC.
+pub fn status_cluster(cc: &ControlCenter, battery: Option<(u8, bool)>) -> Vec<BarStatusItem> {
+    let mut out = Vec::new();
+    if cc.focus {
+        out.push(BarStatusItem::new(StatusGlyph::Focus));
+    }
+    if cc.bluetooth_known {
+        out.push(if cc.bluetooth && !cc.airplane {
+            BarStatusItem::new(StatusGlyph::Bluetooth)
+        } else {
+            BarStatusItem::dimmed(StatusGlyph::Bluetooth)
+        });
+    }
+    if let Some((pct, charging)) = battery {
+        out.push(BarStatusItem::new(if charging {
+            StatusGlyph::BatteryCharging
+        } else {
+            StatusGlyph::Battery(pct)
+        }));
+    }
+    match cc.network_state {
+        NetworkState::WifiConnected => out.push(BarStatusItem::new(StatusGlyph::Wifi)),
+        NetworkState::Ethernet => out.push(BarStatusItem::new(StatusGlyph::Ethernet)),
+        NetworkState::WifiDisconnected | NetworkState::Off => {
+            out.push(BarStatusItem::dimmed(StatusGlyph::WifiOff))
+        }
+        NetworkState::Unknown | NetworkState::Unavailable => {}
+    }
+    if cc.volume_known || cc.muted_known {
+        out.push(BarStatusItem::new(if cc.muted {
+            StatusGlyph::VolumeMute
+        } else if cc.volume < 0.34 {
+            StatusGlyph::VolumeLow
+        } else {
+            StatusGlyph::Volume
+        }));
+    }
+    out
+}
+
+/// Which owned-status category a third-party tray applet duplicates,
+/// if any. When the owned cluster covers that category, the applet
+/// is hidden from the bar so wifi/volume/battery do not double up;
+/// its real icon is never redrawn, and it reappears if probe truth
+/// for the category goes unknown.
+pub fn tray_status_category(item: &TrayItem) -> Option<&'static str> {
+    let hay = format!(
+        "{} {} {}",
+        item.id.to_lowercase(),
+        item.title.to_lowercase(),
+        item.icon_name.to_lowercase()
+    );
+    if ["nm-applet", "networkmanager", "network-wireless", "network-wired"]
+        .iter().any(|n| hay.contains(n)) {
+        Some("status:network")
+    } else if ["blueman", "bluetooth"].iter().any(|n| hay.contains(n)) {
+        Some("status:bluetooth")
+    } else if ["pasystray", "pavucontrol", "volumeicon", "audio-volume"]
+        .iter().any(|n| hay.contains(n)) {
+        Some("status:volume")
+    } else if ["upower", "battery", "power-manager", "xfce4-power"]
+        .iter().any(|n| hay.contains(n)) {
+        Some("status:battery")
+    } else {
+        None
+    }
+}
+
+/// Filter tray items duplicated by the owned status cluster.
+pub fn dedup_tray<'a>(items: &'a [TrayItem], status: &[BarStatusItem]) -> Vec<&'a TrayItem> {
+    let covered: HashSet<&str> = status.iter().map(|i| i.glyph.key()).collect();
+    items
+        .iter()
+        .filter(|it| {
+            tray_status_category(it).map(|c| !covered.contains(c)).unwrap_or(true)
+        })
+        .collect()
 }
 
 /// Return the tooltip `(title, optional body)` for a tray item.
@@ -576,7 +661,9 @@ pub fn route_bar_click(hit: &BarHit, button: u32, item_is_menu: bool) -> BarActi
                 }
             }
             BarHit::TrayOverflow => BarAction::OpenOverflowMenu,
-            BarHit::ControlCenter => BarAction::ToggleControlCenter,
+            // Owned status glyphs open Control Center (their controls
+            // live there), same as the CC glyph itself.
+            BarHit::Status(_) | BarHit::ControlCenter => BarAction::ToggleControlCenter,
             BarHit::Clock => BarAction::ToggleNotifications,
         },
         BTN_RIGHT => match hit {
@@ -2417,5 +2504,54 @@ mod tests {
         };
         assert!(cache.contains(&IconKey::new(&key_path, icon_raster_px(MENU_ICON_SIZE, 3.0))));
         assert!(tracker.inline_cache_len() >= 1);
+    }
+
+    #[test]
+    fn status_cluster_known_off_dimmed_unknown_omitted() {
+        let mut cc = ControlCenter::default();
+        cc.focus = true;
+        cc.bluetooth_known = true;
+        cc.bluetooth = false;
+        cc.network_state = NetworkState::WifiDisconnected;
+        cc.volume_known = true;
+        cc.muted = true;
+        let items = status_cluster(&cc, Some((82, false)));
+        let keys: Vec<&str> = items.iter().map(|i| i.glyph.key()).collect();
+        assert_eq!(keys, ["status:focus", "status:bluetooth", "status:battery",
+                          "status:network", "status:volume"]);
+        assert!(items[1].dimmed, "bluetooth known-off dimmed");
+        assert!(items[3].dimmed, "wifi disconnected dimmed");
+        assert_eq!(items[4].glyph, StatusGlyph::VolumeMute);
+        // Unknown everything + no battery: empty cluster, no fake glyphs.
+        let cc2 = ControlCenter::default();
+        assert!(status_cluster(&cc2, None).is_empty());
+    }
+
+    #[test]
+    fn dedup_hides_covered_applets_keeps_real_tray() {
+        let mk = |id: &str, icon: &str| TrayItem {
+            key: id.into(), bus_name: ":1.1".into(), path: "/StatusNotifierItem".into(),
+            id: id.into(), title: id.into(), category: "ApplicationStatus".into(),
+            status: matcha_tray::Status::Active, icon_name: icon.into(),
+            icon_theme_path: String::new(), icon_pixmaps: Vec::new(),
+            attention_icon_name: String::new(), attention_pixmaps: Vec::new(),
+            overlay_icon_name: String::new(), overlay_pixmaps: Vec::new(),
+            tooltip: Default::default(), menu_path: None, item_is_menu: false,
+            window_id: 0,
+        };
+        let items = vec![
+            mk("nm-applet", "network-wireless-signal-excellent-symbolic"),
+            mk("pasystray", "audio-volume-high-symbolic"),
+            mk("discord", "discord"),
+            mk("localsend", "localsend"),
+        ];
+        let status = vec![
+            BarStatusItem::new(StatusGlyph::Wifi),
+            BarStatusItem::new(StatusGlyph::Volume),
+        ];
+        let kept: Vec<&str> = dedup_tray(&items, &status).iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(kept, ["discord", "localsend"], "real SNI icons stay");
+        // No owned coverage: applets reappear.
+        assert_eq!(dedup_tray(&items, &[]).len(), 4);
     }
 }

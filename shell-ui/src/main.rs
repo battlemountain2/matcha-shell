@@ -1,5 +1,5 @@
 //! Matcha Shell layer-shell UI process.
-//! Chrome: matcha-bar (clear, exclusive 32), matcha-dock (frosted 0.88,
+//! Chrome: matcha-bar (clear, exclusive 32), matcha-dock (frosted 0.76,
 //! magnification 1.4, smart auto-hide trigger).
 //! Panels (mutually exclusive, daemon-owned): matcha-launcher,
 //! matcha-clipboard, matcha-control-center, matcha-notifications,
@@ -39,9 +39,15 @@ use matcha_launcher_extras::pages::{self as pg, ClipEntry, PageData, PageId, Pag
 use matcha_settings_ui::lock::LockScreen;
 use matcha_settings_ui::model::SettingsWindow;
 use matcha_settings_ui::wallpaper::{self as wp_catalog, Picker};
+use matcha_shell_ui::live_data::{
+    battery_status, calendar_dir, fetch_weather, google_connect_instructions, google_state,
+    load_local_calendar, now_unix, probe_media, CalEvent, GoogleState, MediaState, UsageStore,
+    WeatherCache,
+};
 use matcha_shell_ui::menubar::{
     adapt_bar_tray, axis_to_sni_delta, bar_glass_base_from_config, build_app_menu,
     build_bar_content, build_overflow_menu, build_window_menu, default_icon_roots,
+    status_cluster, tray_status_category,
     effective_bar_glass, hit_test, menu_max_rows_for_output, menu_subtitle_for_item,
     overflow_items, route_bar_click, route_menu_press, scroll_menu_view_with_limit,
     should_send_input_region, tooltip_for_item, union_damage_rect, BarAction, BarWidthCache,
@@ -182,6 +188,19 @@ struct App {
     cached_cpu: Option<u8>,
     cached_date: String,
     last_widget_tick: Instant,
+    // Live launcher data (usage frecency, calendar, weather, media).
+    usage: UsageStore,
+    cal_events: Vec<CalEvent>,
+    cal_files: usize,
+    cal_loaded: Instant,
+    weather: Option<WeatherCache>,
+    weather_fetching: bool,
+    last_weather_fetch: Instant,
+    weather_rx: Option<std::sync::mpsc::Receiver<Option<WeatherCache>>>,
+    media: MediaState,
+    last_media_probe: Instant,
+    battery: Option<(u8, bool)>,
+    last_battery_probe: Instant,
     last_panel: Panel,
     clock: String,
     solid: bool,
@@ -599,6 +618,20 @@ fn calendar_date_label() -> String {
     }
 }
 
+fn today_days() -> i64 {
+    let t = today();
+    matcha_shell_ui::live_data::days_from_civil(t.year, t.month, t.day)
+}
+fn local_utc_offset_min() -> i32 {
+    unsafe {
+        let mut t: libc::time_t = 0;
+        libc::time(&mut t);
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        (tm.tm_gmtoff / 60) as i32
+    }
+}
+
 fn favorite_entries(apps: &[DesktopApp], fav_ids: &[String],
                     icon_paths: &HashMap<String, PathBuf>) -> Vec<(String, String, PathBuf)> {
     let by_id: HashMap<&str, &DesktopApp> = apps.iter().map(|a| (a.id.as_str(), a)).collect();
@@ -748,6 +781,7 @@ fn selected_window_row_id(
         let data = PageData {
             clipboard: Vec::new(),
             windows: window_entries_from_snapshot(WindowSource::WlrForeignToplevel, windows, wlr_ids),
+        ..Default::default()
         };
         pg::rows_for(PageId::Windows, query, filter, store, &data, today)
             .into_iter()
@@ -783,6 +817,7 @@ fn reconcile_wlr_selection(
         let data = PageData {
             clipboard: Vec::new(),
             windows: window_entries_from_snapshot(WindowSource::WlrForeignToplevel, next_windows, next_wlr_ids),
+        ..Default::default()
         };
         pg::rows_for(PageId::Windows, query, filter, store, &data, today)
             .into_iter()
@@ -812,6 +847,8 @@ fn build_root_entries(
     icon_paths: &HashMap<String, PathBuf>,
     raw_query: &str,
     today: Today,
+    usage: &UsageStore,
+    now: i64,
 ) -> (Vec<(String, String, PathBuf)>, Vec<RootEntry>) {
     let query = raw_query.trim();
     let page_row = |r: &PageRow, footer: &'static str| {
@@ -827,14 +864,46 @@ fn build_root_entries(
         for (id, name, icon) in favs.iter().take(3) {
             let mut lr = LauncherRow::new(name, "", icon.clone());
             lr.action = id.clone();
+            lr.kind = "Application".into();
             entries.push(RootEntry { row: lr,
                 action: RootAction::App(id.clone()), footer: "Open" });
         }
-        let mut cmds = pg::root_command_rows("", store);
-        cmds.sort_by_key(|r| !r.id.starts_with("page:"));
-        for r in cmds.into_iter().take(7) {
-            entries.push(page_row(&r, "Open"));
+        // Suggestions: actual installed apps first, ranked by usage
+        // frecency then pinned set then name, then launcher pages.
+        // Brayan: root must show real apps, not only commands.
+        let fav_ids: std::collections::HashSet<&str> =
+            favs.iter().map(|(id, _, _)| id.as_str()).collect();
+        let mut sugg_apps: Vec<&DesktopApp> = apps.iter()
+            .filter(|a| !fav_ids.contains(a.id.as_str()))
+            .collect();
+        sugg_apps.sort_by(|a, b| {
+            usage.boost(&b.id, now).cmp(&usage.boost(&a.id, now))
+                .then(PINNED_DESKTOP_IDS.contains(&b.id.as_str())
+                    .cmp(&PINNED_DESKTOP_IDS.contains(&a.id.as_str())))
+                .then(a.name.cmp(&b.name))
+        });
+        let mut sugg: Vec<RootEntry> = Vec::new();
+        for app in sugg_apps.into_iter().take(4) {
+            let mut lr = LauncherRow::new(&app.name,
+                if app.comment.is_empty() { app.generic_name.clone() }
+                else { app.comment.clone() },
+                icon_paths.get(&app.id).cloned()
+                    .unwrap_or_else(|| icon_path(&app.icon, &app.name)));
+            lr.action = app.id.clone();
+            lr.kind = "Application".into();
+            sugg.push(RootEntry { row: lr,
+                action: RootAction::App(app.id.clone()), footer: "Open" });
         }
+        let mut cmds = pg::root_command_rows("", store);
+        cmds.sort_by(|a, b| {
+            usage.boost(&b.id, now).cmp(&usage.boost(&a.id, now))
+                .then((!a.id.starts_with("page:")).cmp(&!b.id.starts_with("page:")))
+                .then(a.title.cmp(&b.title))
+        });
+        for r in cmds.into_iter().take(7usize.saturating_sub(sugg.len())) {
+            sugg.push(page_row(&r, "Open"));
+        }
+        entries.extend(sugg);
         return (favs, entries);
     }
     // Sort tuple: (tier, score, neg_title, neg_id) -> higher tier/score wins, then alpha.
@@ -863,7 +932,13 @@ fn build_root_entries(
         }
     }
     for app in apps {
-        if let Some(s) = fuzzy_score(query, &app.name) {
+        let name_score = fuzzy_score(query, &app.name);
+        let kw_score = app.keywords.iter().chain([&app.generic_name])
+            .filter(|k| !k.is_empty())
+            .filter_map(|k| fuzzy_score(query, k))
+            .max()
+            .map(|s| s - 40);
+        if let Some(s) = name_score.into_iter().chain(kw_score).max() {
             let mut lr = LauncherRow::new(&app.name,
                 if app.comment.is_empty() { app.generic_name.clone() }
                 else { app.comment.clone() },
@@ -871,12 +946,22 @@ fn build_root_entries(
                     .unwrap_or_else(|| icon_path(&app.icon, &app.name)));
             lr.action = app.id.clone();
             lr.kind = "Application".into();
-            scored.push((pg::TIER_FUZZY, s + 200, RootEntry { row: lr,
+            scored.push((pg::TIER_FUZZY, s + 200 + usage.boost(&app.id, now),
+                RootEntry { row: lr,
                 action: RootAction::App(app.id.clone()), footer: "Open" }));
         }
     }
     for r in pg::root_command_rows(query, store) {
-        scored.push((r.match_tier, r.score + 120, page_row(&r, "Open")));
+        let boost = usage.boost(&r.id, now);
+        scored.push((r.match_tier, r.score + 120 + boost, page_row(&r, "Open")));
+    }
+    // Upcoming calendar events surface in root search (cap 3).
+    if store.is_enabled("page:calendar") {
+        for r in pg::rows_for(PageId::Calendar, query, "Agenda", store, data, today)
+            .into_iter().take(3)
+        {
+            scored.push((r.match_tier, r.score + 100, page_row(&r, "Copy Event")));
+        }
     }
     // Snippets/quicklinks surface in root only when their page is enabled.
     for (page, footer) in [(PageId::Snippets, "Copy Snippet"),
@@ -913,11 +998,26 @@ impl App {
     fn scene_for(&mut self, kind: Kind, width: u32, height: u32) -> Surface {
         match kind {
             Kind::Bar => {
-                let tray = self.bar_tray.clone();
+                // Owned status cluster from real probe truth; tray
+                // applets duplicating a covered category are hidden
+                // (real SNI icons for everything else stay real).
+                let status = status_cluster(&self.cc, self.battery);
+                let covered: std::collections::HashSet<&str> =
+                    status.iter().map(|i| i.glyph.key()).collect();
+                let tray: Vec<BarTrayItem> = self.bar_tray.iter()
+                    .filter(|bt| {
+                        self.tray_items.iter().find(|it| it.key == bt.key)
+                            .and_then(|it| tray_status_category(it))
+                            .map(|c| !covered.contains(c))
+                            .unwrap_or(true)
+                    })
+                    .cloned()
+                    .collect();
                 let content = build_bar_content(
                     &self.focused_app,
                     &self.clock,
                     tray,
+                    status,
                     &mut self.text,
                     &mut self.bar_widths,
                     self.bar_scale,
@@ -981,7 +1081,16 @@ impl App {
         let solid = self.solid;
         let mut scene = match panel {
             Panel::Launcher => {
-                if self.page != PageId::Root {
+                if self.page == PageId::Calendar {
+                    let rows = self.page_rows();
+                    let prompt = self.capture_prompt();
+                    let status = self.active_status_msg();
+                    let (month_label, days, source_label) = self.calendar_month_view();
+                    panels::calendar_page(
+                        &rows, self.state.selected, &self.state.query,
+                        self.filter_idx, solid, prompt, status,
+                        &month_label, &days, &source_label)
+                } else if self.page != PageId::Root {
                     let rows = self.page_rows();
                     let prompt = self.capture_prompt();
                     let status = self.active_status_msg();
@@ -993,8 +1102,10 @@ impl App {
                     // favorites + suggestions/results from one normalized layout.
                     let (favs, entries) = self.root_entries();
                     let query_empty = self.state.query.trim().is_empty();
+                    // Favorites are the first favs.len() entries; suggestion
+                    // apps after them must stay visible (not swallowed).
                     let fav_shown = if query_empty {
-                        entries.iter().take_while(|e| matches!(e.action, RootAction::App(_))).count()
+                        matcha_render::scene::root_layout(true, true, favs.len(), entries.len()).fav_shown
                     } else { 0 };
                     let rows: Vec<LauncherRow> = entries.iter().skip(fav_shown)
                         .map(|e| e.row.clone()).collect();
@@ -1002,15 +1113,7 @@ impl App {
                         .map(|(_, name, icon)| (name, icon)).collect();
                     let footer = entries.get(self.state.selected)
                         .map(|e| e.footer).unwrap_or("");
-                    let widgets = WidgetSnapshot {
-                        cpu: self.cached_cpu.map(|p| CpuWidget { percent: p }),
-                        calendar: Some(CalendarWidget {
-                            date_label: self.cached_date.clone(),
-                            events: Vec::new(),
-                        }),
-                        weather: None,
-                        media: None,
-                    };
+                    let widgets = self.widget_snapshot();
                     let prompt = self.capture_prompt();
                     let status = self.active_status_msg();
                     launcher_live_with_prompt(&rows, self.state.selected, &fav_display,
@@ -2041,11 +2144,60 @@ impl App {
             self.last_widget_tick = Instant::now();
             let cpu = self.cpu_sampler.sample();
             let date = calendar_date_label();
-            if cpu != self.cached_cpu || date != self.cached_date {
-                self.cached_cpu = cpu;
-                self.cached_date = date;
+            let mut changed = cpu != self.cached_cpu || date != self.cached_date;
+            self.cached_cpu = cpu;
+            self.cached_date = date;
+            if self.last_media_probe.elapsed() >= Duration::from_secs(2) {
+                self.last_media_probe = Instant::now();
+                let media = probe_media();
+                if media != self.media {
+                    self.media = media;
+                    changed = true;
+                }
+            }
+            if self.cal_loaded.elapsed() >= Duration::from_secs(60) {
+                self.refresh_calendar();
+                changed = true;
+            }
+            if changed {
                 self.mark_panel_dirty();
             }
+        }
+        // Battery for the menu bar status cluster (30s cadence).
+        if self.last_battery_probe.elapsed() >= Duration::from_secs(30) {
+            self.last_battery_probe = Instant::now();
+            let battery = battery_status();
+            if battery != self.battery {
+                self.battery = battery;
+                self.mark_dirty(Kind::Bar);
+            }
+        }
+        // Weather: background fetch at startup + every 30 min, cache
+        // fallback with stale label. Never blocks the UI thread.
+        // Collect a finished background fetch first.
+        if let Some(rx) = &self.weather_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.weather_rx = None;
+                self.weather_fetching = false;
+                // Fresh fetch wins; failure keeps the labeled cache.
+                if let Some(w) = result.or_else(WeatherCache::load) {
+                    if self.weather.as_ref() != Some(&w) {
+                        self.weather = Some(w);
+                        self.mark_panel_dirty();
+                    }
+                }
+            }
+        }
+        if !self.weather_fetching
+            && self.last_weather_fetch.elapsed() >= Duration::from_secs(1800)
+        {
+            self.weather_fetching = true;
+            self.last_weather_fetch = Instant::now();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.weather_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(fetch_weather());
+            });
         }
         if self.state.panel == Panel::None
             && self.menu.is_none() && !self.pending_menu.is_pending() && self.tooltip_shown.is_none() {
@@ -2323,8 +2475,9 @@ impl App {
         }
     }
 
-    fn launch_app(&self, id: &str) {
-        if let Some(app) = self.apps.iter().find(|a| a.id == id) {
+    fn launch_app(&mut self, id: &str) {
+        self.record_usage(id);
+        if let Some(app) = self.apps.iter().find(|a| a.id == id).cloned() {
             // Strip desktop field codes (%U, %f, ...) before spawn.
             let parts: Vec<&str> = app.exec.split_whitespace()
                 .filter(|p| !p.starts_with('%')).collect();
@@ -2334,6 +2487,15 @@ impl App {
         }
     }
 
+    fn record_usage(&mut self, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        self.usage.record(id, now_unix());
+        if let Err(e) = self.usage.save() {
+            eprintln!("usage save failed: {e}");
+        }
+    }
     fn toggle_tile(&mut self, tile: Tile) {
         let name = match tile {
             Tile::Wifi => "wifi", Tile::Bluetooth => "bluetooth",
@@ -2477,7 +2639,8 @@ impl App {
                             {
                                 if let Some(copy) = &row.copy_text {
                                     let outcome = self.copy_text(copy);
-                                    if matches!(row.kind, RowKind::Calculator | RowKind::Unit | RowKind::Date) {
+                                    if outcome.delivered_to_clipboard()
+                                        && matches!(row.kind, RowKind::Calculator | RowKind::Unit | RowKind::Date) {
                                         let expr = row.subtitle.clone();
                                         let res = copy.clone();
                                         let _ = self.mutate_store(|s| {
@@ -3016,6 +3179,7 @@ impl App {
         res
     }
     fn page_data(&self) -> PageData {
+        let td = today_days();
         PageData {
             clipboard: self.clipboard.clone(),
             windows: window_entries_from_snapshot(
@@ -3023,6 +3187,120 @@ impl App {
                 &self.windows,
                 &self.wlr_window_ids,
             ),
+            calendar: self.cal_events.iter()
+                .filter(|e| e.start_days >= td)
+                .take(60)
+                .map(|e| pg::CalendarEntry {
+                    id: e.id.clone(),
+                    title: e.title.clone(),
+                    when_label: e.when_label(td),
+                    source: e.source.clone(),
+                    location: e.location.clone(),
+                    days_from_today: (e.start_days - td) as i32,
+                })
+                .collect(),
+            calendar_sources: vec![
+                ("Google Calendar".into(), google_state().label()),
+                ("Local ICS".into(), if self.cal_files > 0 {
+                    format!("{} file(s) in {}", self.cal_files, calendar_dir().display())
+                } else {
+                    format!("No .ics files in {}", calendar_dir().display())
+                }),
+            ],
+        }
+    }
+    fn refresh_calendar(&mut self) {
+        let (events, files) =
+            load_local_calendar(today_days(), 62, local_utc_offset_min());
+        self.cal_events = events;
+        self.cal_files = files;
+        self.cal_loaded = Instant::now();
+    }
+    fn calendar_month_view(&self) -> (String, Vec<panels::CalDay>, String) {
+        use matcha_shell_ui::live_data::{civil_from_days, days_from_civil, weekday_of, MONTHS};
+        let t = today();
+        let td = today_days();
+        let first = days_from_civil(t.year, t.month, 1);
+        let lead = weekday_of(first) as i64;
+        let start = first - lead;
+        let event_days: std::collections::HashSet<i64> =
+            self.cal_events.iter().map(|e| e.start_days).collect();
+        let days = (0..42).map(|i| {
+            let d = start + i;
+            let (y, m, day) = civil_from_days(d);
+            panels::CalDay {
+                day,
+                in_month: y == t.year && m == t.month,
+                is_today: d == td,
+                has_event: event_days.contains(&d),
+            }
+        }).collect();
+        let source_label = match google_state() {
+            GoogleState::NotConnected if self.cal_files == 0 => {
+                "No calendar source · Sources tab to connect".to_string()
+            }
+            GoogleState::NotConnected => {
+                format!("Local ICS · {} file(s)", self.cal_files)
+            }
+            other => other.label(),
+        };
+        (format!("{} {}", MONTHS[(t.month - 1) as usize], t.year), days, source_label)
+    }
+    fn widget_snapshot(&self) -> WidgetSnapshot {
+        let td = today_days();
+        let upcoming: Vec<&CalEvent> = self.cal_events.iter()
+            .filter(|e| e.start_days >= td)
+            .take(2)
+            .collect();
+        let empty_label = if self.cal_files == 0
+            && google_state() == GoogleState::NotConnected {
+            "No calendar source".to_string()
+        } else if upcoming.is_empty() {
+            "No events coming up".to_string()
+        } else {
+            String::new()
+        };
+        WidgetSnapshot {
+            cpu: self.cached_cpu.map(|p| CpuWidget { percent: p }),
+            calendar: Some(CalendarWidget {
+                date_label: self.cached_date.clone(),
+                events: upcoming.iter().map(|e| {
+                    // Short form fits the widget card without clipping.
+                    let when = if e.start_days == td {
+                        e.start_min.map(matcha_shell_ui::live_data::fmt_time)
+                            .unwrap_or_else(|| "All day".into())
+                    } else if e.start_days == td + 1 {
+                        e.start_min.map(|m| format!("Tmrw {}",
+                            matcha_shell_ui::live_data::fmt_time(m)))
+                            .unwrap_or_else(|| "Tmrw".into())
+                    } else {
+                        let label = e.when_label(td);
+                        label.splitn(2, ' ').nth(1).unwrap_or(&label).to_string()
+                    };
+                    (e.title.clone(), when)
+                }).collect(),
+                empty_label,
+            }),
+            weather: self.weather.as_ref().map(|w| WeatherWidget {
+                temp: format!("{}°", w.temp_f.round() as i64),
+                city: w.city.clone(),
+                condition: w.condition.clone(),
+                high_low: format!("H:{}° L:{}°",
+                    w.high_f.round() as i64, w.low_f.round() as i64),
+                stale_label: w.stale_label(now_unix()),
+            }),
+            media: Some(match &self.media {
+                MediaState::Playing { artist, title } => MediaWidget {
+                    artist: artist.clone(), title: title.clone(), playing: true,
+                },
+                MediaState::Paused { artist, title } => MediaWidget {
+                    artist: format!("{artist} · Paused"),
+                    title: title.clone(), playing: true,
+                },
+                MediaState::NotPlaying => MediaWidget {
+                    artist: String::new(), title: String::new(), playing: false,
+                },
+            }),
         }
     }
     fn current_filter(&self) -> &'static str {
@@ -3069,6 +3347,7 @@ impl App {
         self.state.selected = 0;
         self.rows_cache = None;
         if page == PageId::Clipboard { self.refresh_clipboard(); }
+        if page == PageId::Calendar { self.refresh_calendar(); }
         self.mark_panel_dirty();
     }
     /// Copy = daemon history + wl-copy when present (real system
@@ -3226,7 +3505,24 @@ impl App {
             self.mark_panel_dirty();
             return;
         }
-        if id.starts_with("page:") || id.starts_with("tool:") || id.starts_with("fn:") {
+        if id == "cal:google" {
+            self.record_usage("page:calendar");
+            self.set_status(google_connect_instructions());
+            self.mark_panel_dirty();
+        } else if id == "cal:ics" {
+            let dir = calendar_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = Command::new("xdg-open").arg(&dir).spawn();
+            self.set_status(format!("Drop .ics files in {}", dir.display()));
+            self.mark_panel_dirty();
+        } else if id.starts_with("event:") {
+            if let Some(text) = &row.copy_text {
+                if self.copy_text(text).delivered_to_clipboard() {
+                    self.hide_panel(qh);
+                }
+            }
+        } else if id.starts_with("page:") || id.starts_with("tool:") || id.starts_with("fn:") {
+            self.record_usage(id);
             self.run_command_id(id, qh);
         } else if let Some(glyph) = id.strip_prefix("emoji:") {
             if self.copy_text(glyph).delivered_to_clipboard() {
@@ -3241,12 +3537,14 @@ impl App {
         } else if id.starts_with("calc:") {
             if let Some(result) = &row.copy_text {
                 let outcome = self.copy_text(result);
-                let expr = row.subtitle.clone();
-                let res = result.clone();
-                let _ = self.mutate_store(|s| {
-                    s.calc.record(&expr, &res);
-                    Ok(())
-                });
+                if outcome.delivered_to_clipboard() {
+                    let expr = row.subtitle.clone();
+                    let res = result.clone();
+                    let _ = self.mutate_store(|s| {
+                        s.calc.record(&expr, &res);
+                        Ok(())
+                    });
+                }
                 if outcome.delivered_to_clipboard() {
                     self.hide_panel(qh);
                 }
@@ -3282,14 +3580,15 @@ impl App {
     /// Unified root selection using the shared pure `build_root_entries`.
     fn root_entries(&self) -> (Vec<(String, String, PathBuf)>, Vec<RootEntry>) {
         build_root_entries(&self.apps, &self.store, &self.page_data(),
-                           &self.icon_paths, &self.state.query, today())
+                           &self.icon_paths, &self.state.query, today(),
+                           &self.usage, now_unix())
     }
     /// Shared `RootLayout` matching `launcher_live_full` pixel-for-pixel.
     fn root_layout_info(&self) -> matcha_render::scene::RootLayout {
         let (favs, entries) = self.root_entries();
         let query_empty = self.state.query.trim().is_empty();
         let fav_shown = if query_empty {
-            entries.iter().take_while(|e| matches!(e.action, RootAction::App(_))).count()
+            matcha_render::scene::root_layout(true, true, favs.len(), entries.len()).fav_shown
         } else { 0 };
         let row_count = entries.len().saturating_sub(fav_shown);
         // Live root always shows at least the real calendar date card.
@@ -3562,6 +3861,30 @@ impl App {
         };
         let prev_id = row.as_ref().map(|r| r.id.clone());
         match id {
+            "refresh-calendar" => {
+                self.refresh_calendar();
+                self.set_status(format!(
+                    "Calendar refreshed · {} event(s), {} ICS file(s)",
+                    self.cal_events.len(), self.cal_files));
+                self.mark_panel_dirty();
+            }
+            "connect-google" => {
+                self.set_status(google_connect_instructions());
+                self.mark_panel_dirty();
+            }
+            "open-ics-folder" => {
+                let dir = calendar_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = Command::new("xdg-open").arg(&dir).spawn();
+                self.set_status(format!("Drop .ics files in {}", dir.display()));
+                self.mark_panel_dirty();
+            }
+            "clear-usage" => {
+                self.usage.clear();
+                let _ = self.usage.save();
+                self.set_status("Usage history cleared");
+                self.mark_panel_dirty();
+            }
             "primary" => {
                 if let Some((gen_id, _)) = frozen_window {
                     if self.activate_window_by_handle(&gen_id) {
@@ -4844,8 +5167,12 @@ impl App {
                         return;
                     }
                     let rows = self.page_rows();
-                    if let Some(idx) = panels::page_row_hit(
-                        self.page, rows.len(), self.state.selected, lx, ly)
+                    let hit = if self.page == PageId::Calendar {
+                        panels::calendar_row_hit(rows.len(), self.state.selected, lx, ly)
+                    } else {
+                        panels::page_row_hit(self.page, rows.len(), self.state.selected, lx, ly)
+                    };
+                    if let Some(idx) = hit
                     {
                         self.state.selected = idx;
                         self.activate_selected(qh);
@@ -5023,8 +5350,9 @@ impl App {
                     let col = ((lx - 48.0) / cell_w) as usize;
                     let row = ((ly - 96.0) / 118.0) as usize;
                     let idx = row * self.grid.cols.max(1) + col;
-                    if let Some(app) = self.grid.page_apps().get(idx).cloned() {
-                        self.launch_app(&app.id);
+                    let app_id = self.grid.page_apps().get(idx).map(|a| a.id.clone());
+                    if let Some(app_id) = app_id {
+                        self.launch_app(&app_id);
                         self.hide_panel(qh);
                         return;
                     }
@@ -5283,6 +5611,18 @@ fn main() {
         cached_cpu: None,
         cached_date: calendar_date_label(),
         last_widget_tick: Instant::now() - Duration::from_secs(2),
+        usage: UsageStore::load(),
+        cal_events: Vec::new(),
+        cal_files: 0,
+        cal_loaded: Instant::now() - Duration::from_secs(3600),
+        weather: WeatherCache::load(),
+        weather_fetching: false,
+        last_weather_fetch: Instant::now() - Duration::from_secs(3600),
+        weather_rx: None,
+        media: MediaState::NotPlaying,
+        last_media_probe: Instant::now() - Duration::from_secs(10),
+        battery: battery_status(),
+        last_battery_probe: Instant::now(),
         last_panel: Panel::None,
         subscribe: None,
         frame_reader: matcha_daemon_ipc::FrameReader::new(),
@@ -5528,6 +5868,21 @@ fn proof(dir: &std::path::Path) {
             handle_id: Some(format!("wlr-{}", i + 1)),
             app_id: w.app_id.clone(), title: w.title.clone(), minimized: w.minimized,
             activated: w.activated, fullscreen: w.fullscreen }).collect(),
+        calendar: vec![
+            pg::CalendarEntry { id: "proof1".into(), title: "Christmas Eve".into(),
+                when_label: "Today · All day".into(), source: "ICS · personal".into(),
+                location: String::new(), days_from_today: 0 },
+            pg::CalendarEntry { id: "proof2".into(), title: "Dentist".into(),
+                when_label: "Tomorrow 2:00 PM".into(), source: "ICS · personal".into(),
+                location: "Clinic".into(), days_from_today: 1 },
+            pg::CalendarEntry { id: "proof3".into(), title: "Flight to Denver".into(),
+                when_label: "Sun Dec 27 9:40 AM".into(), source: "ICS · travel".into(),
+                location: "ABQ".into(), days_from_today: 3 },
+        ],
+        calendar_sources: vec![
+            ("Google Calendar".into(), "Not connected".into()),
+            ("Local ICS".into(), "2 file(s) in ~/.config/matcha/calendar".into()),
+        ],
     };
     // Build root proof through the production `build_root_entries` model.
     let proof_apps: Vec<DesktopApp> = if apps.len() >= 3 {
@@ -5543,6 +5898,18 @@ fn proof(dir: &std::path::Path) {
             DesktopApp { id: "terminal".into(), name: "Terminal".into(), generic_name: "Terminal".into(),
                 comment: String::new(), exec: "terminal".into(), icon: IconRef::Matcha("launcher-terminal".into()),
                 keywords: Vec::new(), categories: Vec::new(), path: PathBuf::new(), terminal: false },
+            DesktopApp { id: "settings".into(), name: "Settings".into(), generic_name: "System Settings".into(),
+                comment: String::new(), exec: "settings".into(), icon: IconRef::Matcha("launcher-settings".into()),
+                keywords: Vec::new(), categories: Vec::new(), path: PathBuf::new(), terminal: false },
+            DesktopApp { id: "music".into(), name: "Music".into(), generic_name: "Music Player".into(),
+                comment: String::new(), exec: "music".into(), icon: IconRef::Matcha("launcher-music".into()),
+                keywords: Vec::new(), categories: Vec::new(), path: PathBuf::new(), terminal: false },
+            DesktopApp { id: "photos".into(), name: "Photos".into(), generic_name: "Photo Viewer".into(),
+                comment: String::new(), exec: "photos".into(), icon: IconRef::Matcha("launcher-photos".into()),
+                keywords: Vec::new(), categories: Vec::new(), path: PathBuf::new(), terminal: false },
+            DesktopApp { id: "code".into(), name: "Code".into(), generic_name: "Text Editor".into(),
+                comment: String::new(), exec: "code".into(), icon: IconRef::Matcha("launcher-command".into()),
+                keywords: Vec::new(), categories: Vec::new(), path: PathBuf::new(), terminal: false },
         ]
     };
     let seed_favs: &[&str] = if apps.len() >= 3 {
@@ -5557,10 +5924,14 @@ fn proof(dir: &std::path::Path) {
                                 &store, &data, today());
         assert!(!rows.is_empty(), "empty proof for {:?}", sp.id);
         let mut scene = if sp.id == PageId::Root {
+            let mut proof_usage = UsageStore::default();
+            for id in proof_apps.iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
+                proof_usage.record(&id, now_unix());
+            }
             let (root_favs, root_entries) = build_root_entries(
-                &proof_apps, &store, &data, &icon_paths, "", today());
-            let fav_shown = root_entries.iter()
-                .take_while(|e| matches!(e.action, RootAction::App(_))).count();
+                &proof_apps, &store, &data, &icon_paths, "", today(), &proof_usage, now_unix());
+            let fav_shown = matcha_render::scene::root_layout(
+                true, true, root_favs.len(), root_entries.len()).fav_shown;
             let sugg_rows: Vec<LauncherRow> = root_entries.iter()
                 .skip(fav_shown).map(|e| e.row.clone()).collect();
             let fav_display: Vec<(String, PathBuf)> = root_favs.into_iter()
@@ -5568,7 +5939,7 @@ fn proof(dir: &std::path::Path) {
             // Live calendar-only proof (initial CPU sample pending).
             let live_cal = WidgetSnapshot {
                 cpu: None,
-                calendar: Some(CalendarWidget { date_label: "24 Dec".into(), events: Vec::new() }),
+                calendar: Some(CalendarWidget { date_label: "24 Dec".into(), events: Vec::new(), empty_label: "No calendar source".into() }),
                 weather: None,
                 media: None,
             };
@@ -5579,7 +5950,7 @@ fn proof(dir: &std::path::Path) {
             // Live CPU + calendar two-card proof (dynamic ring at 72%).
             let live_two = WidgetSnapshot {
                 cpu: Some(CpuWidget { percent: 72 }),
-                calendar: Some(CalendarWidget { date_label: "24 Dec".into(), events: Vec::new() }),
+                calendar: Some(CalendarWidget { date_label: "24 Dec".into(), events: Vec::new(), empty_label: "No calendar source".into() }),
                 weather: None,
                 media: None,
             };
@@ -5587,8 +5958,49 @@ fn proof(dir: &std::path::Path) {
                 &sugg_rows, 0, &fav_display, true, false, "", true,
                 "Open", Some("Mod+K"), Some(&live_two), None, None);
             write("proof-page-root-live-cpu-cal.png", &two_scene, 1.0, &mut icons, &mut text);
+            // All four live widgets, honest states: real CPU shape,
+            // ICS events, cached weather labeled stale, Not Playing.
+            let live_all = WidgetSnapshot {
+                cpu: Some(CpuWidget { percent: 34 }),
+                calendar: Some(CalendarWidget {
+                    date_label: "24 Dec".into(),
+                    events: vec![("Christmas Eve".into(), "All day".into()),
+                                 ("Dentist".into(), "Tmrw 2:00 PM".into())],
+                    empty_label: String::new(),
+                }),
+                weather: Some(WeatherWidget {
+                    temp: "41°".into(), city: "Albuquerque".into(),
+                    condition: "Clear".into(), high_low: "H:52° L:28°".into(),
+                    stale_label: "Stale · 2h old".into(),
+                }),
+                media: Some(MediaWidget {
+                    artist: String::new(), title: String::new(), playing: false,
+                }),
+            };
+            let all_scene = launcher_live_with_prompt(
+                &sugg_rows, 0, &fav_display, true, false, "", true,
+                "Open", Some("Mod+K"), Some(&live_all), None, None);
+            write("proof-page-root-live-widgets.png", &all_scene, 1.0, &mut icons, &mut text);
             launcher_live_full(&sugg_rows, 0, &fav_display, true, false, "", true,
                                "Open", Some("Mod+K"), Some(&proof_widgets), None)
+        } else if sp.id == PageId::Calendar {
+            let t = today();
+            let td = today_days();
+            let first = matcha_shell_ui::live_data::days_from_civil(t.year, t.month, 1);
+            let lead = matcha_shell_ui::live_data::weekday_of(first) as i64;
+            let days: Vec<panels::CalDay> = (0..42).map(|i| {
+                let d = first - lead + i;
+                let (y, m, day) = matcha_shell_ui::live_data::civil_from_days(d);
+                panels::CalDay {
+                    day,
+                    in_month: y == t.year && m == t.month,
+                    is_today: d == td,
+                    has_event: [0, 1, 3].contains(&(d - td)),
+                }
+            }).collect();
+            panels::calendar_page(&rows, 0, "", 0, false, None, None,
+                &format!("{} {}", matcha_shell_ui::live_data::MONTHS[(t.month - 1) as usize], t.year),
+                &days, "Local ICS · Google not connected")
         } else {
             panels::launcher_page(sp.id, &rows, 0, "", 0, false, None)
         };
@@ -5707,12 +6119,17 @@ fn proof_menubar_live(dir: &std::path::Path, icons: &mut IconCache, text: &mut T
 
     let roots = default_icon_roots();
     let mut tracker = TrayIconTracker::default();
+    // Same dedup as live: owned status covers audio/battery applets.
+    let status_fixtures = proof_bar_status_fixtures();
+    let tray_items: Vec<TrayItem> = matcha_shell_ui::menubar::dedup_tray(&tray_items, &status_fixtures)
+        .into_iter().cloned().collect();
     let bar_tray = adapt_bar_tray(&tray_items, &roots, icons, &mut tracker, 2.0);
     let mut width_cache = BarWidthCache::default();
     let content = build_bar_content(
         "Files",
         "Thu Dec 24  10:12 PM",
         bar_tray,
+        status_fixtures,
         text,
         &mut width_cache,
         2.0,
@@ -5993,7 +6410,7 @@ mod interaction_regression_tests {
         store.favorites_initialized = true;
         store.favorites = vec!["dup-2.desktop".into()];
         let (favs, entries) = build_root_entries(&apps, &store, &PageData::default(),
-                                                 &HashMap::new(), "   ", tday());
+                                                 &HashMap::new(), "   ", tday(), &UsageStore::default(), now_unix());
         assert_eq!(favs.len(), 1);
         assert_eq!(favs[0].0, "dup-2.desktop", "exact desktop id preserved for duplicate names");
         assert!(matches!(&entries[0].action, RootAction::App(id) if id == "dup-2.desktop"));
@@ -6001,9 +6418,10 @@ mod interaction_regression_tests {
         // Zero favorites shifts suggestions up cleanly.
         assert_eq!(store.toggle_favorite("dup-2.desktop"), Ok(false));
         let (favs0, entries0) = build_root_entries(&apps, &store, &PageData::default(),
-                                                   &HashMap::new(), " ", tday());
+                                                   &HashMap::new(), " ", tday(), &UsageStore::default(), now_unix());
         assert!(favs0.is_empty());
-        assert!(matches!(&entries0[0].action, RootAction::Row(_)));
+        // Suggestions now lead with actual installed apps.
+        assert!(matches!(&entries0[0].action, RootAction::App(_)));
 
         // Disabled calc / snippets / quicklinks never merge into root search.
         store.snippets.push(pg::SnippetEntry::new("s1", "Alpha", "alpha", "body", false));
@@ -6011,13 +6429,13 @@ mod interaction_regression_tests {
         store.overlay_mut("page:snippets").enabled = false;
         store.overlay_mut("page:quicklinks").enabled = false;
         let (_, calc) = build_root_entries(&apps, &store, &PageData::default(),
-                                           &HashMap::new(), "2 x 2", tday());
+                                           &HashMap::new(), "2 x 2", tday(), &UsageStore::default(), now_unix());
         assert!(calc.is_empty(), "disabled calc must not claim root");
         let (_, snip) = build_root_entries(&apps, &store, &PageData::default(),
-                                           &HashMap::new(), "alpha", tday());
+                                           &HashMap::new(), "alpha", tday(), &UsageStore::default(), now_unix());
         assert!(snip.iter().all(|e| !e.row.action.starts_with("snippet:")));
         let (_, ql) = build_root_entries(&apps, &store, &PageData::default(),
-                                         &HashMap::new(), "github", tday());
+                                         &HashMap::new(), "github", tday(), &UsageStore::default(), now_unix());
         assert!(ql.iter().all(|e| !e.row.action.starts_with("quicklink:")));
     }
 
@@ -6026,15 +6444,64 @@ mod interaction_regression_tests {
         let apps = vec![mk_app("clipper.desktop", "Clip")];
         let store = PageStore::default();
         let (_, entries) = build_root_entries(&apps, &store, &PageData::default(),
-                                              &HashMap::new(), "clip", tday());
+                                              &HashMap::new(), "clip", tday(), &UsageStore::default(), now_unix());
         assert_eq!(entries[0].row.action, "page:clipboard", "exact alias beats competing app");
 
         let (_, miss) = build_root_entries(&apps, &store, &PageData::default(),
-                                           &HashMap::new(), "translate zzzzz", tday());
+                                           &HashMap::new(), "translate zzzzz", tday(), &UsageStore::default(), now_unix());
         let miss_row = miss.iter().find(|e| matches!(e.action, RootAction::Extra(_)))
             .expect("translate miss row present");
         assert!(matches!(miss_row.action, RootAction::Extra(false)));
         assert_eq!(miss_row.footer, "", "miss must not show Open/Copy footer");
+    }
+
+
+    #[test]
+    fn root_suggestions_actual_apps_usage_reorders_calc_and_calendar_claim() {
+        let apps = vec![
+            mk_app("alpha.desktop", "Alpha"),
+            mk_app("beta.desktop", "Beta"),
+            mk_app("gamma.desktop", "Gamma"),
+            mk_app("delta.desktop", "Delta"),
+            mk_app("epsilon.desktop", "Epsilon"),
+        ];
+        let mut store = PageStore::default();
+        store.favorites_initialized = true;
+        store.favorites = vec!["alpha.desktop".into()];
+        let now = now_unix();
+        // No usage: suggestions are actual non-favorite apps.
+        let (_, entries) = build_root_entries(&apps, &store, &PageData::default(),
+            &HashMap::new(), "", tday(), &UsageStore::default(), now);
+        let sugg_apps: Vec<&str> = entries.iter().filter_map(|e| match &e.action {
+            RootAction::App(id) => Some(id.as_str()), _ => None }).collect();
+        assert!(sugg_apps.contains(&"beta.desktop"), "actual apps in suggestions: {sugg_apps:?}");
+        // Heavy recent usage floats epsilon to the first suggestion slot.
+        let mut usage = UsageStore::default();
+        for _ in 0..12 { usage.record("epsilon.desktop", now); }
+        let (_, entries) = build_root_entries(&apps, &store, &PageData::default(),
+            &HashMap::new(), "", tday(), &usage, now);
+        let first_sugg = entries.iter().skip(1).find_map(|e| match &e.action {
+            RootAction::App(id) => Some(id.as_str()), _ => None });
+        assert_eq!(first_sugg, Some("epsilon.desktop"));
+        // Inline calculator claims root search, tight spacing too.
+        for q in ["2 x 2", "2x2", "15%of 80"] {
+            let (_, entries) = build_root_entries(&apps, &store, &PageData::default(),
+                &HashMap::new(), q, tday(), &UsageStore::default(), now);
+            assert!(matches!(entries[0].action, RootAction::Extra(true)),
+                "{q} calculator first: {:?}", entries[0].row.title);
+        }
+        // Upcoming calendar event surfaces in root search.
+        let data = PageData {
+            calendar: vec![pg::CalendarEntry {
+                id: "e1".into(), title: "Dentist".into(),
+                when_label: "Today 2:00 PM".into(), source: "ICS".into(),
+                location: String::new(), days_from_today: 0 }],
+            ..Default::default()
+        };
+        let (_, entries) = build_root_entries(&apps, &store, &data,
+            &HashMap::new(), "dentist", tday(), &UsageStore::default(), now);
+        assert!(entries.iter().any(|e| e.row.title == "Dentist"
+            && e.row.action.starts_with("event:")), "calendar event in root search");
     }
 
     #[test]
@@ -6065,6 +6532,7 @@ mod interaction_regression_tests {
             "maximize", "minimize", "fullscreen", "close-window",
             "favorite", "unfavorite", "app-grid", "settings", "swap", "copy-path",
             "copy-notification", "dismiss-notification", "clear-notifications",
+            "refresh-calendar", "connect-google", "open-ics-folder", "clear-usage",
         ];
         let mut store = PageStore::default();
         store.snippets.push(pg::SnippetEntry::new("s1", "S", "s", "b", false));
@@ -6072,6 +6540,7 @@ mod interaction_regression_tests {
             clipboard: vec![pg::ClipEntry { id: "1".into(), text: "hi".into(), pinned: false }],
             windows: vec![WindowEntry { handle_id: Some("w1".into()), app_id: "term".into(),
                 title: "t".into(), minimized: false, activated: true, fullscreen: false }],
+            ..Default::default()
         };
         for sp in pg::PAGES {
             let filter = sp.filters.first().copied().unwrap_or("All");
@@ -6113,6 +6582,7 @@ mod interaction_regression_tests {
                 WindowEntry { handle_id: Some("2".into()), app_id: "term".into(),
                     title: "Beta".into(), minimized: false, activated: false, fullscreen: false },
             ],
+            ..Default::default()
         };
         let rows_before = pg::rows_for(PageId::Windows, "", "All", &store, &data_before, tday());
         let selected_before = rows_before[0].clone();
@@ -6132,6 +6602,7 @@ mod interaction_regression_tests {
                 WindowEntry { handle_id: Some("2".into()), app_id: "term".into(),
                     title: "Beta".into(), minimized: false, activated: false, fullscreen: false },
             ],
+            ..Default::default()
         };
         let rows_after = pg::rows_for(PageId::Windows, "", "All", &store, &data_after, tday());
         // Row 0 is now AAA New (gen 3), NOT Alpha (gen 1).
@@ -6208,7 +6679,7 @@ mod interaction_regression_tests {
                                      &store, &PageData::default(), tday());
         assert!(calc_rows.is_empty(), "disabled translation must not leak into Calculator");
         let (_, root_rows) = build_root_entries(&apps, &store, &PageData::default(),
-                                                &HashMap::new(), "thank you in spanish", tday());
+                                                &HashMap::new(), "thank you in spanish", tday(), &UsageStore::default(), now_unix());
         assert!(root_rows.iter().all(|r| !matches!(r.action, RootAction::Extra(_))));
     }
 

@@ -10,7 +10,7 @@ fn defaults_match_locked_decisions() {
     let cfg = Config::default();
     assert_eq!(cfg.mode, Mode::Dark, "dark first");
     assert!(!cfg.solid_background, "frosted by default, Solid is the toggle");
-    assert_eq!(cfg.frosted_opacity, 0.88);
+    assert_eq!(cfg.frosted_opacity, 0.76);
     assert_eq!(cfg.frosted_opacity, FROSTED_OPACITY);
     assert_eq!(cfg.menu_bar, MenuBar::Clear, "clear menu bar default");
     assert_eq!(cfg.density, Density::Airy, "Airy two-line default");
@@ -21,7 +21,7 @@ fn defaults_match_locked_decisions() {
     assert!(cfg.local_only, "plugins local-only");
     assert!(!cfg.sidebar_collapsed);
     assert!(cfg.collapsed_groups.is_empty());
-    assert_eq!(cfg.effective_opacity(), 0.88);
+    assert_eq!(cfg.effective_opacity(), 0.76);
     cfg.validate().unwrap();
 }
 
@@ -95,7 +95,7 @@ fn rejected(src: &str) -> String {
 #[test]
 fn rejects_opacity_other_than_fixed_088() {
     let msg = rejected("[appearance]\nfrosted_opacity = 0.70\n");
-    assert!(msg.contains("fixed at 0.88"), "{msg}");
+    assert!(msg.contains("fixed at 0.76"), "{msg}");
     assert!(msg.contains("solid_background"), "{msg}");
 }
 

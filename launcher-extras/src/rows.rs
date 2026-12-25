@@ -114,6 +114,23 @@ fn normalize_math(q: &str) -> Option<String> {
         return None;
     }
     let folded = fold(q).replace('×', " x ").replace('÷', " / ").replace(',', "");
+    // Tight spacing claims: "15%of 80", "2x2" mean the same as spaced.
+    let folded = folded.replace("%of ", "% of ").replace("%de ", "% de ");
+    let folded: String = {
+        let chars: Vec<char> = folded.chars().collect();
+        let mut out = String::with_capacity(folded.len() + 4);
+        for (i, c) in chars.iter().enumerate() {
+            if *c == 'x'
+                && i > 0 && chars[i - 1].is_ascii_digit()
+                && chars.get(i + 1).map(|n| n.is_ascii_digit()).unwrap_or(false)
+            {
+                out.push_str(" x ");
+            } else {
+                out.push(*c);
+            }
+        }
+        out
+    };
     let mut out = String::new();
     let mut saw_operator = false;
     for raw in folded.split_whitespace() {

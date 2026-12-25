@@ -16,6 +16,7 @@ pub enum PageId {
     Snippets,
     Quicklinks,
     Windows,
+    Calendar,
     Extensions,
     Tools,
     Functions,
@@ -75,6 +76,11 @@ pub const PAGES: &[PageSpec] = &[
         actions: &["Focus Window", "Close Window", "Maximize", "Minimize", "Fullscreen"],
         empty_title: "No windows reported", empty_subtitle: "Windows appear here from the compositor",
         detail: DetailKind::Metadata, root_cap: 3 },
+    PageSpec { id: PageId::Calendar, title: "Calendar", placeholder: "Search events",
+        primary_action: "Copy Event", filters: &["Agenda", "Today", "Week", "Sources"],
+        actions: &["Copy Event", "Refresh", "Connect Google Calendar", "Open ICS Folder"],
+        empty_title: "No calendar source", empty_subtitle: "Add .ics files or connect Google Calendar",
+        detail: DetailKind::Preview, root_cap: 3 },
     PageSpec { id: PageId::Extensions, title: "Extensions", placeholder: "Search commands",
         primary_action: "Set Alias", filters: &["All", "Enabled", "Disabled"],
         actions: &["Set Alias", "Disable", "Reset Alias"],
@@ -103,7 +109,7 @@ impl PageId {
             PageId::Root => "root", PageId::Clipboard => "clipboard",
             PageId::Emoji => "emoji", PageId::Calculator => "calculator",
             PageId::Snippets => "snippets", PageId::Quicklinks => "quicklinks",
-            PageId::Windows => "windows", PageId::Extensions => "extensions",
+            PageId::Windows => "windows", PageId::Calendar => "calendar", PageId::Extensions => "extensions",
             PageId::Tools => "tools", PageId::Functions => "functions",
         }
     }
@@ -116,7 +122,7 @@ impl PageId {
             PageId::Root => "launcher.svg", PageId::Clipboard => "launcher-clipboard.svg",
             PageId::Emoji => "launcher-emoji.svg", PageId::Calculator => "launcher-calc.svg",
             PageId::Snippets => "launcher-snippet.svg", PageId::Quicklinks => "launcher-quicklink.svg",
-            PageId::Windows => "launcher-window.svg", PageId::Extensions => "launcher-command.svg",
+            PageId::Windows => "launcher-window.svg", PageId::Calendar => "launcher-calendar.svg", PageId::Extensions => "launcher-command.svg",
             PageId::Tools => "launcher-grid.svg", PageId::Functions => "launcher-command.svg",
         }
     }
@@ -314,6 +320,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: "page:snippets", title: "Snippets", subtitle: "Text you type often", alias: "snip", keywords: "text expansion signature", icon: "launcher-snippet.svg", opens: Some(PageId::Snippets), group: "Pages" },
     Command { id: "page:quicklinks", title: "Quicklinks", subtitle: "Saved links and searches", alias: "links", keywords: "url bookmark search", icon: "launcher-quicklink.svg", opens: Some(PageId::Quicklinks), group: "Pages" },
     Command { id: "page:windows", title: "Switch Windows", subtitle: "Focus an open window", alias: "win", keywords: "window switch focus", icon: "launcher-window.svg", opens: Some(PageId::Windows), group: "Pages" },
+    Command { id: "page:calendar", title: "Calendar", subtitle: "Agenda, month, Google sign-in", alias: "cal", keywords: "events schedule agenda google ics month", icon: "launcher-calendar.svg", opens: Some(PageId::Calendar), group: "Pages" },
     Command { id: "page:extensions", title: "Extensions", subtitle: "Aliases and enabled commands", alias: "ext", keywords: "configure alias disable", icon: "launcher-command.svg", opens: Some(PageId::Extensions), group: "Pages" },
     Command { id: "page:tools", title: "Tools", subtitle: "Built-in tools", alias: "tools", keywords: "utilities", icon: "launcher-grid.svg", opens: Some(PageId::Tools), group: "Pages" },
     Command { id: "page:functions", title: "Functions", subtitle: "Shell functions", alias: "fn", keywords: "actions system", icon: "launcher-command.svg", opens: Some(PageId::Functions), group: "Pages" },
@@ -778,10 +785,27 @@ pub struct WindowEntry {
     pub app_id: String, pub title: String,
     pub minimized: bool, pub activated: bool, pub fullscreen: bool,
 }
+/// One upcoming calendar event for the Calendar page / root search.
+/// Shell owns ICS parsing + Google sync; this is display truth only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalendarEntry {
+    pub id: String,
+    pub title: String,
+    /// e.g. "Today 2:00 PM", "Fri Dec 26 · All day"
+    pub when_label: String,
+    pub source: String,
+    pub location: String,
+    /// Days from today (0 = today); drives Today/Week filters.
+    pub days_from_today: i32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PageData {
     pub clipboard: Vec<ClipEntry>,
     pub windows: Vec<WindowEntry>,
+    pub calendar: Vec<CalendarEntry>,
+    /// (source label, honest status) e.g. ("Google Calendar", "Not connected").
+    pub calendar_sources: Vec<(String, String)>,
 }
 
 /// One rendered row on any page. `id` is the activation contract:
@@ -1072,6 +1096,55 @@ pub fn rows_for(page: PageId, query: &str, filter: &str,
                 return rows;
             }
         }
+        PageId::Calendar => {
+            if filter == "Sources" {
+                // Source management rows are always present and honest:
+                // not-connected never renders as connected.
+                let mut sources = data.calendar_sources.clone();
+                if sources.is_empty() {
+                    sources = vec![
+                        ("Google Calendar".into(), "Not connected".into()),
+                        ("Local ICS".into(), "No .ics files found".into()),
+                    ];
+                }
+                for (name, status) in sources {
+                    let id = if name.starts_with("Google") { "cal:google" } else { "cal:ics" };
+                    let Some(sc) = score(query, &name, &status) else { continue };
+                    let mut row = PageRow::new(id.into(), name.clone(), status.clone(),
+                        "Source", "launcher-calendar.svg");
+                    row.score = sc;
+                    row.detail = vec![
+                        ("Source".into(), name),
+                        ("Status".into(), status),
+                        ("Access".into(), "Read-only".into()),
+                    ];
+                    rows.push(row);
+                }
+                return rows;
+            }
+            for e in &data.calendar {
+                match filter {
+                    "Today" if e.days_from_today != 0 => continue,
+                    "Week" if !(0..7).contains(&e.days_from_today) => continue,
+                    _ => {}
+                }
+                let Some(sc) = score(query, &e.title, &format!("{} {}", e.when_label, e.source))
+                    else { continue };
+                let mut row = PageRow::new(format!("event:{}", e.id), e.title.clone(),
+                    e.when_label.clone(), "Event", "launcher-calendar.svg");
+                row.copy_text = Some(format!("{} · {}", e.title, e.when_label));
+                row.score = sc;
+                row.detail = vec![
+                    ("When".into(), e.when_label.clone()),
+                    ("Source".into(), e.source.clone()),
+                    ("Location".into(),
+                     if e.location.is_empty() { "None".into() } else { e.location.clone() }),
+                ];
+                rows.push(row);
+            }
+            // Agenda order is chronological (shell-sorted); search re-ranks.
+            if query.trim().is_empty() { return rows; }
+        }
         PageId::Extensions => {
             for cmd in COMMANDS {
                 let enabled = store.is_enabled(cmd.id);
@@ -1128,11 +1201,13 @@ pub fn page_actions(page: PageId, row: Option<&PageRow>, store: &PageStore)
                 ("page:snippets", "Snippets"),
                 ("page:quicklinks", "Quicklinks"),
                 ("page:windows", "Switch Windows"),
+                ("page:calendar", "Calendar"),
                 ("page:extensions", "Extensions"),
                 ("page:tools", "Tools"),
                 ("page:functions", "Functions"),
                 ("fn:settings", "Open Settings"),
             ];
+            out.push(Action::simple("clear-usage", "Clear Usage History", None).sep());
             let mut first_sep = true;
             for (id, label) in page_entries {
                 if !store.is_enabled(id) { continue; }
@@ -1208,6 +1283,20 @@ pub fn page_actions(page: PageId, row: Option<&PageRow>, store: &PageStore)
                 }
             }
         }
+        PageId::Calendar => {
+            if let Some(r) = row {
+                if r.id.starts_with("event:") {
+                    out.push(Action::simple("primary", "Copy Event", Some("Enter")));
+                } else if r.id == "cal:google" {
+                    out.push(Action::simple("primary", "Connect Google Calendar", Some("Enter")));
+                } else if r.id == "cal:ics" {
+                    out.push(Action::simple("primary", "Open ICS Folder", Some("Enter")));
+                }
+            }
+            out.push(Action::simple("refresh-calendar", "Refresh", None).sep());
+            out.push(Action::simple("connect-google", "Connect Google Calendar", None));
+            out.push(Action::simple("open-ics-folder", "Open ICS Folder", None));
+        }
         PageId::Extensions | PageId::Tools | PageId::Functions => {
             if let Some(r) = row {
                 if page == PageId::Extensions {
@@ -1234,7 +1323,7 @@ mod tests {
     use super::*;
     #[test]
     fn every_page_has_spec_actions_and_empty_state() {
-        assert_eq!(PAGES.len(), 10);
+        assert_eq!(PAGES.len(), 11);
         for p in PAGES {
             assert!(!p.primary_action.is_empty() && !p.actions.is_empty());
             assert!(!p.empty_title.is_empty());
@@ -1339,6 +1428,10 @@ mod page_model_tests {
             windows: vec![WindowEntry { handle_id: Some("w1".into()),
                 app_id: "ghostty".into(), title: "matcha".into(),
                 minimized: false, activated: true, fullscreen: false }],
+            calendar: vec![CalendarEntry { id: "e1".into(), title: "Dentist".into(),
+                when_label: "Today 2:00 PM".into(), source: "Local ICS".into(),
+                location: String::new(), days_from_today: 0 }],
+            ..Default::default()
         };
         for spec in PAGES {
             let filter = spec.filters.first().copied().unwrap_or("All");
@@ -1374,6 +1467,7 @@ mod page_model_tests {
                 WindowEntry { handle_id: None, app_id: "ardia".into(),
                     title: "docs".into(), minimized: false, activated: false, fullscreen: false },
             ],
+            ..Default::default()
         };
         let rows = rows_for(PageId::Windows, "", "All", &store, &data, today());
         assert_eq!(rows.len(), 3);
@@ -1630,4 +1724,30 @@ mod page_model_tests {
             assert!(app_modk_ids.contains(&id.as_str()), "missing from launcher actions_for: {id}");
         }
     }
+    #[test]
+    fn calendar_page_agenda_sources_and_alias() {
+        let store = PageStore::default();
+        let today = crate::rows::Today { year: 2026, month: 12, day: 24 };
+        let mut data = PageData::default();
+        // No source: Agenda empty, Sources honest not-connected.
+        assert!(rows_for(PageId::Calendar, "", "Agenda", &store, &data, today).is_empty());
+        let src = rows_for(PageId::Calendar, "", "Sources", &store, &data, today);
+        assert_eq!(src.len(), 2);
+        assert!(src[0].subtitle.contains("Not connected"));
+        data.calendar = vec![
+            CalendarEntry { id: "a".into(), title: "Dentist".into(),
+                when_label: "Today 2:00 PM".into(), source: "Local ICS".into(),
+                location: String::new(), days_from_today: 0 },
+            CalendarEntry { id: "b".into(), title: "Flight".into(),
+                when_label: "Sun Dec 27".into(), source: "Google Calendar".into(),
+                location: "ABQ".into(), days_from_today: 3 },
+        ];
+        assert_eq!(rows_for(PageId::Calendar, "", "Agenda", &store, &data, today).len(), 2);
+        assert_eq!(rows_for(PageId::Calendar, "", "Today", &store, &data, today).len(), 1);
+        assert_eq!(rows_for(PageId::Calendar, "flight", "Agenda", &store, &data, today)[0].id, "event:b");
+        // Root alias cal -> Calendar command first.
+        assert_eq!(root_command_rows("cal", &store)[0].id, "page:calendar");
+        assert_eq!(PageId::from_slug("calendar"), Some(PageId::Calendar));
+    }
 }
+

@@ -2,7 +2,7 @@
 //! pipelines in one pass, painter's order: SDF quads -> icon atlas ->
 //! glyphon text. Presents directly to SCTK layer-shell wl_surfaces via
 //! a wgpu swapchain (transparent clear; Umbriel blur shows through the
-//! 0.88 glass), replacing the wl_shm CPU raster + premultiply copy that
+//! 0.76 glass), replacing the wl_shm CPU raster + premultiply copy that
 //! made the nested test lag. Offscreen render is the same code path
 //! with an opaque wallpaper-stand-in clear, for proofs.
 //!

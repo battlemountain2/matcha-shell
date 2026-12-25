@@ -3,7 +3,7 @@
 //! Pure renderer-side view model: no `matcha-tray` dependency. `shell-ui`
 //! adapts `MenuNode` trees and app/window fallback menus into `MenuView`.
 //!
-//! Glass recipe: locked panel glass (`matcha_theme::GLASS_OPACITY` = 0.88;
+//! Glass recipe: locked panel glass (`matcha_theme::GLASS_OPACITY` = 0.76;
 //! `solid = true` renders opaque 1.0 with no blur region).
 //!
 //! Outer margin contract:
@@ -232,7 +232,7 @@ fn measure_panel_width(view: &MenuView, entries: &[MenuEntry], has_icons: bool) 
 fn push_panel_chrome(s: &mut Surface, panel: Rect, solid: bool) {
     // Drop shadow behind panel (never inside blur region). Starts at
     // `panel.y` and extends `MENU_SHADOW_Y` below the bottom edge so the
-    // 0.88 translucent glass never shows a lighter horizontal band at the
+    // 0.76 translucent glass never shows a lighter horizontal band at the
     // top 6px where a shifted shadow would otherwise be absent.
     s.quads.push(Quad::new(
         Rect::new(panel.x, panel.y, panel.w, panel.h + MENU_SHADOW_Y),
@@ -253,7 +253,7 @@ fn push_panel_chrome(s: &mut Surface, panel: Rect, solid: bool) {
         Color::hex(0xffffff, MENU_RIM_ALPHA),
         QuadKind::Solid,
     ));
-    // Translucent glass panel (locked 0.88) or opaque 1.0 when solid.
+    // Translucent glass panel (locked 0.76) or opaque 1.0 when solid.
     s.quads.push(Quad::new(panel, MENU_RADIUS, glass_color(solid), QuadKind::Glass));
     if !solid {
         s.blur_regions.push(panel.inset(1.0));
@@ -600,7 +600,7 @@ fn clamp_line(text: &str, max_w: f32, weight: u16) -> String {
 }
 
 /// Build a click-through macOS-style tray tooltip pill (radius 8, glass
-/// 0.88, 12px text: title 600 + optional body 400, two lines max, width
+/// 0.76, 12px text: title 600 + optional body 400, two lines max, width
 /// clamped to 320px). Emits an EMPTY `input_regions` so pointer events
 /// pass straight through.
 pub fn tooltip_pill(title: &str, body: Option<&str>, solid: bool) -> Surface {

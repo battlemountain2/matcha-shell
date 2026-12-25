@@ -160,13 +160,82 @@ pub struct BarTrayItem {
     pub passive: bool,
 }
 
+/// Matcha-owned system status glyphs (SF-style, hand-authored in
+/// `assets/icons-owned/status-*.svg`). These are shell surfaces, so owned
+/// artwork is correct here; third-party SNI tray icons stay real and are
+/// never redrawn into this set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusGlyph {
+    Wifi,
+    WifiOff,
+    Ethernet,
+    Volume,
+    VolumeLow,
+    VolumeMute,
+    Bluetooth,
+    Focus,
+    Battery(u8), // charge percent 0..=100, bucketed to the nearest master
+    BatteryCharging,
+}
+
+impl StatusGlyph {
+    pub fn icon_name(self) -> &'static str {
+        match self {
+            StatusGlyph::Wifi => "status-wifi.svg",
+            StatusGlyph::WifiOff => "status-wifi-off.svg",
+            StatusGlyph::Ethernet => "status-ethernet.svg",
+            StatusGlyph::Volume => "status-volume.svg",
+            StatusGlyph::VolumeLow => "status-volume-low.svg",
+            StatusGlyph::VolumeMute => "status-volume-mute.svg",
+            StatusGlyph::Bluetooth => "status-bluetooth.svg",
+            StatusGlyph::Focus => "status-focus.svg",
+            StatusGlyph::Battery(pct) => match pct {
+                0..=12 => "status-battery-0.svg",
+                13..=37 => "status-battery-25.svg",
+                38..=62 => "status-battery-50.svg",
+                63..=87 => "status-battery-75.svg",
+                _ => "status-battery-100.svg",
+            },
+            StatusGlyph::BatteryCharging => "status-battery-charging.svg",
+        }
+    }
+    pub fn icon_path(self) -> PathBuf { owned_icon(self.icon_name()) }
+    /// Stable key used for hit-testing / tooltips (`status:wifi`, ...).
+    pub fn key(self) -> &'static str {
+        match self {
+            StatusGlyph::Wifi | StatusGlyph::WifiOff | StatusGlyph::Ethernet => "status:network",
+            StatusGlyph::Volume | StatusGlyph::VolumeLow | StatusGlyph::VolumeMute => "status:volume",
+            StatusGlyph::Bluetooth => "status:bluetooth",
+            StatusGlyph::Focus => "status:focus",
+            StatusGlyph::Battery(_) | StatusGlyph::BatteryCharging => "status:battery",
+        }
+    }
+}
+
+/// One owned status slot. `dimmed` = known-off state (bluetooth off,
+/// wifi disconnected) drawn at passive opacity, never hidden silently
+/// when the hardware exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarStatusItem {
+    pub glyph: StatusGlyph,
+    pub dimmed: bool,
+}
+impl BarStatusItem {
+    pub fn new(glyph: StatusGlyph) -> Self { Self { glyph, dimmed: false } }
+    pub fn dimmed(glyph: StatusGlyph) -> Self { Self { glyph, dimmed: true } }
+}
+
 /// Caller-supplied content for `menu_bar_layout`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BarContent {
     pub app: String,
     pub menus: Vec<String>,
     pub clock: String,
+    /// Real third-party SNI tray items (icons untouched).
     pub tray: Vec<BarTrayItem>,
+    /// Matcha-owned system status cluster, drawn between the tray group
+    /// and Control Center. Empty = no fake status icons.
+    pub status: Vec<BarStatusItem>,
     /// Measured logical widths for `[app, menus..., clock]` from
     /// `TextEngine::measure` when available; `None` (or mismatched len)
     /// falls back to the tuned Geist advance estimate.
@@ -180,6 +249,8 @@ pub enum BarHit {
     Menu(usize),
     Tray(String),
     TrayOverflow,
+    /// Owned status glyph key (`status:wifi` family, see StatusGlyph::key).
+    Status(String),
     ControlCenter,
     Clock,
 }
@@ -224,24 +295,25 @@ fn bar_pill_quad(rect: Rect, hit: &BarHit, state: &BarState) -> Option<Quad> {
     Some(Quad::new(rect, BAR_PILL_RADIUS, Color::hex(0xffffff, alpha), QuadKind::Selection))
 }
 
-/// Fixture tray items used ONLY by the legacy `menu_bar` / `menu_bar_live`
-/// proof wrappers so old proofs stay populated. `menu_bar_layout` itself
-/// emits zero fake status icons when `content.tray` is empty.
-pub fn proof_bar_tray_fixtures() -> Vec<BarTrayItem> {
-    [
-        ("fixture:battery", "status/22/battery-100-symbolic.svg"),
-        ("fixture:audio", "status/22/audio-volume-high-symbolic.svg"),
-        ("fixture:network", "status/22/network-wireless-connected-100-symbolic.svg"),
+/// Proof status cluster used ONLY by the legacy `menu_bar` /
+/// `menu_bar_live` proof wrappers. Owned SF-style glyphs, not Breeze
+/// symbolic fixtures: Brayan could not tell the menu bar had been
+/// updated because proofs (and the legacy wrapper) still drew Breeze
+/// battery/audio/network. Live shell-ui feeds real probe state into
+/// `BarContent.status` and real SNI items into `BarContent.tray`.
+pub fn proof_bar_status_fixtures() -> Vec<BarStatusItem> {
+    vec![
+        BarStatusItem::new(StatusGlyph::Focus),
+        BarStatusItem::new(StatusGlyph::Bluetooth),
+        BarStatusItem::new(StatusGlyph::Battery(82)),
+        BarStatusItem::new(StatusGlyph::Wifi),
+        BarStatusItem::new(StatusGlyph::Volume),
     ]
-    .into_iter()
-    .map(|(key, rel)| BarTrayItem {
-        key: key.to_string(),
-        icon: BarIcon::Themed { path: breeze_icon(rel), symbolic: true },
-        attention: false,
-        passive: false,
-    })
-    .collect()
 }
+
+/// Back-compat name: no longer Breeze tray fixtures. Returns no tray
+/// items; status glyphs live in `proof_bar_status_fixtures`.
+pub fn proof_bar_tray_fixtures() -> Vec<BarTrayItem> { Vec::new() }
 
 /// Menu bar layout (iOS/macOS Tahoe polish, Brayan 2026-12-24 locks).
 ///
@@ -381,11 +453,16 @@ pub fn menu_bar_layout(
     let avail = tray_right - min_cluster_x;
     let icon_y = (BAR_H - BAR_ICON_SIZE) * 0.5; // 7.0: exact vertical center in 32px
 
-    // Each slot in the tray group takes 28px pitch; the leftmost slot only
-    // consumes 18px icon width, plus CC (18px) + (10px pitch gap + 6px extra).
-    // Total width for N slots + CC = 24 + N * 28.
-    let width_slots = if avail >= 24.0 + BAR_TRAY_PITCH {
-        ((avail - 24.0) / BAR_TRAY_PITCH).floor().max(0.0) as usize
+    // Right cluster, left to right: [SNI tray + overflow] [owned status]
+    // [Control Center] clock. Status + CC are reserved first (they are
+    // shell truth, never overflowed away); tray slots get what remains.
+    // Each slot takes 28px pitch; the leftmost slot only consumes 18px.
+    let status_n = content.status.len();
+    let reserved = (status_n + 1) as f32 * BAR_TRAY_PITCH; // status slots + CC
+    let tray_avail = avail - reserved;
+    let width_slots = if tray_avail >= BAR_TRAY_PITCH {
+        ((tray_avail - (BAR_TRAY_PITCH - BAR_ICON_SIZE)) / BAR_TRAY_PITCH)
+            .floor().max(0.0) as usize
     } else {
         0
     };
@@ -398,19 +475,22 @@ pub fn menu_bar_layout(
         (content.tray.len(), false)
     };
 
-    let cc_x = if visible_count > 0 || has_overflow {
-        let slots = visible_count + usize::from(has_overflow);
-        let group_left = tray_right - (slots as f32 * BAR_TRAY_PITCH - (BAR_TRAY_PITCH - BAR_ICON_SIZE));
-        group_left - (BAR_TRAY_PITCH - BAR_ICON_SIZE + BAR_CC_TRAY_GAP) - BAR_ICON_SIZE
+    // Control Center anchors the right end of the cluster, 14px left of
+    // the clock (macOS order); status glyphs sit left of it, tray left
+    // of those. Extra BAR_CC_TRAY_GAP separates tray from status/CC.
+    let cc_x = tray_right - BAR_ICON_SIZE;
+    let status_right = cc_x - (BAR_TRAY_PITCH - BAR_ICON_SIZE);
+    let tray_group_right = if status_n > 0 {
+        status_right - status_n as f32 * BAR_TRAY_PITCH - BAR_CC_TRAY_GAP
     } else {
-        tray_right - BAR_ICON_SIZE
+        status_right - BAR_CC_TRAY_GAP
     };
 
     // Place tray icons right-to-left so the rightmost item stays anchored
     // at `BAR_CLOCK_TRAY_GAP` left of the clock regardless of overflow.
     // Push tray icons first, then overflow, then Control Center so legacy
     // callers/tests keep tray icons at `icons[..visible_count]` and CC last.
-    let mut rx = tray_right - BAR_ICON_SIZE;
+    let mut rx = tray_group_right - BAR_ICON_SIZE;
     let mut slot_hits: Vec<(Rect, BarHit)> = Vec::new();
     for item in content.tray.iter().take(visible_count).rev() {
         let hit = BarHit::Tray(item.key.clone());
@@ -460,6 +540,33 @@ pub fn menu_bar_layout(
         );
     }
 
+    // Owned status glyphs, right-to-left from just left of CC so the
+    // cluster stays anchored to the clock. Tinted primary like SF
+    // Symbols; dimmed = known-off.
+    let mut sx = status_right - BAR_ICON_SIZE;
+    let mut status_hits: Vec<(Rect, BarHit)> = Vec::new();
+    for item in content.status.iter().rev() {
+        let hit = BarHit::Status(item.glyph.key().to_string());
+        let pill = Rect::new(sx - 4.0, BAR_PILL_Y, BAR_ICON_SIZE + 8.0, BAR_PILL_H);
+        if let Some(q) = bar_pill_quad(pill, &hit, state) {
+            s.quads.push(q);
+        }
+        s.input_regions.push(pill);
+        status_hits.push((pill, hit));
+        let mut icon = IconItem::new(
+            Rect::new(sx, icon_y, BAR_ICON_SIZE, BAR_ICON_SIZE),
+            item.glyph.icon_path(),
+        )
+        .tinted(primary())
+        .headroom(1.4);
+        if item.dimmed {
+            icon = icon.opacity(BAR_PASSIVE_OPACITY);
+        }
+        s.icons.push(icon);
+        sx -= BAR_TRAY_PITCH;
+    }
+    status_hits.reverse();
+
     // Control Center (Matcha-owned icon, untouched tint).
     let cc_pill = Rect::new(cc_x - 4.0, BAR_PILL_Y, BAR_ICON_SIZE + 8.0, BAR_PILL_H);
     let cc_hit = BarHit::ControlCenter;
@@ -479,9 +586,14 @@ pub fn menu_bar_layout(
         );
     }
 
-    // Order right-side hits left-to-right (ControlCenter, Overflow, Tray..., Clock).
+    // Order right-side hits left-to-right (Overflow, Tray..., Status...,
+    // ControlCenter, Clock). CC was pushed above; move it after status.
     slot_hits.reverse();
+    let cc_hit_entry = hits.iter().position(|(_, h)| *h == BarHit::ControlCenter)
+        .map(|i| hits.remove(i));
     hits.extend(slot_hits);
+    hits.extend(status_hits);
+    if let Some(e) = cc_hit_entry { hits.push(e); }
 
     // Clock pill + text + hit.
     if let Some(q) = bar_pill_quad(clock_pill, &BarHit::Clock, state) {
@@ -505,7 +617,8 @@ pub fn menu_bar_live(width: f32, tinted: bool, solid: bool, app: &str, clock: &s
         app: app.to_string(),
         menus: vec!["Window".to_string()],
         clock: clock.to_string(),
-        tray: proof_bar_tray_fixtures(),
+        tray: Vec::new(),
+        status: proof_bar_status_fixtures(),
         label_widths: None,
     };
     let (s, _) = menu_bar_layout(width, BarGlass::from_flags(tinted, solid), &content, &BarState::default());
@@ -845,13 +958,32 @@ pub fn proof_favorites() -> Vec<(String, PathBuf)> {
 pub struct CpuWidget { pub percent: u8 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct CalendarWidget { pub date_label: String, pub events: Vec<(String, String)> }
+pub struct CalendarWidget {
+    pub date_label: String,
+    pub events: Vec<(String, String)>,
+    /// Honest empty-state line when `events` is empty: distinguishes
+    /// "No calendar source" from "No events today" from a sync error.
+    pub empty_label: String,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct WeatherWidget { pub temp: String, pub city: String, pub condition: String, pub high_low: String }
+pub struct WeatherWidget {
+    pub temp: String,
+    pub city: String,
+    pub condition: String,
+    pub high_low: String,
+    /// Freshness line, e.g. "Updated 12m ago" / "Stale · offline".
+    /// Empty only in proof fixtures.
+    pub stale_label: String,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct MediaWidget { pub artist: String, pub title: String }
+pub struct MediaWidget {
+    pub artist: String,
+    pub title: String,
+    /// False = honest Not Playing card (no MPRIS player / paused-empty).
+    pub playing: bool,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WidgetSnapshot {
@@ -878,16 +1010,19 @@ impl WidgetSnapshot {
             calendar: Some(CalendarWidget {
                 date_label: "24 Dec".into(),
                 events: vec![("Christmas Eve".into(), "All day".into())],
+                empty_label: String::new(),
             }),
             weather: Some(WeatherWidget {
                 temp: "16°".into(),
                 city: "Albuquerque".into(),
                 condition: "Clear".into(),
                 high_low: "H:38° L:13°".into(),
+                stale_label: String::new(),
             }),
             media: Some(MediaWidget {
                 artist: "reziee".into(),
                 title: "This Open-Sour…".into(),
+                playing: true,
             }),
         }
     }
@@ -1082,7 +1217,10 @@ pub fn launcher_live_with_prompt(
         if let Some(ws) = widgets {
             let n = ws.card_count();
             let (ch, gap) = (lay.widgets_h, 12.0f32);
-            let cw = (LAUNCHER_W - 24.0 - gap * (n.saturating_sub(1)) as f32) / n.max(1) as f32;
+            // Cap card width so 1-2 live cards keep the 4-card rhythm
+            // instead of stretching sparse across the whole panel.
+            let cw = ((LAUNCHER_W - 24.0 - gap * (n.saturating_sub(1)) as f32) / n.max(1) as f32)
+                .min(205.0);
             let y = lay.widgets_y;
             let mut slot = 0usize;
             let mut next_x = |s: &mut Surface| {
@@ -1112,16 +1250,17 @@ pub fn launcher_live_with_prompt(
                                            &cal.date_label, 13.0, secondary()));
                 if cal.events.is_empty() {
                     s.texts.push(TextItem::new(x + 14.0, y + 38.0, cw - 28.0,
-                                               "No calendar source", 12.5, secondary().with_alpha(0.85)));
+                                               if cal.empty_label.is_empty() { "No calendar source" } else { &cal.empty_label },
+                                               12.5, secondary().with_alpha(0.85)));
                 } else {
                     for (r, (title, when)) in cal.events.iter().take(2).enumerate() {
                         let ry = y + 32.0 + r as f32 * 21.0;
                         let mark = if r == 0 { "widget-cal-ring.svg" } else { "widget-cal-check.svg" };
                         s.icons.push(IconItem::new(Rect::new(x + 14.0, ry + 1.0, 14.0, 14.0),
                                                    owned_icon(mark)).headroom(2.0));
-                        s.texts.push(TextItem::new(x + 34.0, ry, (cw - 102.0).max(40.0),
+                        s.texts.push(TextItem::new(x + 34.0, ry, (cw - 118.0).max(36.0),
                                                    title, 13.0, primary()).weight(500));
-                        s.texts.push(TextItem::new(x + cw - 64.0, ry + 1.0, 50.0,
+                        s.texts.push(TextItem::new(x + cw - 92.0, ry + 1.0, 78.0,
                                                    when, 12.0, secondary()).right());
                     }
                 }
@@ -1129,20 +1268,32 @@ pub fn launcher_live_with_prompt(
             if let Some(wx) = &ws.weather {
                 let x = next_x(&mut s);
                 s.texts.push(TextItem::new(x + 14.0, y + 10.0, 90.0, &wx.temp, 26.0, primary()).weight(600));
-                s.texts.push(TextItem::new(x + 14.0, y + 48.0, 110.0, &wx.city, 13.0, primary()).weight(500));
+                s.texts.push(TextItem::new(x + 14.0, y + 44.0, 110.0, &wx.city, 13.0, primary()).weight(500));
                 s.icons.push(IconItem::new(Rect::new(x + cw - 32.0, y + 10.0, 18.0, 18.0),
                                            owned_icon("widget-moon.svg")).headroom(2.0));
                 s.texts.push(TextItem::new(x + cw - 86.0, y + 32.0, 68.0, &wx.condition, 13.0, primary()).weight(500).right());
                 s.texts.push(TextItem::new(x + cw - 98.0, y + 50.0, 80.0, &wx.high_low, 12.0, secondary()).right());
+                if !wx.stale_label.is_empty() {
+                    s.texts.push(TextItem::new(x + 14.0, y + 60.0, (cw - 118.0).max(60.0), &wx.stale_label,
+                                               10.5, secondary().with_alpha(0.8)));
+                }
             }
             if let Some(media) = &ws.media {
                 let x = next_x(&mut s);
-                s.icons.push(IconItem::new(Rect::new(x + 14.0, y + 12.0, 20.0, 20.0),
-                                           owned_icon("widget-play.svg")).headroom(2.0));
-                s.texts.push(TextItem::new(x + 14.0, y + 36.0, 108.0, &media.artist, 12.0, secondary()).weight(500));
-                s.texts.push(TextItem::new(x + 14.0, y + 52.0, 104.0, &media.title, 13.0, primary()).weight(500));
-                s.icons.push(IconItem::new(Rect::new(x + cw - 68.0, y + 12.0, 56.0, 56.0),
-                                           owned_icon("widget-media.svg")).headroom(2.0));
+                if media.playing {
+                    s.icons.push(IconItem::new(Rect::new(x + 14.0, y + 12.0, 20.0, 20.0),
+                                               owned_icon("widget-play.svg")).headroom(2.0));
+                    s.texts.push(TextItem::new(x + 14.0, y + 36.0, (cw - 96.0).max(60.0), &media.artist, 12.0, secondary()).weight(500));
+                    s.texts.push(TextItem::new(x + 14.0, y + 52.0, (cw - 96.0).max(60.0), &media.title, 13.0, primary()).weight(500));
+                    s.icons.push(IconItem::new(Rect::new(x + cw - 68.0, y + 12.0, 56.0, 56.0),
+                                               owned_icon("widget-media.svg")).headroom(2.0));
+                } else {
+                    // Honest empty state: no MPRIS player, no fake track.
+                    s.texts.push(TextItem::new(x + 14.0, y + 14.0, cw - 28.0, "Not Playing",
+                                               15.0, primary()).weight(600));
+                    s.texts.push(TextItem::new(x + 14.0, y + 40.0, cw - 28.0,
+                                               "No media player", 12.5, secondary()));
+                }
             }
         }
     }
@@ -1207,7 +1358,9 @@ pub fn launcher_live_with_prompt(
         }
         y += lay.row_pitch; idx += 1;
     }
-    if let Some(row) = rows.get(selected.saturating_sub(lay.fav_shown)) {
+    // Detail card only when the claimed row is the first result row;
+    // a low-ranked translate miss must not float a card over row 0.
+    if let Some(row) = rows.first().filter(|_| selected == lay.fav_shown) {
         if row.action == "matcha-extra-row" {
             let card = Rect::new(556.0, 118.0, 300.0, 128.0);
             let half = card.w / 2.0;
@@ -1221,7 +1374,13 @@ pub fn launcher_live_with_prompt(
                                        &row.title, ans_size, primary()).weight(600).center());
             s.texts.push(TextItem::new(card.x + half - 10.0, card.y + 62.0, 20.0, "\u{2192}", 15.0,
                                        secondary().with_alpha(0.84)).center());
-            for (lx, label) in [(card.x, "Expression"), (card.x + half, "Result")] {
+            let (left_label, right_label) = match row.kind.as_str() {
+                "Translate" => ("Phrase", "Translation"),
+                "Unit" => ("Convert", "Result"),
+                "Date" => ("Until", "Days"),
+                _ => ("Expression", "Result"),
+            };
+            for (lx, label) in [(card.x, left_label), (card.x + half, right_label)] {
                 let pill = Rect::new(lx + half / 2.0 - 44.0, card.y + 96.0, 88.0, 22.0);
                 s.texts.push(TextItem::new(pill.x, pill.y + 4.5, pill.w, label, 11.0, secondary().with_alpha(0.85)).weight(500).center());
             }
@@ -1383,9 +1542,12 @@ mod tests {
         assert!(s.texts.iter().all(|t| t.size == BAR_TEXT_SIZE && t.y == BAR_TEXT_Y), "one size, one baseline");
         assert!(s.texts.iter().filter(|t| t.text != "Files").all(|t| t.weight == 500));
         assert!(s.texts.iter().any(|t| t.text.contains("PM") && !t.mono), "Geist clock");
-        assert_eq!(s.icons.len(), 4, "3 fixture breeze tray + owned control center");
-        assert!(s.icons[..3].iter().all(|i| i.tint.is_some()), "symbolic tray tinted");
-        assert!(s.icons[3].tint.is_none(), "owned icon untouched");
+        assert_eq!(s.icons.len(), 6, "5 owned status glyphs + owned control center");
+        assert!(s.icons[..5].iter().all(|i| i.tint.is_some()), "status glyphs tinted primary");
+        assert!(s.icons[..5].iter().all(|i| i.path.to_string_lossy().contains("status-")),
+                "owned status masters, never Breeze symbolic fixtures");
+        assert!(s.icons[5].tint.is_none(), "owned CC icon untouched");
+        assert!(s.icons[5].path.ends_with("control-center.svg"));
     }
     #[test]
     fn tinted_bar_glass_is_058() {
@@ -1420,6 +1582,7 @@ mod tests {
             menus: vec!["Window".into()],
             clock: "Thu Dec 24  10:12 PM".into(),
             tray: mk_tray(4),
+            status: proof_bar_status_fixtures(),
             label_widths: Some(vec![34.0, 50.0, 140.0]),
         };
         let state = BarState {
@@ -1470,6 +1633,7 @@ mod tests {
             menus: vec!["Window".into()],
             clock: "10:12 PM".into(),
             tray: vec![],
+            status: vec![],
             label_widths: None,
         };
         let (s, hits) = menu_bar_layout(1280.0, BarGlass::Tinted, &content, &BarState::default());
@@ -1490,6 +1654,7 @@ mod tests {
                     menus: vec!["Window".into()],
                     clock: "Thu Dec 24  10:12 PM".into(),
                     tray: mk_tray(count),
+                    status: vec![],
                     label_widths: None,
                 };
                 let (s, hits) = menu_bar_layout(width, BarGlass::Scrim, &content, &BarState::default());
@@ -1514,6 +1679,7 @@ mod tests {
             menus: vec!["Window".into()],
             clock: "10:12 PM".into(),
             tray: mk_tray(6),
+            status: vec![],
             label_widths: None,
         };
         let (_, hits) = menu_bar_layout(340.0, BarGlass::Scrim, &narrow, &BarState::default());
@@ -1615,5 +1781,31 @@ mod tests {
         let arc_high = s_high.quads.iter().find(|q| q.kind == QuadKind::RingArc).unwrap();
         assert!((arc_low.progress - 0.15).abs() < 1e-4);
         assert!((arc_high.progress - 0.85).abs() < 1e-4);
+    }
+    #[test]
+    fn status_cluster_order_and_battery_buckets() {
+        assert_eq!(StatusGlyph::Battery(0).icon_name(), "status-battery-0.svg");
+        assert_eq!(StatusGlyph::Battery(82).icon_name(), "status-battery-75.svg");
+        assert_eq!(StatusGlyph::Battery(100).icon_name(), "status-battery-100.svg");
+        let content = BarContent {
+            app: "Files".into(), menus: vec!["Window".into()],
+            clock: "Thu Dec 24  10:12 PM".into(),
+            tray: mk_tray(2), status: proof_bar_status_fixtures(),
+            label_widths: None,
+        };
+        let (s, hits) = menu_bar_layout(1920.0, BarGlass::Scrim, &content, &BarState::default());
+        for w in hits.windows(2) {
+            assert!(w[0].0.right() <= w[1].0.x + 1e-4, "overlap {:?} {:?}", w[0], w[1]);
+        }
+        let kinds: Vec<String> = hits.iter().map(|(_, h)| format!("{h:?}")).collect();
+        let pos = |needle: &str| kinds.iter().position(|k| k.contains(needle)).unwrap();
+        assert!(pos("Tray(") < pos("Status"), "tray left of status: {kinds:?}");
+        assert!(pos("Status") < pos("ControlCenter"), "status left of CC");
+        assert!(pos("ControlCenter") < pos("Clock"), "CC left of clock");
+        // Every status master exists on disk (no missing-icon fallback).
+        for item in proof_bar_status_fixtures() {
+            assert!(item.glyph.icon_path().exists(), "{}", item.glyph.icon_name());
+        }
+        assert_eq!(s.icons.len(), 2 + 5 + 1);
     }
 }

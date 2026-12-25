@@ -1,0 +1,76 @@
+Read-only review of the Matcha Shell plan against the current tree. Note: no files were modified.
+
+### Brayan Feedback Mapped to Current Code
+
+- **Menu bar icons not updated:** [scene.rs](file:///home/hatch/workspace/matcha-design-overhaul/shell-renderer/src/scene.rs#L223-L234) only emits Breeze SVGs via `proof_bar_tray_fixtures()` in the legacy `menu_bar()` / `menu_bar_live()` wrappers. Live `menu_bar_layout()` renders only what `shell-ui` feeds via [menubar.rs](file:///home/hatch/workspace/matcha-design-overhaul/shell-ui/src/menubar.rs#L368-L418) (`adapt_bar_tray`), which falls back to Breeze/hicolor themed icons, raw SNI pixmaps, or `launcher-fallback.svg`. `assets/icons-owned/` has `cc-*.svg` and `control-center.svg`, not status-bar glyphs for battery, volume, or network.
+- **Launcher actual apps + usage tracking + inline calculator:**
+  - When `query.is_empty()`, [build_root_entries](file:///home/hatch/workspace/matcha-design-overhaul/shell-ui/src/main.rs#L808-L839) returns only up to 3 favorites + 7 `root_command_rows` (`page:*` commands first), with zero non-favorite installed apps.
+  - [Frecency](file:///home/hatch/workspace/matcha-design-overhaul/launcher/src/lib.rs#L238-L268) already exists in `matcha-launcher` (count capped at 20, recency decay 30/20/10/0, total cap 90), but `shell-ui` never stores, records, or ranks with it, and [launch_app](file:///home/hatch/workspace/matcha-design-overhaul/shell-ui/src/main.rs#L2326-L2335) does not record launches.
+  - Inline calculator already claims root queries via [extra_launcher_row](file:///home/hatch/workspace/matcha-design-overhaul/shell-ui/src/panels.rs#L58-L67) and [rows.rs](file:///home/hatch/workspace/matcha-design-overhaul/launcher-extras/src/rows.rs#L48-L58), with a few concrete bugs detailed below.
+- **Widgets actually work:** [main.rs](file:///home/hatch/workspace/matcha-design-overhaul/shell-ui/src/main.rs#L1005-L1013) only populates `cpu` (from `/proc/stat`) and `calendar` (`date_label` only, `events: Vec::new()`), leaving `weather` and `media` hardcoded to `None`.
+- **Calendar page in launcher:** [PageId](file:///home/hatch/workspace/matcha-design-overhaul/launcher-extras/src/pages.rs#L11-L22) has no `Calendar` variant yet. [calendar.rs](file:///home/hatch/workspace/matcha-design-overhaul/surfaces-core/src/calendar.rs#L1-L254) already provides a pure, read-only month-grid and `Event` model (`set_events` wholesale).
+- **Opacity a little through:** [tokens.rs](file:///home/hatch/workspace/matcha-design-overhaul/crates/matcha-theme/src/tokens.rs#L8-L26) currently sets `GLASS_OPACITY = 0.76` (panel glass in [glass_color](file:///home/hatch/workspace/matcha-design-overhaul/shell-renderer/src/lib.rs#L223-L226)), `BAR_SCRIM_ALPHA = 0.32` (with +0.03 top stepped wash in [scene.rs](file:///home/hatch/workspace/matcha-design-overhaul/shell-renderer/src/scene.rs#L276-L285)), `PANEL_CARD_ALPHA = 0.05`. (Stale doc comment in [menubar.rs](file:///home/hatch/workspace/matcha-design-overhaul/shell-ui/src/menubar.rs#L116) still says `0.40`.)
+
+---
+
+### Recommendations and Risks
+
+#### 1. Owned SF-Style Status Glyphs vs Real SNI Tray
+- **Recommendation:** Keep a strict two-cluster contract on the right side of the bar:
+  1. **Matcha-owned system cluster** (control center, plus optional battery/volume/network/focus indicators backed by real probes in `surfaces-core` or daemon snapshots) using new uniform-stroke owned SVGs tinted `primary()`.
+  2. **Third-party SNI tray cluster** via existing `adapt_bar_tray` and `BarIcon::Themed` / `BarIcon::Pixmap`, keeping real app pixmaps untouched so user apps stay recognizable.
+  - Seed missing `assets/icons-owned/status-*.svg` glyphs cleanly and remove reliance on Breeze fixtures for anything outside proof wrappers.
+- **Risks:**
+  - Replacing real SNI app icons with generic owned glyphs breaks app recognition and hides dynamic state encoded in app pixmaps (badges, mute/VPN overlays, animated spinners).
+  - Conversely, showing only SNI icons leaves battery/volume/network missing whenever no tray applet runs (or when `tray_unavailable` is set in [drain_tray](file:///home/hatch/workspace/matcha-design-overhaul/shell-ui/src/main.rs#L1546-L1550)).
+  - Duplication risk: if `nm-applet`/`blueman`/`pasystray` and owned indicators both appear, the bar doubles up. Gate owned indicators on config or deduplicate by known SNI item IDs.
+  - `BAR_MAX_TRAY_SLOTS = 8` in [scene.rs](file:///home/hatch/workspace/matcha-design-overhaul/shell-renderer/src/scene.rs#L30) gets tight if you add 3 to 4 owned indicators to the same slot budget; keep owned indicators outside `tray` overflow or raise/document the split budget.
+
+#### 2. Frecency Persistence Privacy
+- **Recommendation:**
+  - Reuse [Frecency](file:///home/hatch/workspace/matcha-design-overhaul/launcher/src/lib.rs#L238-L268) in `shell-ui` to rank root apps (and show top recent/frequent apps alongside favorites when `query.is_empty()`), recording launches in [launch_app](file:///home/hatch/workspace/matcha-design-overhaul/shell-ui/src/main.rs#L2326-L2335).
+  - Store frecency in a **separate** state file under `$XDG_STATE_HOME/matcha/frecency.txt` (or `.local/state/matcha/`), NOT inside `~/.config/matcha/launcher-pages.txt`. That keeps config hand-editable/syncable without leaking usage habits.
+  - Write atomically with `0600` file permissions and `0700` dir permissions. Current [save_store_to](file:///home/hatch/workspace/matcha-design-overhaul/shell-ui/src/main.rs#L2935-L2958) uses `std::fs::write` with default umask and fixed `.tmp` suffix.
+  - Track only stable opaque app/command IDs (never clipboard text, snippet bodies, quicklink query args, or calc expressions). Add a toggle to disable tracking and a `Clear Usage History` action with confirmation.
+- **Risks:**
+  - Launch frequency and `last_used` timestamps expose sensitive behavioral data (medical/finance/auth tools, work hours) if synced in dotfiles or left world-readable.
+  - Mixing frecency into `launcher-pages.txt` risks triggering [load_store_from](file:///home/hatch/workspace/matcha-design-overhaul/shell-ui/src/main.rs#L2902-L2930)'s read-only lockout on schema mismatches, which would freeze snippets, quicklinks, and favorites.
+  - Stale IDs for uninstalled apps accumulate indefinitely unless pruned or capped (e.g., max 200 entries, drop entries older than 90 days or missing from installed apps).
+
+#### 3. Inline Calculator Row
+- **Recommendation:**
+  - Fix the detail card in [scene.rs](file:///home/hatch/workspace/matcha-design-overhaul/shell-renderer/src/scene.rs#L1209-L1229): right now it only aligns cleanly when `matcha-extra-row` is row 0, and it hardcodes `"Expression"` / `"Result"` labels even for `Translate`, `Unit`, and `Date` rows. Derive labels from the row kind and anchor or hide the side card when the row is not in the top slot (e.g., `TranslateMiss` ranked below apps).
+  - Gate `s.calc.record(...)` in [main.rs](file:///home/hatch/workspace/matcha-design-overhaul/shell-ui/src/main.rs#L2478-L2489) on `outcome.delivered_to_clipboard()` so failed copies do not pollute history.
+  - Fix [eval_math](file:///home/hatch/workspace/matcha-design-overhaul/launcher-extras/src/rows.rs#L261-L273) spacing edge cases (`15%of 80`), and keep `TIER_CALC_CLAIM` strictly behind explicit operator/unit/date checks so app names never get shadowed.
+- **Risks:**
+  - Because [scene.rs](file:///home/hatch/workspace/matcha-design-overhaul/shell-renderer/src/scene.rs#L1171) narrows `rw` to `520.0` only for `matcha-extra-row`, a non-top extra row creates a visual notch next to full-width app rows while its card floats over row 0.
+  - Using `chars().count()` width estimates inside the calc card can clip long results or decimal expansions; measure with `TextEngine` or dynamically shrink/truncate.
+  - Keep unit/math parsing strictly offline and non-evaluating (no shell/script eval, no live FX network fetches disguised as offline conversion).
+
+#### 4. Live Widgets Honest States (CPU / Calendar / Weather / Media)
+- **Recommendation:**
+  - **Fix layout sync first:** [root_layout_info](file:///home/hatch/workspace/matcha-design-overhaul/shell-ui/src/main.rs#L3291-L3297) hardcodes `has_widgets = true`, while [launcher_live_with_prompt](file:///home/hatch/workspace/matcha-design-overhaul/shell-renderer/src/scene.rs#L1078) computes `has_widgets` dynamically from `widgets.any()`. Compute `WidgetSnapshot` once and share it so hit-testing and rendering can never diverge.
+  - **CPU:** [CpuSampler](file:///home/hatch/workspace/matcha-design-overhaul/shell-ui/src/main.rs#L546-L586) returns `None` on its very first call (`prev_total == 0`). Prime `prev_total` once at startup so opening the launcher does not flash without a CPU card for the first second, or render an explicit `--%` sampling state.
+  - **Calendar:** Show `"No calendar source"` (already rendered at [scene.rs](file:///home/hatch/workspace/matcha-design-overhaul/shell-renderer/src/scene.rs#L1114-L1115)) when unconfigured, `"No events today"` when a source is configured and empty, and stale timestamp / `"Sync failed"` when refresh errors out. Do not conflate empty with disconnected.
+  - **Weather:** Keep hidden (`None`) until an explicit opt-in provider and city/coords are configured. Never silently geo-IP or fall back to proof fixture values (`Albuquerque`, `16°`). Show last-updated age when cached offline.
+  - **Media:** Wire MPRIS2 over `zbus` (already a dep in [tray/Cargo.toml](file:///home/hatch/workspace/matcha-design-overhaul/tray/Cargo.toml#L9)) in the daemon or a dedicated worker, emitting `None` (hidden) or `"Not playing"` when no active player exists. Also note [panels.rs](file:///home/hatch/workspace/matcha-design-overhaul/shell-ui/src/panels.rs#L156) currently hardcodes `"Not Playing"` in Control Center; share the same media snapshot across both surfaces.
+  - **Card width:** When only 1 to 2 cards are present, `cw` stretches across the full `856px` panel. Cap max card width or keep a fixed 2 to 4 column rhythm so 2 live cards do not look sparse.
+- **Risks:**
+  - Network/D-Bus calls on the Wayland UI thread would stall frame presentation and input; run weather/ICS/MPRIS asynchronously and push immutable snapshots.
+  - Showing silent zeros (`0%` CPU, `0` events, stale weather) misleads the user into thinking real data was fetched.
+
+#### 5. Calendar Page: ICS + Google OAuth Read-Only
+- **Recommendation:**
+  - Add `PageId::Calendar` in [pages.rs](file:///home/hatch/workspace/matcha-design-overhaul/launcher-extras/src/pages.rs#L11-L22) backed by the existing read-only [CalendarPanel](file:///home/hatch/workspace/matcha-design-overhaul/surfaces-core/src/calendar.rs#L74-L112) model. Ship **Phase 1: local `.ics` file(s) and opt-in HTTPS ICS URLs** first (zero OAuth, zero client secret management, works offline with cached copy).
+  - Gate **Phase 2: Google Calendar OAuth read-only** behind an explicit sign-in action using `https://www.googleapis.com/auth/calendar.readonly` only, OAuth 2.0 Authorization Code + PKCE on a loopback redirect (`127.0.0.1:<ephemeral>`), strict CSRF `state` check, and short timeout.
+  - Store refresh/access tokens in the OS keyring (`org.freedesktop.secrets` via `zbus`) rather than plaintext config, and keep fetch/parsing in the daemon (note `surfaces-core` is intentionally std-only per [surfaces-core/Cargo.toml](file:///home/hatch/workspace/matcha-design-overhaul/surfaces-core/Cargo.toml#L8-L11), and `shell-ui` currently has no HTTP/TLS dependency).
+  - Provide explicit states on the page: not connected, syncing, synced (`last updated`), offline/cached, auth expired (re-auth prompt), and one-click disconnect that revokes and deletes tokens.
+- **Risks:**
+  - **OAuth lifecycle and app verification:** Google desktop OAuth requires registering a project/client ID, handling consent-screen testing-mode 7-day refresh-token expiry, or completing verification for public distribution.
+  - **Credential exposure:** Putting tokens in `launcher-pages.txt` or default-umask files leaks read access to the user's entire calendar. Avoid logging URLs (private ICS URLs contain secret tokens in the path), query params, or OAuth errors containing tokens.
+  - **ICS parsing complexity and abuse:** Unbounded `RRULE` expansion, timezone (`TZID` / `VTIMEZONE` / DST) bugs, and oversized remote feeds can hang or OOM the parser. Cap payload size, HTTP timeout, redirects, and recurrence expansion horizon (e.g., visible month +/- 1).
+  - **Scope creep:** Avoid adding write/edit APIs or embedding a webview in the launcher; open the system browser for OAuth and keep the launcher strictly read-only.
+
+#### Opacity Note
+- Brayan asked for "opacity a little through." With `GLASS_OPACITY = 0.76` and `BAR_SCRIM_ALPHA = 0.32` already calibrated, prefer nudging only `GLASS_OPACITY` in [tokens.rs](file:///home/hatch/workspace/matcha-design-overhaul/crates/matcha-theme/src/tokens.rs#L8) slightly (for example, test `0.70` to `0.72` on real blurred Umbriel frames before changing further) rather than lowering `PANEL_CARD_ALPHA` or `BAR_SCRIM_ALPHA`.
+- **Risk:** Dropping panel glass much below `0.68` over bright wallpapers washes out secondary text (`#B8B4AC`), and raising card/selection alphas compensates by creating milky stacking. Keep `solid_background` (`1.0`) unchanged as the contrast fallback.

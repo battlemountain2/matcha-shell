@@ -22,12 +22,21 @@ No GitHub remote yet: private repo creation waits on Brayan sign-in (passkey/1Pa
 - `files-hermes/` Hermes-as-Files reskin layer (GTK CSS, tokens, pin/move model, patch plan)
 - `settings/` config schema/TOML, control registry, search landing
 - `docs/ROADMAP.md` phases P0-P6, wiring diagram, matcha test sequence
+- `docs/CALENDAR.md` launcher Calendar page: local ICS import, Google
+  sign-in options (ICS export / private ICS URL / OAuth PKCE read-only);
+  Google is an honest not-connected stub until Brayan picks a route
+- Launcher live data (`shell-ui/src/live_data.rs`): usage frecency
+  (ids+counts, 0600, `$XDG_STATE_HOME/matcha/usage.txt`, clearable in
+  root Mod+K), weather via Open-Meteo cache with stale label
+  (`MATCHA_WEATHER=off` disables), media via `playerctl`/MPRIS or
+  honest Not Playing, owned SF-style status cluster in the menu bar
+  (real SNI tray icons stay real; covered applets deduped)
 - `docs/CONTROLS.md` real brightness/volume/Wi-Fi/Bluetooth/Focus/dark/
   keyboard/LocalSend via brightnessctl/pactl/nmcli/rfkill/bluetoothctl/
   gsettings; dry-run unless `MATCHA_CONTROLS=live` (matcha autostart)
 
 ## Locked decisions
-- Frosted glass fixed opacity 0.88 + Solid toggle, blur 52 owned by Umbriel, dock magnification cap 1.4
+- Frosted glass fixed opacity 0.76 (Raycast calibration 2026-12-24, was 0.88) + Solid toggle, blur 52 owned by Umbriel, dock magnification cap 1.4
 - Mod+K (not Ctrl+K), subtle, first launcher screen only, then per-page actions
 - Hermes columns kept optional, Details default, Gallery second
 - Files pin and move both: pin = Finder-style Favorites shortcut, drag onto pinned folder moves into it

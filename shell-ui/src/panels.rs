@@ -738,7 +738,8 @@ pub fn modk_menu_titled(actions: &[Action], selected: usize, panel_w: f32, panel
     s.offset(dx, dy);
     s.input_regions = vec![lay.rect];
     s.blur_regions = if solid { vec![] } else { vec![lay.rect.inset(3.0)] };
-    s.quads.push(Quad::new(lay.rect, 20.0, Color::hex(0xffffff, matcha_theme::PANEL_CARD_ALPHA), QuadKind::Solid));
+    // No extra card wash over the 0.76 glass: stacked washes were making
+    // Mod+K milkier than the panel under it (opacity audit 2026-12-24).
     let title = heading.filter(|t| !t.is_empty()).unwrap_or("Actions");
     s.texts.push(TextItem::new(dx + 24.0, dy + 16.0, w - 120.0, &trunc(title, 30), 12.0, secondary()).weight(600));
     if lay.can_scroll_up || lay.can_scroll_down {
@@ -1206,6 +1207,179 @@ pub fn launcher_page_with_prompt(
     s
 }
 
+// ------------------------------------------------------- calendar page
+/// One month-grid cell for the Calendar page (shell computes dates).
+#[derive(Clone, Copy, Debug)]
+pub struct CalDay {
+    pub day: u32,
+    pub in_month: bool,
+    pub is_today: bool,
+    pub has_event: bool,
+}
+pub const CAL_AGENDA_X: f32 = 448.0;
+pub const CAL_AGENDA_W: f32 = PAGE_W - 24.0 - CAL_AGENDA_X;
+pub fn calendar_row_rect(vi: usize) -> Rect {
+    Rect::new(CAL_AGENDA_X, PAGE_LIST_TOP + vi as f32 * PAGE_ROW_PITCH,
+              CAL_AGENDA_W, PAGE_ROW_H)
+}
+pub fn calendar_row_hit(rows_len: usize, selected: usize, lx: f32, ly: f32) -> Option<usize> {
+    let visible = 7usize;
+    let start = selected.saturating_sub(visible - 1).min(rows_len.saturating_sub(visible));
+    for vi in 0..rows_len.saturating_sub(start).min(visible) {
+        if rect_contains(calendar_row_rect(vi), lx, ly) {
+            return Some(start + vi);
+        }
+    }
+    None
+}
+
+/// Calendar page: month grid left, agenda/source rows right, same
+/// header/chips/search/footer geometry as every launcher page.
+/// Glass 0.76 single slab, card wash only on the month module.
+#[allow(clippy::too_many_arguments)]
+pub fn calendar_page(
+    rows: &[PageRow],
+    selected: usize,
+    query: &str,
+    filter_idx: usize,
+    solid: bool,
+    prompt: Option<HeaderPrompt<'_>>,
+    status: Option<&str>,
+    month_label: &str,
+    days: &[CalDay],
+    source_label: &str,
+) -> Surface {
+    let sp = spec(PageId::Calendar);
+    let panel = Rect::new(0.0, 0.0, PAGE_W, PAGE_H);
+    let mut s = Surface { logical_size: (PAGE_W, PAGE_H), exclusive_zone: -1,
+        input_regions: vec![panel], ..Default::default() };
+    if !solid { s.blur_regions.push(panel.inset(3.0)); }
+    s.quads.push(Quad::new(panel, 24.0, glass_color(solid), QuadKind::Glass));
+    s.quads.push(Quad::new(Rect::new(24.0, 22.0, 32.0, 32.0), 16.0,
+                           Color::hex(0xffffff, 0.07), QuadKind::Dot));
+    s.texts.push(TextItem::new(24.0, 28.0, 32.0, "\u{2190}", 15.0, secondary()).center());
+    s.texts.push(TextItem::new(68.0, 27.0, 320.0, sp.title, 17.0, primary()).weight(600));
+    for (i, (chip, label)) in chip_rects(PageId::Calendar).iter().zip(sp.filters).enumerate() {
+        let on = i == filter_idx;
+        s.quads.push(Quad::new(*chip, 14.0,
+            Color::hex(0xffffff, if on { 0.14 } else { 0.055 }), QuadKind::Solid));
+        s.texts.push(TextItem::new(chip.x, chip.y + 7.0, chip.w, label, 12.5,
+            if on { primary() } else { secondary() }).weight(500).center());
+    }
+    let field = Rect::new(24.0, 68.0, PAGE_W - 48.0, 44.0);
+    s.quads.push(Quad::new(field, 14.0, Color::hex(0xffffff, 0.06), QuadKind::Solid));
+    s.icons.push(IconItem::new(Rect::new(40.0, 80.0, 20.0, 20.0),
+                               owned_icon("launcher-search.svg")).headroom(2.0));
+    match prompt {
+        Some(HeaderPrompt::Edit(label_prompt, buffer)) => {
+            let label = format!("{label_prompt}: {buffer}");
+            s.texts.push(TextItem::new(72.0, 80.0, 700.0, &label, 16.0, primary()).weight(500));
+        }
+        Some(HeaderPrompt::Confirm(msg)) => {
+            s.texts.push(TextItem::new(72.0, 80.0, 700.0, msg, 16.0, primary()).weight(500));
+        }
+        None if query.is_empty() => {
+            s.quads.push(Quad::new(Rect::new(72.0, 78.0, 2.0, 24.0), 1.0,
+                                   accent(), QuadKind::Solid));
+            s.texts.push(TextItem::new(82.0, 80.0, 700.0, sp.placeholder, 16.0,
+                                       secondary().with_alpha(0.86)));
+        }
+        None => {
+            s.texts.push(TextItem::new(72.0, 80.0, 760.0, query, 16.0, primary()).weight(500));
+        }
+    }
+    s.quads.push(Quad::new(Rect::new(0.0, 128.0, PAGE_W, 1.0), 0.0,
+                           edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
+    // Month module.
+    let module_rect = Rect::new(24.0, PAGE_LIST_TOP, 400.0, 336.0);
+    module(&mut s, module_rect, 18.0);
+    s.texts.push(TextItem::new(44.0, PAGE_LIST_TOP + 16.0, 300.0, month_label, 16.0, primary()).weight(600));
+    s.texts.push(TextItem::new(44.0, PAGE_LIST_TOP + 42.0, 360.0, source_label, 12.0, secondary()));
+    let grid_x = 44.0;
+    let grid_y = PAGE_LIST_TOP + 74.0;
+    let cell_w = 360.0 / 7.0;
+    for (i, wd) in ["S", "M", "T", "W", "T", "F", "S"].iter().enumerate() {
+        s.texts.push(TextItem::new(grid_x + i as f32 * cell_w, grid_y, cell_w, wd, 11.0,
+                                   secondary()).weight(600).center());
+    }
+    for (i, d) in days.iter().take(42).enumerate() {
+        let cx = grid_x + (i % 7) as f32 * cell_w;
+        let cy = grid_y + 24.0 + (i / 7) as f32 * 38.0;
+        if d.is_today {
+            s.quads.push(Quad::new(Rect::new(cx + cell_w / 2.0 - 15.0, cy - 3.0, 30.0, 30.0),
+                                   15.0, accent(), QuadKind::Dot));
+        }
+        let color = if d.is_today {
+            Color::hex(0x141a10, 1.0)
+        } else if d.in_month {
+            primary()
+        } else {
+            secondary().with_alpha(0.45)
+        };
+        s.texts.push(TextItem::new(cx, cy + 3.0, cell_w, &d.day.to_string(), 13.0, color)
+            .weight(if d.is_today { 600 } else { 500 }).center());
+        if d.has_event && !d.is_today {
+            s.quads.push(Quad::new(
+                Rect::new(cx + cell_w / 2.0 - 2.5, cy + 24.0, 5.0, 5.0),
+                2.5, accent(), QuadKind::Dot));
+        }
+    }
+    // Agenda rows.
+    if rows.is_empty() {
+        let cy = PAGE_LIST_TOP + 120.0;
+        s.texts.push(TextItem::new(CAL_AGENDA_X, cy, CAL_AGENDA_W, sp.empty_title, 15.0,
+                                   primary()).weight(600).center());
+        s.texts.push(TextItem::new(CAL_AGENDA_X, cy + 26.0, CAL_AGENDA_W, sp.empty_subtitle, 13.0,
+                                   secondary()).center());
+    } else {
+        let visible = 7usize;
+        let start = selected.saturating_sub(visible - 1).min(rows.len().saturating_sub(visible));
+        for (vi, row) in rows.iter().skip(start).take(visible).enumerate() {
+            let i = start + vi;
+            let r = calendar_row_rect(vi);
+            if i == selected {
+                s.quads.push(Quad::new(r, 12.0,
+                    Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA), QuadKind::Selection));
+            }
+            s.icons.push(IconItem::new(Rect::new(r.x + 12.0, r.y + 6.0, 32.0, 32.0),
+                                       owned_icon(&row.icon)).headroom(2.0));
+            s.texts.push(TextItem::new(r.x + 56.0, r.y + 6.0, r.w - 68.0,
+                                       &trunc(&row.title, 36), 14.0, primary()).weight(500));
+            s.texts.push(TextItem::new(r.x + 56.0, r.y + 25.0, r.w - 68.0,
+                                       &trunc(&row.subtitle, 44), 12.5, secondary()));
+        }
+    }
+    // Footer (shared geometry).
+    let fy = PAGE_FOOTER_Y;
+    s.quads.push(Quad::new(Rect::new(0.0, fy - 12.0, PAGE_W, 1.0), 0.0,
+                           edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
+    let menu_btn = matcha_render::scene::FOOTER_MENU_RECT;
+    s.quads.push(Quad::new(menu_btn, 18.0, Color::hex(0xffffff, 0.09), QuadKind::Dot));
+    s.icons.push(IconItem::new(Rect::new(menu_btn.x + 9.0, fy + 9.0, 18.0, 18.0),
+                               owned_icon("cc-overview.svg")).tinted(primary()).headroom(2.0));
+    if let Some(msg) = status.filter(|m| !m.is_empty()) {
+        let max_w = matcha_render::scene::FOOTER_PRIMARY_RECT.x - menu_btn.right() - 24.0;
+        let tw = (msg.chars().count() as f32 * 6.9 + 24.0).clamp(120.0, max_w.max(120.0));
+        let pill = Rect::new(menu_btn.right() + 12.0, fy + 2.0, tw, 32.0);
+        s.quads.push(Quad::new(pill, 16.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+        s.texts.push(TextItem::new(pill.x + 12.0, pill.y + 8.0, pill.w - 24.0,
+                                   &trunc(msg, 64), 12.0, primary().with_alpha(0.92)).weight(500));
+    }
+    let primary_rect = matcha_render::scene::FOOTER_PRIMARY_RECT;
+    if rows.get(selected).is_some() {
+        s.quads.push(Quad::new(primary_rect, 18.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+        s.texts.push(TextItem::new(primary_rect.x + 14.0, fy + 10.0, primary_rect.w - 42.0,
+                                   sp.primary_action, 13.0, primary()).weight(500));
+        s.texts.push(TextItem::new(primary_rect.right() - 28.0, fy + 10.0, 20.0,
+                                   "\u{21b5}", 13.0, secondary()).center());
+    }
+    let actions_rect = matcha_render::scene::FOOTER_ACTIONS_RECT;
+    s.quads.push(Quad::new(actions_rect, 18.0, Color::hex(0xffffff, 0.06), QuadKind::Solid));
+    s.texts.push(TextItem::new(actions_rect.x + 8.0, fy + 10.0, actions_rect.w - 16.0,
+                               "Actions Mod+K", 12.0, secondary()).center());
+    s
+}
+
 #[cfg(test)]
 mod page_scene_tests {
     use super::*;
@@ -1300,6 +1474,10 @@ mod page_scene_tests {
             windows: vec![matcha_launcher_extras::pages::WindowEntry {
                 handle_id: Some("w1".into()), app_id: "term".into(), title: "shell".into(),
                 minimized: false, activated: true, fullscreen: false }],
+            calendar: vec![matcha_launcher_extras::pages::CalendarEntry {
+                id: "e1".into(), title: "Dentist".into(), when_label: "Today 2:00 PM".into(),
+                source: "Local ICS".into(), location: String::new(), days_from_today: 0 }],
+            ..Default::default()
         };
         let today = matcha_launcher_extras::rows::Today { year: 2026, month: 12, day: 24 };
         for sp in matcha_launcher_extras::pages::PAGES.iter().skip(1) {

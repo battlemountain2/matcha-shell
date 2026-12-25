@@ -1,5 +1,5 @@
 //! Proof binary: composite clear bar + launcher + magnified dock over a
-//! wallpaper stand-in, real text and real icons, glass at locked 0.88.
+//! wallpaper stand-in, real text and real icons, glass at locked 0.76.
 //! CPU always (proof-cpu.png + proof-cpu@2x.png); wgpu 30 when
 //! `--features gpu` and an adapter exists (proof-gpu.png).
 //! Blur is NOT faked: wallpaper bleed is sharp, Umbriel owns blur 52.
@@ -117,19 +117,19 @@ fn render_menubar_proofs(out_dir: &std::path::Path) {
     let menus = vec!["Window".to_string()];
     let clock = "Thu Dec 24  10:12 PM";
     let widths = measure_bar("Files", &menus, clock, &mut text);
-    let tray_basic = proof_bar_tray_fixtures();
     let content_basic = BarContent {
         app: "Files".into(),
         menus: menus.clone(),
         clock: clock.into(),
-        tray: tray_basic,
+        tray: Vec::new(),
+        status: proof_bar_status_fixtures(),
         label_widths: Some(widths.clone()),
     };
 
     // 1. Glass ladder closeup sheet: Scrim / Tinted / Solid at 1920 logical wide @ 2x.
     let mut modes = Surface { logical_size: (1920.0, 176.0), ..Default::default() };
     for (i, (glass, label)) in [
-        (BarGlass::Scrim, "Scrim 0.40 (default)"),
+        (BarGlass::Scrim, "Scrim 0.32 (default)"),
         (BarGlass::Tinted, "Tinted 0.58"),
         (BarGlass::Solid, "Solid 0.96 (no blur)"),
     ].into_iter().enumerate() {
@@ -200,6 +200,7 @@ fn render_menubar_proofs(out_dir: &std::path::Path) {
         menus: menus.clone(),
         clock: clock.into(),
         tray: rich_tray,
+        status: proof_bar_status_fixtures(),
         label_widths: Some(widths.clone()),
     };
     let state_rich = BarState {
@@ -215,6 +216,7 @@ fn render_menubar_proofs(out_dir: &std::path::Path) {
         menus: menus.clone(),
         clock: clock.into(),
         tray: vec![],
+        status: vec![],
         label_widths: Some(measure_bar("Ghostty", &menus, clock, &mut text)),
     };
     let (bar_empty, _) = menu_bar_layout(1280.0, BarGlass::Tinted, &content_empty, &BarState::default());
@@ -263,11 +265,11 @@ fn render_menubar_proofs(out_dir: &std::path::Path) {
         ..Default::default()
     };
     let sub = menu_with_submenu(&parent_menu, &child_menu, 7, false);
-    let tray_state = BarState { hover: None, open: Some(BarHit::Tray("fixture:audio".into())) };
+    let tray_state = BarState { hover: None, open: Some(BarHit::Status("status:volume".into())) };
     let (tray_bar, tray_hits) = menu_bar_layout(760.0, BarGlass::Scrim, &content_basic, &tray_state);
     let audio_anchor = tray_hits
         .iter()
-        .find(|(_, h)| *h == BarHit::Tray("fixture:audio".into()))
+        .find(|(_, h)| *h == BarHit::Status("status:volume".into()))
         .map(|(r, _)| r.right())
         .unwrap_or(700.0);
     let mut tray_scene = Surface {

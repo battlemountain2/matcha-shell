@@ -6,7 +6,7 @@
 //!
 //! Locked decisions encoded here:
 //! - Dark first; light is the same layout with the light token set.
-//! - Frosted glass at fixed 0.88 opacity with a Solid toggle. There is no
+//! - Frosted glass at fixed 0.76 opacity with a Solid toggle. There is no
 //!   opacity picker anywhere, by design and by test.
 //! - Settings sidebar is frosted over the wallpaper: 0.62 dark, 0.55 light
 //!   (`matcha_theme::SIDEBAR_OPACITY_*`). Content stays solid.
