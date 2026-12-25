@@ -57,7 +57,7 @@ impl Action {
 
 /// What the menu is acting on. Fields gate truthful actions: no pin when
 /// favorites are full, no copy on a translate miss, no paste target, etc.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ActionContext {
     pub item_title: Option<String>,
     pub is_app: bool,
@@ -69,6 +69,37 @@ pub struct ActionContext {
     /// Command ids disabled in `PageStore` (e.g. `page:calculator`, `fn:settings`).
     /// Extensions (`page:extensions`) is never filtered out so recovery stays open.
     pub disabled: Vec<String>,
+    /// Usage frecency recording state; gates the Pause/Resume label.
+    /// Pause/clear are offered in every root Mod+K set.
+    pub usage_enabled: bool,
+}
+impl Default for ActionContext {
+    fn default() -> Self {
+        Self {
+            item_title: None,
+            is_app: false,
+            is_favorite: false,
+            favorites_full: false,
+            has_copy_text: false,
+            is_pinned_clip: false,
+            has_file_path: false,
+            disabled: Vec::new(),
+            usage_enabled: true,
+        }
+    }
+}
+/// Pause/resume + clear usage history, shared by every Mod+K set
+/// that can appear over the launcher root.
+pub fn usage_actions(enabled: bool) -> Vec<Action> {
+    vec![
+        Action::new(
+            "toggle-usage",
+            if enabled { "Pause Usage History" } else { "Resume Usage History" },
+            None,
+        )
+        .sep(),
+        Action::new("clear-usage", "Clear Usage History", None),
+    ]
 }
 
 fn is_cmd_available(ctx: &ActionContext, id: &str) -> bool {
@@ -125,6 +156,7 @@ pub fn actions_for(page: Page, ctx: &ActionContext) -> Vec<Action> {
                 let a = Action::new(id, label, None);
                 out.push(if first_sep { first_sep = false; a.sep() } else { a });
             }
+            out.extend(usage_actions(ctx.usage_enabled));
         }
         Page::Clipboard => {
             out.push(Action::new("copy", "Copy", Some("Enter")));
@@ -153,6 +185,7 @@ pub fn actions_for(page: Page, ctx: &ActionContext) -> Vec<Action> {
             }
             // Translate miss: no copy rows at all.
             out.push(Action::new("swap", "Swap Languages", Some("Ctrl S")).sep());
+            out.extend(usage_actions(ctx.usage_enabled));
         }
         Page::Notifications => {
             if ctx.has_copy_text {

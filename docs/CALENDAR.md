@@ -11,11 +11,17 @@ connected state.
   left, agenda right, filters Agenda / Today / Week / Sources.
 - Local ICS import: drop `.ics` files in `~/.config/matcha/calendar/`
   (override `MATCHA_CALENDAR_DIR`, or single file `MATCHA_ICS_PATH`).
-  Parsed locally, capped at 5 MB per file, simple RRULE expansion
-  (DAILY/WEEKLY/MONTHLY/YEARLY + INTERVAL/COUNT/UNTIL, max 366
-  occurrences). Floating/TZID times read as local wall time; UTC (`Z`)
-  converts with the local offset. Monthly/yearly steps are approximate
-  (30/365 days), a documented limit.
+  Parsed locally on a worker thread (launcher never blocks on it),
+  capped at 32 files / 5 MB per file / 10 MB total / 4000 events.
+  A file without a `VCALENDAR` wrapper is a failed import, reported
+  as invalid, never counted as an empty source. RRULE expansion uses
+  real calendar arithmetic (DAILY/WEEKLY/MONTHLY/YEARLY + INTERVAL/
+  COUNT/UNTIL, weekly BYDAY, monthly BYDAY ordinals and BYMONTHDAY,
+  EXDATE; invalid dates like Jan 31 in February are skipped, not
+  drifted). Unsupported RRULE parts fall back to the DTSTART
+  occurrence only. Floating/TZID times read as local wall time;
+  UTC (`Z`) converts with the local offset. Elapsed timed events
+  today are filtered out of the agenda and root widget.
 - Root search surfaces upcoming events; the root calendar widget shows
   the next events or an honest empty label ("No calendar source" vs
   "No events coming up").
@@ -43,14 +49,19 @@ connected state.
    read-only either way: no event editing, no embedded webview.
 
 Current code has the stub interface (`GoogleState` in
-`shell-ui/src/live_data.rs`): it reports Not connected, or Token
-present if a token file exists, and never claims sync works. Wiring
-option 2 or 3 is a follow-up decision for Brayan.
+`shell-ui/src/live_data.rs`): it reports Not connected, or "Token
+file present · sign-in unavailable" if a token file exists. Token
+contents are never read, an empty/malformed file changes nothing,
+and the stub never counts as a calendar source or claims Connected.
+Wiring option 2 or 3 is a follow-up decision for Brayan.
 
 ## Privacy
 
 Calendar data stays on the machine. ICS files are read locally.
 Weather is the only network call in the launcher widgets (Open-Meteo,
-coordinates only, `MATCHA_WEATHER=off` disables). Usage frecency is
-ids + counts in `$XDG_STATE_HOME/matcha/usage.txt` at 0600, never
-query text, clearable from root Mod+K ("Clear Usage History").
+coordinates only, `MATCHA_WEATHER=off` disables and hides the cached
+card). Usage frecency stores ids, launch counts, and last-used Unix
+timestamps in `$XDG_STATE_HOME/matcha/usage.txt`, created 0600, never
+query text. It is counted only after a successful launch, and can be
+paused/resumed or cleared from every root Mod+K menu ("Pause Usage
+History" / "Clear Usage History"); the pause state persists.

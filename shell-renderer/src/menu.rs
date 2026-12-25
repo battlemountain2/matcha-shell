@@ -328,10 +328,15 @@ pub fn menu_panel_fit(view: &MenuView, solid: bool, avail_h: f32) -> (Surface, V
     let mut hits = Vec::new();
     let mut y = panel.y + MENU_PAD;
 
+    // Row label column: pill inset + check column + optional icons.
+    // Header aligns to it (Sound menu: title over row labels, not
+    // floating 18px left of them).
+    let label_col_x = panel.x + MENU_PILL_INSET_X + 4.0 + MENU_CHECK_COL
+        + if has_icons { MENU_ICON_SIZE + MENU_ICON_GAP } else { 0.0 };
     // Optional tray-style header (title 13/600, subtitle 12 secondary).
     if has_header {
-        let hx = panel.x + 12.0;
-        let hw = (panel.w - 24.0).max(0.0);
+        let hx = label_col_x;
+        let hw = (panel.x + panel.w - 12.0 - hx).max(0.0);
         if let Some(t) = title {
             let clamped = truncate_text(t, hw, MENU_TITLE_SIZE, 600);
             s.texts.push(
@@ -368,7 +373,7 @@ pub fn menu_panel_fit(view: &MenuView, solid: bool, avail_h: f32) -> (Surface, V
     let pill_w = (panel.w - 2.0 * MENU_PILL_INSET_X).max(0.0);
     let check_x = pill_x + 4.0;
     let icon_x = check_x + MENU_CHECK_COL;
-    let label_x = icon_x + if has_icons { MENU_ICON_SIZE + MENU_ICON_GAP } else { 0.0 };
+    let label_x = label_col_x;
     let right_edge = pill_x + pill_w - 8.0;
 
     for e in slice {

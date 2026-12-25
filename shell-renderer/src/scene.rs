@@ -175,7 +175,9 @@ pub enum StatusGlyph {
     Bluetooth,
     Focus,
     Battery(u8), // charge percent 0..=100, bucketed to the nearest master
-    BatteryCharging,
+    /// Charging at a real percent: fill tracks charge, bolt is a
+    /// transparent knockout in the fill (never a fixed 75% fill).
+    BatteryCharging(u8),
 }
 
 impl StatusGlyph {
@@ -196,10 +198,28 @@ impl StatusGlyph {
                 63..=87 => "status-battery-75.svg",
                 _ => "status-battery-100.svg",
             },
-            StatusGlyph::BatteryCharging => "status-battery-charging.svg",
+            StatusGlyph::BatteryCharging(pct) => match pct {
+                0..=12 => "status-battery-charging-0.svg",
+                13..=37 => "status-battery-charging-25.svg",
+                38..=62 => "status-battery-charging-50.svg",
+                63..=87 => "status-battery-charging-75.svg",
+                _ => "status-battery-charging-100.svg",
+            },
         }
     }
     pub fn icon_path(self) -> PathBuf { owned_icon(self.icon_name()) }
+    /// Optical render size inside the shared 18px slot / 28px pitch:
+    /// wide shallow battery gets more room, tall narrow bluetooth
+    /// slightly less, so ink weight reads even across the cluster.
+    /// Hit pill stays the shared slot size.
+    pub fn optical_size(self) -> f32 {
+        match self {
+            StatusGlyph::Battery(_) | StatusGlyph::BatteryCharging(_) => 21.0,
+            StatusGlyph::Bluetooth | StatusGlyph::Ethernet => 17.0,
+            StatusGlyph::Focus => 17.0,
+            _ => BAR_ICON_SIZE,
+        }
+    }
     /// Stable key used for hit-testing / tooltips (`status:wifi`, ...).
     pub fn key(self) -> &'static str {
         match self {
@@ -207,7 +227,7 @@ impl StatusGlyph {
             StatusGlyph::Volume | StatusGlyph::VolumeLow | StatusGlyph::VolumeMute => "status:volume",
             StatusGlyph::Bluetooth => "status:bluetooth",
             StatusGlyph::Focus => "status:focus",
-            StatusGlyph::Battery(_) | StatusGlyph::BatteryCharging => "status:battery",
+            StatusGlyph::Battery(_) | StatusGlyph::BatteryCharging(_) => "status:battery",
         }
     }
 }
@@ -553,8 +573,14 @@ pub fn menu_bar_layout(
         }
         s.input_regions.push(pill);
         status_hits.push((pill, hit));
+        let os = item.glyph.optical_size();
         let mut icon = IconItem::new(
-            Rect::new(sx, icon_y, BAR_ICON_SIZE, BAR_ICON_SIZE),
+            Rect::new(
+                sx + (BAR_ICON_SIZE - os) * 0.5,
+                icon_y + (BAR_ICON_SIZE - os) * 0.5,
+                os,
+                os,
+            ),
             item.glyph.icon_path(),
         )
         .tinted(primary())
@@ -981,8 +1007,10 @@ pub struct WeatherWidget {
 pub struct MediaWidget {
     pub artist: String,
     pub title: String,
-    /// False = honest Not Playing card (no MPRIS player / paused-empty).
+    /// False = honest Not Playing card (no MPRIS player).
     pub playing: bool,
+    /// Paused track: shown as paused, never as playing.
+    pub paused: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1023,6 +1051,7 @@ impl WidgetSnapshot {
                 artist: "reziee".into(),
                 title: "This Open-Sour…".into(),
                 playing: true,
+                paused: false,
             }),
         }
     }
@@ -1217,14 +1246,17 @@ pub fn launcher_live_with_prompt(
         if let Some(ws) = widgets {
             let n = ws.card_count();
             let (ch, gap) = (lay.widgets_h, 12.0f32);
-            // Cap card width so 1-2 live cards keep the 4-card rhythm
-            // instead of stretching sparse across the whole panel.
+            // Cards stretch to fill the row (no dead space on the
+            // right with 2-3 live sources); a single card caps at
+            // 430 and the group centers.
             let cw = ((LAUNCHER_W - 24.0 - gap * (n.saturating_sub(1)) as f32) / n.max(1) as f32)
-                .min(205.0);
+                .min(430.0);
+            let group_w = cw * n as f32 + gap * (n.saturating_sub(1)) as f32;
+            let group_x = (LAUNCHER_W - group_w) * 0.5;
             let y = lay.widgets_y;
             let mut slot = 0usize;
             let mut next_x = |s: &mut Surface| {
-                let x = 12.0 + slot as f32 * (cw + gap);
+                let x = group_x + slot as f32 * (cw + gap);
                 slot += 1;
                 s.quads.push(Quad::new(Rect::new(x, y, cw, ch), 16.0,
                                        Color::hex(0xffffff, matcha_theme::PANEL_CARD_ALPHA), QuadKind::Solid));
@@ -1255,10 +1287,10 @@ pub fn launcher_live_with_prompt(
                 } else {
                     for (r, (title, when)) in cal.events.iter().take(2).enumerate() {
                         let ry = y + 32.0 + r as f32 * 21.0;
-                        let mark = if r == 0 { "widget-cal-ring.svg" } else { "widget-cal-check.svg" };
+                        let mark = "widget-cal-ring.svg";
                         s.icons.push(IconItem::new(Rect::new(x + 14.0, ry + 1.0, 14.0, 14.0),
                                                    owned_icon(mark)).headroom(2.0));
-                        s.texts.push(TextItem::new(x + 34.0, ry, (cw - 118.0).max(36.0),
+                        s.texts.push(TextItem::new(x + 34.0, ry, (cw - 134.0).max(36.0),
                                                    title, 13.0, primary()).weight(500));
                         s.texts.push(TextItem::new(x + cw - 92.0, ry + 1.0, 78.0,
                                                    when, 12.0, secondary()).right());
@@ -1268,9 +1300,11 @@ pub fn launcher_live_with_prompt(
             if let Some(wx) = &ws.weather {
                 let x = next_x(&mut s);
                 s.texts.push(TextItem::new(x + 14.0, y + 10.0, 90.0, &wx.temp, 26.0, primary()).weight(600));
-                s.texts.push(TextItem::new(x + 14.0, y + 44.0, 110.0, &wx.city, 13.0, primary()).weight(500));
-                s.icons.push(IconItem::new(Rect::new(x + cw - 32.0, y + 10.0, 18.0, 18.0),
-                                           owned_icon("widget-moon.svg")).headroom(2.0));
+                s.texts.push(TextItem::new(x + 14.0, y + 44.0, (cw - 132.0).max(40.0), &wx.city, 13.0, primary()).weight(500));
+                if matches!(wx.condition.as_str(), "Clear" | "Mostly clear") {
+                    s.icons.push(IconItem::new(Rect::new(x + cw - 32.0, y + 10.0, 18.0, 18.0),
+                                               owned_icon("widget-moon.svg")).headroom(2.0));
+                }
                 s.texts.push(TextItem::new(x + cw - 86.0, y + 32.0, 68.0, &wx.condition, 13.0, primary()).weight(500).right());
                 s.texts.push(TextItem::new(x + cw - 98.0, y + 50.0, 80.0, &wx.high_low, 12.0, secondary()).right());
                 if !wx.stale_label.is_empty() {
@@ -1280,9 +1314,14 @@ pub fn launcher_live_with_prompt(
             }
             if let Some(media) = &ws.media {
                 let x = next_x(&mut s);
-                if media.playing {
-                    s.icons.push(IconItem::new(Rect::new(x + 14.0, y + 12.0, 20.0, 20.0),
-                                               owned_icon("widget-play.svg")).headroom(2.0));
+                if media.playing || media.paused {
+                    if media.paused {
+                        s.texts.push(TextItem::new(x + 14.0, y + 12.0, 90.0, "Paused",
+                                                   12.0, secondary()).weight(600));
+                    } else {
+                        s.icons.push(IconItem::new(Rect::new(x + 14.0, y + 12.0, 20.0, 20.0),
+                                                   owned_icon("widget-play.svg")).headroom(2.0));
+                    }
                     s.texts.push(TextItem::new(x + 14.0, y + 36.0, (cw - 96.0).max(60.0), &media.artist, 12.0, secondary()).weight(500));
                     s.texts.push(TextItem::new(x + 14.0, y + 52.0, (cw - 96.0).max(60.0), &media.title, 13.0, primary()).weight(500));
                     s.icons.push(IconItem::new(Rect::new(x + cw - 68.0, y + 12.0, 56.0, 56.0),
@@ -1362,7 +1401,10 @@ pub fn launcher_live_with_prompt(
     // a low-ranked translate miss must not float a card over row 0.
     if let Some(row) = rows.first().filter(|_| selected == lay.fav_shown) {
         if row.action == "matcha-extra-row" {
-            let card = Rect::new(556.0, 118.0, 300.0, 128.0);
+            let card = Rect::new(556.0, lay.sugg_start_y, 300.0, 128.0);
+            s.quads.push(Quad::new(card, 16.0,
+                                   Color::hex(0xffffff, matcha_theme::PANEL_CARD_ALPHA),
+                                   QuadKind::Solid));
             let half = card.w / 2.0;
             s.quads.push(Quad::new(Rect::new(card.x + half, card.y + 16.0, 1.0, card.h - 32.0), 0.0,
                                    edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
@@ -1382,6 +1424,8 @@ pub fn launcher_live_with_prompt(
             };
             for (lx, label) in [(card.x, left_label), (card.x + half, right_label)] {
                 let pill = Rect::new(lx + half / 2.0 - 44.0, card.y + 96.0, 88.0, 22.0);
+                s.quads.push(Quad::new(pill, 11.0,
+                                       Color::hex(0xffffff, 0.07), QuadKind::Solid));
                 s.texts.push(TextItem::new(pill.x, pill.y + 4.5, pill.w, label, 11.0, secondary().with_alpha(0.85)).weight(500).center());
             }
         }
@@ -1787,6 +1831,17 @@ mod tests {
         assert_eq!(StatusGlyph::Battery(0).icon_name(), "status-battery-0.svg");
         assert_eq!(StatusGlyph::Battery(82).icon_name(), "status-battery-75.svg");
         assert_eq!(StatusGlyph::Battery(100).icon_name(), "status-battery-100.svg");
+        // Charging keeps the real charge bucket at every level.
+        assert_eq!(StatusGlyph::BatteryCharging(10).icon_name(),
+                   "status-battery-charging-0.svg");
+        assert_eq!(StatusGlyph::BatteryCharging(50).icon_name(),
+                   "status-battery-charging-50.svg");
+        assert_eq!(StatusGlyph::BatteryCharging(100).icon_name(),
+                   "status-battery-charging-100.svg");
+        for pct in [0u8, 25, 50, 75, 100] {
+            assert!(StatusGlyph::BatteryCharging(pct).icon_path().exists());
+            assert!(StatusGlyph::Battery(pct).icon_path().exists());
+        }
         let content = BarContent {
             app: "Files".into(), menus: vec!["Window".into()],
             clock: "Thu Dec 24  10:12 PM".into(),

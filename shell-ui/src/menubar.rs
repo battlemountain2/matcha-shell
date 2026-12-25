@@ -26,6 +26,7 @@ use matcha_render::scene::{
     BAR_H, BAR_ICON_SIZE, BAR_TEXT_SIZE,
 };
 use surfaces_core::control_center::{ControlCenter, NetworkState};
+use crate::live_data::{BatteryState, BatteryStatus};
 use matcha_render::text::TextEngine;
 use matcha_render::{Color, Rect, Surface, TextItem};
 use matcha_settings::config::{Config, MenuBar};
@@ -503,7 +504,7 @@ pub fn build_bar_content(
 /// snapshot + battery sysfs). Unknown hardware is omitted, known-off
 /// is dimmed, Focus only shows when on (macOS behavior). Order left
 /// to right: Focus, Bluetooth, Battery, Network, Volume, then CC.
-pub fn status_cluster(cc: &ControlCenter, battery: Option<(u8, bool)>) -> Vec<BarStatusItem> {
+pub fn status_cluster(cc: &ControlCenter, battery: Option<BatteryStatus>) -> Vec<BarStatusItem> {
     let mut out = Vec::new();
     if cc.focus {
         out.push(BarStatusItem::new(StatusGlyph::Focus));
@@ -515,11 +516,12 @@ pub fn status_cluster(cc: &ControlCenter, battery: Option<(u8, bool)>) -> Vec<Ba
             BarStatusItem::dimmed(StatusGlyph::Bluetooth)
         });
     }
-    if let Some((pct, charging)) = battery {
-        out.push(BarStatusItem::new(if charging {
-            StatusGlyph::BatteryCharging
-        } else {
-            StatusGlyph::Battery(pct)
+    if let Some(batt) = battery {
+        // Real percent in every state; bolt only while charging
+        // (Full / Not charging show fill, no bolt).
+        out.push(BarStatusItem::new(match batt.state {
+            BatteryState::Charging => StatusGlyph::BatteryCharging(batt.percent),
+            _ => StatusGlyph::Battery(batt.percent),
         }));
     }
     match cc.network_state {
@@ -2515,7 +2517,8 @@ mod tests {
         cc.network_state = NetworkState::WifiDisconnected;
         cc.volume_known = true;
         cc.muted = true;
-        let items = status_cluster(&cc, Some((82, false)));
+        let items = status_cluster(&cc, Some(BatteryStatus {
+            percent: 82, state: BatteryState::Discharging }));
         let keys: Vec<&str> = items.iter().map(|i| i.glyph.key()).collect();
         assert_eq!(keys, ["status:focus", "status:bluetooth", "status:battery",
                           "status:network", "status:volume"]);
@@ -2525,6 +2528,14 @@ mod tests {
         // Unknown everything + no battery: empty cluster, no fake glyphs.
         let cc2 = ControlCenter::default();
         assert!(status_cluster(&cc2, None).is_empty());
+        // Charging at 10% keeps 10% fill + bolt; Full has no bolt.
+        let charging = status_cluster(&cc2, Some(BatteryStatus {
+            percent: 10, state: BatteryState::Charging }));
+        assert_eq!(charging[0].glyph, StatusGlyph::BatteryCharging(10));
+        assert_eq!(charging[0].glyph.icon_name(), "status-battery-charging-0.svg");
+        let full = status_cluster(&cc2, Some(BatteryStatus {
+            percent: 100, state: BatteryState::Full }));
+        assert_eq!(full[0].glyph, StatusGlyph::Battery(100));
     }
 
     #[test]

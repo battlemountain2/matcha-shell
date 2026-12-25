@@ -26,8 +26,10 @@ No GitHub remote yet: private repo creation waits on Brayan sign-in (passkey/1Pa
   sign-in options (ICS export / private ICS URL / OAuth PKCE read-only);
   Google is an honest not-connected stub until Brayan picks a route
 - Launcher live data (`shell-ui/src/live_data.rs`): usage frecency
-  (ids+counts, 0600, `$XDG_STATE_HOME/matcha/usage.txt`, clearable in
-  root Mod+K), weather via Open-Meteo cache with stale label
+  (ids, counts, last-used timestamps; created 0600,
+  `$XDG_STATE_HOME/matcha/usage.txt`; counted after successful
+  launches only; pause/clear in every root Mod+K), weather via
+  Open-Meteo cache with stale label
   (`MATCHA_WEATHER=off` disables), media via `playerctl`/MPRIS or
   honest Not Playing, owned SF-style status cluster in the menu bar
   (real SNI tray icons stay real; covered applets deduped)

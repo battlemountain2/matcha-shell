@@ -353,6 +353,32 @@ mod tests {
     }
 
     #[test]
+    fn charging_bolt_is_transparent_knockout() {
+        // Through the real rasterizer: at 100% the fill is opaque,
+        // the bolt is opaque, and the gap ring around the bolt is
+        // transparent -- the tint pipeline (alpha-only) keeps the
+        // bolt readable. At 0% the bolt still draws over empty.
+        let alpha_at = |name: &str, ux: f32, uy: f32| -> u8 {
+            let img = rasterize(&owned(name), 240).unwrap();
+            let x = (ux / 24.0 * 240.0) as u32;
+            let y = (uy / 24.0 * 240.0) as u32;
+            img.rgba[((y * img.w + x) * 4 + 3) as usize]
+        };
+        // Fill away from bolt.
+        assert!(alpha_at("status-battery-charging-100.svg", 6.0, 12.0) > 200);
+        // Bolt body.
+        assert!(alpha_at("status-battery-charging-100.svg", 11.4, 12.0) > 200);
+        // Knockout gap just left of the bolt's waist.
+        assert!(alpha_at("status-battery-charging-100.svg", 9.6, 11.0) < 60,
+                "gap alpha {}", alpha_at("status-battery-charging-100.svg", 9.6, 11.0));
+        // Empty interior at 0%, bolt still visible.
+        assert!(alpha_at("status-battery-charging-0.svg", 6.0, 12.0) < 60);
+        assert!(alpha_at("status-battery-charging-0.svg", 11.4, 12.0) > 200);
+        // 25% fill ends before mid-body; 75% reaches it.
+        assert!(alpha_at("status-battery-charging-25.svg", 8.5, 9.6) < 60);
+        assert!(alpha_at("status-battery-charging-75.svg", 12.0, 9.6) > 200);
+    }
+    #[test]
     fn owned_svg_rasterizes() {
         for name in ["launcher.svg", "settings.svg", "clipboard.svg"] {
             let img = rasterize(&owned(name), 96).unwrap();

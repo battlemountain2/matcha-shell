@@ -41,8 +41,8 @@ use matcha_settings_ui::model::SettingsWindow;
 use matcha_settings_ui::wallpaper::{self as wp_catalog, Picker};
 use matcha_shell_ui::live_data::{
     battery_status, calendar_dir, fetch_weather, google_connect_instructions, google_state,
-    load_local_calendar, now_unix, probe_media, CalEvent, GoogleState, MediaState, UsageStore,
-    WeatherCache,
+    load_local_calendar, now_unix, probe_media, BatteryStatus, CalEvent, CalendarLoad,
+    MediaState, UsageStore, WeatherCache,
 };
 use matcha_shell_ui::menubar::{
     adapt_bar_tray, axis_to_sni_delta, bar_glass_base_from_config, build_app_menu,
@@ -192,14 +192,17 @@ struct App {
     usage: UsageStore,
     cal_events: Vec<CalEvent>,
     cal_files: usize,
+    cal_invalid_files: usize,
     cal_loaded: Instant,
+    cal_rx: Option<std::sync::mpsc::Receiver<CalendarLoad>>,
     weather: Option<WeatherCache>,
     weather_fetching: bool,
     last_weather_fetch: Instant,
     weather_rx: Option<std::sync::mpsc::Receiver<Option<WeatherCache>>>,
     media: MediaState,
     last_media_probe: Instant,
-    battery: Option<(u8, bool)>,
+    media_rx: Option<std::sync::mpsc::Receiver<MediaState>>,
+    battery: Option<BatteryStatus>,
     last_battery_probe: Instant,
     last_panel: Panel,
     clock: String,
@@ -839,6 +842,87 @@ fn reconcile_selection(prev_id: Option<&str>, new_ids: &[String], prev_idx: usiz
     prev_idx.min(new_ids.len() - 1)
 }
 
+
+/// Cold-start Suggestions must be real user apps, not alphabetical
+/// system junk (picom, ImageMagick variants, Vim). Search still
+/// finds everything; this filter only gates the empty-query list.
+/// Pinned apps and apps the user actually launches (frecency > 0)
+/// always pass -- real use beats category guesses.
+fn is_cold_suggestion(app: &DesktopApp, usage_boost: i32) -> bool {
+    if usage_boost > 0 || PINNED_DESKTOP_IDS.contains(&app.id.as_str()) {
+        return true;
+    }
+    if app.terminal {
+        return false;
+    }
+    let base = exec_base(&app.exec);
+    const NEVER: &[&str] = &[
+        "picom", "compton", "swaybg", "swayidle", "hyprpaper", "waybar",
+        "mako", "dunst", "kanshi", "gammastep", "wlsunset", "cliphist",
+        "wl-paste", "xdg-desktop-portal", "polkit-gnome-authentication-agent-1",
+    ];
+    if NEVER.contains(&base.as_str())
+        || DOCK_EXCLUDE_EXEC.contains(&base.as_str())
+        || base.starts_with("matcha-")
+        || base.starts_with("xdg-desktop-portal")
+        || ["-applet", "-tray", "-indicator", "-daemon"].iter()
+            .any(|suf| base.ends_with(suf))
+    {
+        return false;
+    }
+    // Variant entries ("ImageMagick (color depth=q16)",
+    // "Python (v3.12)") are not apps a person opens from Suggestions.
+    if app.name.contains(" (") {
+        return false;
+    }
+    // User-installed entries (~/.local/share/applications) are real
+    // by construction. System entries need a user-facing category;
+    // Utility/System/Settings-only helpers stay out. No categories
+    // at all = unknown, allowed but ranked last.
+    if is_user_app(app) || app.categories.is_empty() {
+        return true;
+    }
+    const USER_FACING: &[&str] = &[
+        "AudioVideo", "Audio", "Video", "Player", "Recorder", "Chat",
+        "Email", "WebBrowser", "Network", "Game", "Graphics", "Office",
+        "Development", "IDE", "Education", "Science", "FileManager",
+        "TextEditor", "InstantMessaging", "P2P", "Feed", "Calendar",
+        "ContactManagement", "ProjectManagement", "Finance", "Viewer",
+    ];
+    app.categories.iter().any(|c| USER_FACING.contains(&c.as_str()))
+}
+
+fn is_user_app(app: &DesktopApp) -> bool {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() {
+        return false;
+    }
+    let user_dir = format!("{home}/.local/share/applications");
+    app.path.starts_with(&user_dir)
+}
+
+/// Cold rank below frecency/pinned: user-installed first, then
+/// everyday categories, then name. Never alphabetical junk first.
+fn cold_rank(app: &DesktopApp) -> i32 {
+    let mut score = 0;
+    if is_user_app(app) {
+        score += 40;
+    }
+    for c in &app.categories {
+        score += match c.as_str() {
+            "WebBrowser" | "Chat" | "InstantMessaging" | "AudioVideo"
+            | "Audio" | "Video" | "Player" | "Game" => 20,
+            "Network" | "Graphics" | "Office" | "Development" | "IDE" => 12,
+            "FileManager" | "TextEditor" | "Education" | "Science" => 6,
+            _ => 0,
+        };
+    }
+    if app.categories.is_empty() {
+        score -= 10;
+    }
+    score
+}
+
 /// Pure root builder shared between live root and `proof-page-root.png`.
 fn build_root_entries(
     apps: &[DesktopApp],
@@ -875,13 +959,22 @@ fn build_root_entries(
             favs.iter().map(|(id, _, _)| id.as_str()).collect();
         let mut sugg_apps: Vec<&DesktopApp> = apps.iter()
             .filter(|a| !fav_ids.contains(a.id.as_str()))
+            .filter(|a| is_cold_suggestion(a, usage.boost(&a.id, now)))
             .collect();
         sugg_apps.sort_by(|a, b| {
             usage.boost(&b.id, now).cmp(&usage.boost(&a.id, now))
                 .then(PINNED_DESKTOP_IDS.contains(&b.id.as_str())
                     .cmp(&PINNED_DESKTOP_IDS.contains(&a.id.as_str())))
+                .then(cold_rank(b).cmp(&cold_rank(a)))
                 .then(a.name.cmp(&b.name))
         });
+        // One slot per executable: LibreOffice Start Center/Writer/
+        // Calc variants must not eat the whole Suggestions list.
+        {
+            let mut seen_exec: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            sugg_apps.retain(|a| seen_exec.insert(exec_base(&a.exec)));
+        }
         let mut sugg: Vec<RootEntry> = Vec::new();
         for app in sugg_apps.into_iter().take(4) {
             let mut lr = LauncherRow::new(&app.name,
@@ -2144,22 +2237,46 @@ impl App {
             self.last_widget_tick = Instant::now();
             let cpu = self.cpu_sampler.sample();
             let date = calendar_date_label();
-            let mut changed = cpu != self.cached_cpu || date != self.cached_date;
+            let changed = cpu != self.cached_cpu || date != self.cached_date;
             self.cached_cpu = cpu;
             self.cached_date = date;
-            if self.last_media_probe.elapsed() >= Duration::from_secs(2) {
+            // Media probe runs on a worker (playerctl has a hard
+            // timeout there too); UI renders the latest snapshot.
+            if self.media_rx.is_none()
+                && self.last_media_probe.elapsed() >= Duration::from_secs(2)
+            {
                 self.last_media_probe = Instant::now();
-                let media = probe_media();
-                if media != self.media {
-                    self.media = media;
-                    changed = true;
-                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.media_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(probe_media());
+                });
             }
             if self.cal_loaded.elapsed() >= Duration::from_secs(60) {
                 self.refresh_calendar();
-                changed = true;
             }
             if changed {
+                self.mark_panel_dirty();
+            }
+        }
+        // Collect finished media/calendar workers; never block.
+        if let Some(rx) = &self.media_rx {
+            if let Ok(media) = rx.try_recv() {
+                self.media_rx = None;
+                if media != self.media {
+                    self.media = media;
+                    self.mark_panel_dirty();
+                }
+            }
+        }
+        if let Some(rx) = &self.cal_rx {
+            if let Ok(load) = rx.try_recv() {
+                self.cal_rx = None;
+                self.cal_events = load.events;
+                self.cal_files = load.valid_files;
+                self.cal_invalid_files = load.invalid_files;
+                self.cal_loaded = Instant::now();
+                self.rows_cache = None;
                 self.mark_panel_dirty();
             }
         }
@@ -2475,26 +2592,76 @@ impl App {
         }
     }
 
-    fn launch_app(&mut self, id: &str) {
-        self.record_usage(id);
-        if let Some(app) = self.apps.iter().find(|a| a.id == id).cloned() {
-            // Strip desktop field codes (%U, %f, ...) before spawn.
-            let parts: Vec<&str> = app.exec.split_whitespace()
-                .filter(|p| !p.starts_with('%')).collect();
-            if let Some((cmd, args)) = parts.split_first() {
-                let _ = Command::new(cmd).args(args).spawn();
+    /// Record usage only after the process actually spawns: a
+    /// broken .desktop entry must not climb Suggestions.
+    fn launch_app(&mut self, id: &str) -> bool {
+        let Some(app) = self.apps.iter().find(|a| a.id == id).cloned() else {
+            return false;
+        };
+        // Strip desktop field codes (%U, %f, ...) before spawn.
+        let parts: Vec<&str> = app.exec.split_whitespace()
+            .filter(|p| !p.starts_with('%')).collect();
+        let Some((cmd, args)) = parts.split_first() else {
+            return false;
+        };
+        match Command::new(cmd).args(args).spawn() {
+            Ok(_) => {
+                self.record_usage(id);
+                true
+            }
+            Err(e) => {
+                eprintln!("launch failed for {id}: {e}");
+                self.set_status(format!("Could not open {}", app.name));
+                false
             }
         }
     }
 
     fn record_usage(&mut self, id: &str) {
-        if id.is_empty() {
+        if id.is_empty() || !self.usage.enabled {
             return;
         }
         self.usage.record(id, now_unix());
         if let Err(e) = self.usage.save() {
             eprintln!("usage save failed: {e}");
         }
+        self.rows_cache = None;
+    }
+    fn clear_usage(&mut self) {
+        let snapshot = self.usage.clone();
+        self.usage.clear();
+        match self.usage.save() {
+            Ok(()) => {
+                self.rows_cache = None;
+                self.set_status("Usage history cleared");
+            }
+            Err(e) => {
+                self.usage = snapshot;
+                eprintln!("usage clear save failed: {e}");
+                self.set_status("Could not clear usage history (save failed)");
+            }
+        }
+        self.mark_panel_dirty();
+    }
+    fn toggle_usage(&mut self) {
+        let snapshot = self.usage.clone();
+        self.usage.enabled = !self.usage.enabled;
+        match self.usage.save() {
+            Ok(()) => {
+                self.rows_cache = None;
+                self.set_status(if self.usage.enabled {
+                    "Usage history resumed"
+                } else {
+                    "Usage history paused"
+                });
+            }
+            Err(e) => {
+                self.usage = snapshot;
+                eprintln!("usage toggle save failed: {e}");
+                self.set_status("Could not change usage history (save failed)");
+            }
+        }
+        self.mark_panel_dirty();
     }
     fn toggle_tile(&mut self, tile: Tile) {
         let name = match tile {
@@ -2772,11 +2939,12 @@ impl App {
                                 is_favorite: self.store.is_favorite(app_id),
                                 favorites_full: self.store.favorites_full_in(&installed),
                                 disabled,
+                                usage_enabled: self.usage.enabled,
                                 ..Default::default()
                             };
                             matcha_launcher_extras::modk::actions_for(ModkPage::Launcher, &ctx)
                         }
-                        RootAction::Row(row) => pg::page_actions(PageId::Root, Some(row), &self.store),
+                        RootAction::Row(row) => pg::page_actions_with_usage(PageId::Root, Some(row), &self.store, self.usage.enabled),
                         RootAction::Extra(activatable) => {
                             if !*activatable {
                                 return Vec::new();
@@ -2787,13 +2955,14 @@ impl App {
                                         let ctx = ActionContext {
                                             has_copy_text: extra.copy_text.is_some(),
                                             disabled,
+                                            usage_enabled: self.usage.enabled,
                                             ..Default::default()
                                         };
                                         matcha_launcher_extras::modk::actions_for(ModkPage::Translate, &ctx)
                                     }
                                     RowKind::Calculator | RowKind::Unit | RowKind::Date => {
                                         if let Some(row) = self.extra_page_row() {
-                                            pg::page_actions(PageId::Calculator, Some(&row), &self.store)
+                                            pg::page_actions_with_usage(PageId::Calculator, Some(&row), &self.store, self.usage.enabled)
                                         } else {
                                             Vec::new()
                                         }
@@ -2805,11 +2974,11 @@ impl App {
                             }
                         }
                     },
-                    None => pg::page_actions(PageId::Root, None, &self.store),
+                    None => pg::page_actions_with_usage(PageId::Root, None, &self.store, self.usage.enabled),
                 }
             }
             Panel::Launcher | Panel::Clipboard => {
-                pg::page_actions(self.page, self.selected_row().as_ref(), &self.store)
+                pg::page_actions_with_usage(self.page, self.selected_row().as_ref(), &self.store, self.usage.enabled)
             }
             Panel::AppGrid => {
                 let target = self.grid.selected_app().map(|a| a.id.clone());
@@ -2820,6 +2989,7 @@ impl App {
                     is_favorite: is_fav,
                     favorites_full: self.store.favorites_full_in(&installed),
                     disabled,
+                    usage_enabled: self.usage.enabled,
                     ..Default::default()
                 };
                 matcha_launcher_extras::modk::actions_for(ModkPage::Launcher, &ctx)
@@ -2946,6 +3116,14 @@ impl App {
             self.mark_panel_dirty();
             return;
         }
+        if matches!(id, "clear-usage" | "toggle-usage") {
+            if id == "clear-usage" {
+                self.clear_usage();
+            } else {
+                self.toggle_usage();
+            }
+            return;
+        }
         if matches!(self.state.panel, Panel::Launcher | Panel::Clipboard)
             && !matches!(id, "open" | "settings" | "app-grid" | "favorite" | "unfavorite")
         {
@@ -2982,8 +3160,8 @@ impl App {
                 }
                 self.mark_panel_dirty();
             }
-            "app-grid" => self.run_command_id("tool:app-grid", qh),
-            "settings" => self.run_command_id("fn:settings", qh),
+            "app-grid" => { self.run_command_id("tool:app-grid", qh); }
+            "settings" => { self.run_command_id("fn:settings", qh); }
             "favorite" | "unfavorite" => {
                 let app_id = target.and_then(|t| match t {
                     ModkTarget::App(a) => Some(a),
@@ -3187,8 +3365,10 @@ impl App {
                 &self.windows,
                 &self.wlr_window_ids,
             ),
+            // Agenda/root search: upcoming or ongoing only; elapsed
+            // timed events today never occupy agenda slots.
             calendar: self.cal_events.iter()
-                .filter(|e| e.start_days >= td)
+                .filter(|e| e.is_upcoming(td, minutes_now()))
                 .take(60)
                 .map(|e| pg::CalendarEntry {
                     id: e.id.clone(),
@@ -3202,19 +3382,36 @@ impl App {
             calendar_sources: vec![
                 ("Google Calendar".into(), google_state().label()),
                 ("Local ICS".into(), if self.cal_files > 0 {
-                    format!("{} file(s) in {}", self.cal_files, calendar_dir().display())
+                    let invalid = if self.cal_invalid_files > 0 {
+                        format!(", {} invalid", self.cal_invalid_files)
+                    } else {
+                        String::new()
+                    };
+                    format!("{} file(s){invalid} in {}",
+                            self.cal_files, calendar_dir().display())
+                } else if self.cal_invalid_files > 0 {
+                    format!("{} invalid .ics file(s) in {}",
+                            self.cal_invalid_files, calendar_dir().display())
                 } else {
                     format!("No .ics files in {}", calendar_dir().display())
                 }),
             ],
         }
     }
+    /// Calendar scan/parse on a worker thread; the UI keeps
+    /// rendering the previous snapshot until the load lands.
+    /// Bounded inside `load_local_calendar` (files/bytes/events).
     fn refresh_calendar(&mut self) {
-        let (events, files) =
-            load_local_calendar(today_days(), 62, local_utc_offset_min());
-        self.cal_events = events;
-        self.cal_files = files;
+        if self.cal_rx.is_some() {
+            return;
+        }
         self.cal_loaded = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.cal_rx = Some(rx);
+        let (td, off) = (today_days(), local_utc_offset_min());
+        std::thread::spawn(move || {
+            let _ = tx.send(load_local_calendar(td, 62, off));
+        });
     }
     fn calendar_month_view(&self) -> (String, Vec<panels::CalDay>, String) {
         use matcha_shell_ui::live_data::{civil_from_days, days_from_civil, weekday_of, MONTHS};
@@ -3235,30 +3432,39 @@ impl App {
                 has_event: event_days.contains(&d),
             }
         }).collect();
-        let source_label = match google_state() {
-            GoogleState::NotConnected if self.cal_files == 0 => {
-                "No calendar source · Sources tab to connect".to_string()
-            }
-            GoogleState::NotConnected => {
-                format!("Local ICS · {} file(s)", self.cal_files)
-            }
-            other => other.label(),
+        // Google stub is never a source; only valid local ICS is.
+        let source_label = if self.cal_files > 0 {
+            let invalid = if self.cal_invalid_files > 0 {
+                format!(" · {} invalid", self.cal_invalid_files)
+            } else {
+                String::new()
+            };
+            format!("Local ICS · {} file(s){invalid} · Google not connected",
+                    self.cal_files)
+        } else if self.cal_invalid_files > 0 {
+            format!("Calendar import failed · {} invalid .ics file(s)",
+                    self.cal_invalid_files)
+        } else {
+            "No calendar source · Sources tab to connect".to_string()
         };
         (format!("{} {}", MONTHS[(t.month - 1) as usize], t.year), days, source_label)
     }
     fn widget_snapshot(&self) -> WidgetSnapshot {
         let td = today_days();
         let upcoming: Vec<&CalEvent> = self.cal_events.iter()
-            .filter(|e| e.start_days >= td)
+            .filter(|e| e.is_upcoming(td, minutes_now()))
             .take(2)
             .collect();
-        let empty_label = if self.cal_files == 0
-            && google_state() == GoogleState::NotConnected {
-            "No calendar source".to_string()
-        } else if upcoming.is_empty() {
-            "No events coming up".to_string()
-        } else {
+        // A token file / malformed ICS never turns "no source" into
+        // "no events": only a valid ICS source can be empty.
+        let empty_label = if !upcoming.is_empty() {
             String::new()
+        } else if self.cal_files > 0 {
+            "No events coming up".to_string()
+        } else if self.cal_invalid_files > 0 {
+            "Calendar import failed".to_string()
+        } else {
+            "No calendar source".to_string()
         };
         WidgetSnapshot {
             cpu: self.cached_cpu.map(|p| CpuWidget { percent: p }),
@@ -3281,24 +3487,31 @@ impl App {
                 }).collect(),
                 empty_label,
             }),
-            weather: self.weather.as_ref().map(|w| WeatherWidget {
-                temp: format!("{}°", w.temp_f.round() as i64),
-                city: w.city.clone(),
-                condition: w.condition.clone(),
-                high_low: format!("H:{}° L:{}°",
-                    w.high_f.round() as i64, w.low_f.round() as i64),
-                stale_label: w.stale_label(now_unix()),
-            }),
+            // MATCHA_WEATHER=off hides even the cached card.
+            weather: if std::env::var("MATCHA_WEATHER")
+                .map(|v| v == "off").unwrap_or(false) {
+                None
+            } else {
+                self.weather.as_ref().map(|w| WeatherWidget {
+                    temp: format!("{}°", w.temp_f.round() as i64),
+                    city: w.city.clone(),
+                    condition: w.condition.clone(),
+                    high_low: w.high_low_label(),
+                    stale_label: w.stale_label(now_unix()),
+                })
+            },
             media: Some(match &self.media {
                 MediaState::Playing { artist, title } => MediaWidget {
-                    artist: artist.clone(), title: title.clone(), playing: true,
+                    artist: artist.clone(), title: title.clone(),
+                    playing: true, paused: false,
                 },
                 MediaState::Paused { artist, title } => MediaWidget {
-                    artist: format!("{artist} · Paused"),
-                    title: title.clone(), playing: true,
+                    artist: artist.clone(), title: title.clone(),
+                    playing: false, paused: true,
                 },
                 MediaState::NotPlaying => MediaWidget {
-                    artist: String::new(), title: String::new(), playing: false,
+                    artist: String::new(), title: String::new(),
+                    playing: false, paused: false,
                 },
             }),
         }
@@ -3398,10 +3611,10 @@ impl App {
         let date = format!("{:04}-{:02}-{:02}", t.year, t.month, t.day);
         pg::expand_snippet(&sn.body, &date, &clip)
     }
-    fn run_command_id(&mut self, id: &str, qh: &QueueHandle<Self>) {
+    fn run_command_id(&mut self, id: &str, qh: &QueueHandle<Self>) -> bool {
         if !self.store.is_enabled(id) {
             self.set_status("Command is disabled (re-enable in Extensions)");
-            return;
+            return false;
         }
         if let Some(slug) = id.strip_prefix("page:") {
             if let Some(page) = PageId::from_slug(slug) {
@@ -3409,7 +3622,7 @@ impl App {
                     let _ = self.daemon(&["launcher", "show"]);
                 }
                 self.enter_page(page);
-                return;
+                return true;
             }
         }
         match id {
@@ -3448,8 +3661,12 @@ impl App {
                 });
                 self.mark_panel_dirty();
             }
-            _ => self.mark_panel_dirty(),
+            _ => {
+                self.mark_panel_dirty();
+                return false;
+            }
         }
+        true
     }
     fn extra_page_row(&self) -> Option<PageRow> {
         let extra = matcha_launcher_extras::rows::extra_row(&self.state.query, today())?;
@@ -3506,7 +3723,6 @@ impl App {
             return;
         }
         if id == "cal:google" {
-            self.record_usage("page:calendar");
             self.set_status(google_connect_instructions());
             self.mark_panel_dirty();
         } else if id == "cal:ics" {
@@ -3522,8 +3738,9 @@ impl App {
                 }
             }
         } else if id.starts_with("page:") || id.starts_with("tool:") || id.starts_with("fn:") {
-            self.record_usage(id);
-            self.run_command_id(id, qh);
+            if self.run_command_id(id, qh) {
+                self.record_usage(id);
+            }
         } else if let Some(glyph) = id.strip_prefix("emoji:") {
             if self.copy_text(glyph).delivered_to_clipboard() {
                 self.hide_panel(qh);
@@ -3833,7 +4050,9 @@ impl App {
     }
     fn run_page_action_with_target(&mut self, id: &str, target: Option<ModkTarget>, qh: &QueueHandle<Self>) {
         if id.starts_with("page:") || id.starts_with("tool:") || id.starts_with("fn:") {
-            self.run_command_id(id, qh);
+            if self.run_command_id(id, qh) {
+                self.record_usage(id);
+            }
             return;
         }
         let frozen_window = target.as_ref().and_then(|t| match t {
@@ -3863,9 +4082,7 @@ impl App {
         match id {
             "refresh-calendar" => {
                 self.refresh_calendar();
-                self.set_status(format!(
-                    "Calendar refreshed · {} event(s), {} ICS file(s)",
-                    self.cal_events.len(), self.cal_files));
+                self.set_status("Refreshing calendar…");
                 self.mark_panel_dirty();
             }
             "connect-google" => {
@@ -3879,12 +4096,8 @@ impl App {
                 self.set_status(format!("Drop .ics files in {}", dir.display()));
                 self.mark_panel_dirty();
             }
-            "clear-usage" => {
-                self.usage.clear();
-                let _ = self.usage.save();
-                self.set_status("Usage history cleared");
-                self.mark_panel_dirty();
-            }
+            "clear-usage" => self.clear_usage(),
+            "toggle-usage" => self.toggle_usage(),
             "primary" => {
                 if let Some((gen_id, _)) = frozen_window {
                     if self.activate_window_by_handle(&gen_id) {
@@ -5614,13 +5827,16 @@ fn main() {
         usage: UsageStore::load(),
         cal_events: Vec::new(),
         cal_files: 0,
+        cal_invalid_files: 0,
         cal_loaded: Instant::now() - Duration::from_secs(3600),
+        cal_rx: None,
         weather: WeatherCache::load(),
         weather_fetching: false,
         last_weather_fetch: Instant::now() - Duration::from_secs(3600),
         weather_rx: None,
         media: MediaState::NotPlaying,
         last_media_probe: Instant::now() - Duration::from_secs(10),
+        media_rx: None,
         battery: battery_status(),
         last_battery_probe: Instant::now(),
         last_panel: Panel::None,
@@ -5665,6 +5881,9 @@ fn main() {
              app.apps.len(), app.dock_apps.len(), app.text.font_report().summary());
     app.make_surface(&qh, Kind::Bar);
     app.make_surface(&qh, Kind::Dock);
+    // First calendar load on a worker so root widgets/agenda have
+    // real data on first open without blocking startup.
+    app.refresh_calendar();
     loop {
         event_queue.flush().ok();
         if let Some(guard) = event_queue.prepare_read() {
@@ -5924,10 +6143,7 @@ fn proof(dir: &std::path::Path) {
                                 &store, &data, today());
         assert!(!rows.is_empty(), "empty proof for {:?}", sp.id);
         let mut scene = if sp.id == PageId::Root {
-            let mut proof_usage = UsageStore::default();
-            for id in proof_apps.iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
-                proof_usage.record(&id, now_unix());
-            }
+            let proof_usage = UsageStore::default(); // cold start
             let (root_favs, root_entries) = build_root_entries(
                 &proof_apps, &store, &data, &icon_paths, "", today(), &proof_usage, now_unix());
             let fav_shown = matcha_render::scene::root_layout(
@@ -5974,7 +6190,8 @@ fn proof(dir: &std::path::Path) {
                     stale_label: "Stale · 2h old".into(),
                 }),
                 media: Some(MediaWidget {
-                    artist: String::new(), title: String::new(), playing: false,
+                    artist: String::new(), title: String::new(),
+                    playing: false, paused: false,
                 }),
             };
             let all_scene = launcher_live_with_prompt(
@@ -6258,6 +6475,30 @@ fn proof_menubar_live(dir: &std::path::Path, icons: &mut IconCache, text: &mut T
     tbg.quads.extend(t_bar.quads); tbg.texts.extend(t_bar.texts); tbg.icons.extend(t_bar.icons);
     tbg.quads.extend(pill.quads); tbg.texts.extend(pill.texts); tbg.icons.extend(pill.icons);
     write_2x("proof-tooltip-live.png", &tbg, icons, text);
+
+    // 4. Battery strip: charging 10/50/100 + Full + discharging 10
+    // through the real tint pipeline (fill tracks charge, bolt is a
+    // transparent knockout, Full has no bolt).
+    let batt_status = vec![
+        BarStatusItem::new(StatusGlyph::BatteryCharging(10)),
+        BarStatusItem::new(StatusGlyph::BatteryCharging(50)),
+        BarStatusItem::new(StatusGlyph::BatteryCharging(100)),
+        BarStatusItem::new(StatusGlyph::Battery(100)),
+        BarStatusItem::new(StatusGlyph::Battery(10)),
+        BarStatusItem::new(StatusGlyph::Wifi),
+        BarStatusItem::new(StatusGlyph::Volume),
+    ];
+    let mut batt_cache = BarWidthCache::default();
+    let batt_content = build_bar_content(
+        "Files", "Thu Dec 24  10:12 PM", Vec::new(), batt_status,
+        text, &mut batt_cache, 2.0);
+    let (batt_bar, _) = menu_bar_layout(760.0, BarGlass::Scrim, &batt_content,
+                                        &BarState::default());
+    let mut bbg = Surface { logical_size: (760.0, 64.0), ..Default::default() };
+    bbg.quads.extend(batt_bar.quads);
+    bbg.texts.extend(batt_bar.texts);
+    bbg.icons.extend(batt_bar.icons);
+    write_2x("proof-menubar-battery-charging.png", &bbg, icons, text);
 }
 
 /// CPU frame-cost bench: scene build + transparent render, icons/text
@@ -6504,6 +6745,88 @@ mod interaction_regression_tests {
             && e.row.action.starts_with("event:")), "calendar event in root search");
     }
 
+
+    #[test]
+    fn cold_start_suggestions_real_apps_no_junk() {
+        let mk = |id: &str, name: &str, exec: &str, cats: &[&str], terminal: bool| {
+            let mut a = mk_app(id, name);
+            a.exec = exec.into();
+            a.categories = cats.iter().map(|c| c.to_string()).collect();
+            a.terminal = terminal;
+            a
+        };
+        let apps = vec![
+            mk("picom", "picom", "picom", &["Utility"], false),
+            mk("display-im6.q16", "ImageMagick (color depth=q16)",
+               "/usr/bin/display-im6.q16", &["Graphics"], false),
+            mk("vim", "Vim", "vim", &["Utility", "TextEditor"], true),
+            mk("libreoffice-startcenter", "LibreOffice",
+               "libreoffice", &["Office"], false),
+            mk("libreoffice-writer", "LibreOffice Writer",
+               "libreoffice --writer", &["Office", "WordProcessor"], false),
+            mk("steam", "Steam", "steam", &["Game"], false),
+            mk("ardia", "Ardia", "ardia", &["Network", "WebBrowser"], false),
+            mk("nm-applet", "Network", "nm-applet", &["Network"], false),
+            mk("org.gnome.Settings", "Settings", "gnome-control-center",
+               &["GNOME", "Settings", "System"], false),
+        ];
+        let mut store = PageStore::default();
+        store.favorites_initialized = true;
+        let (_, entries) = build_root_entries(&apps, &store, &PageData::default(),
+            &HashMap::new(), "", tday(), &UsageStore::default(), now_unix());
+        let sugg: Vec<&str> = entries.iter().filter_map(|e| match &e.action {
+            RootAction::App(id) => Some(id.as_str()), _ => None }).collect();
+        assert!(!sugg.contains(&"picom"), "no picom: {sugg:?}");
+        assert!(!sugg.contains(&"display-im6.q16"), "no variants: {sugg:?}");
+        assert!(!sugg.contains(&"vim"), "no terminal apps: {sugg:?}");
+        assert!(!sugg.contains(&"nm-applet"), "no applets: {sugg:?}");
+        assert!(!sugg.contains(&"org.gnome.Settings"), "no settings: {sugg:?}");
+        // Real apps lead; one LibreOffice slot only.
+        assert!(sugg.contains(&"steam") && sugg.contains(&"ardia"), "{sugg:?}");
+        assert_eq!(sugg.iter().filter(|id| id.starts_with("libreoffice")).count(), 1,
+                   "exec dedupe: {sugg:?}");
+        // Actually launching a filtered app earns it a slot back.
+        let mut usage = UsageStore::default();
+        for _ in 0..3 { usage.record("vim", now_unix()); }
+        let (_, entries) = build_root_entries(&apps, &store, &PageData::default(),
+            &HashMap::new(), "", tday(), &usage, now_unix());
+        let sugg: Vec<&str> = entries.iter().filter_map(|e| match &e.action {
+            RootAction::App(id) => Some(id.as_str()), _ => None }).collect();
+        assert!(sugg.contains(&"vim"), "frecency overrides filter: {sugg:?}");
+    }
+
+    #[test]
+    fn usage_pause_clear_in_every_root_modk() {
+        // App rows (actions_for Launcher), page rows + empty root
+        // (page_actions Root), calculator extra row, translate row.
+        let app_ctx = ActionContext { is_app: true, ..Default::default() };
+        let sets: Vec<Vec<&str>> = vec![
+            matcha_launcher_extras::modk::actions_for(ModkPage::Launcher, &app_ctx)
+                .iter().map(|a| a.id).collect(),
+            pg::page_actions_with_usage(PageId::Root, None, &PageStore::default(), true)
+                .iter().map(|a| a.id).collect(),
+            pg::page_actions_with_usage(PageId::Calculator, None, &PageStore::default(), true)
+                .iter().map(|a| a.id).collect(),
+            matcha_launcher_extras::modk::actions_for(
+                ModkPage::Translate,
+                &ActionContext { has_copy_text: true, ..Default::default() })
+                .iter().map(|a| a.id).collect(),
+        ];
+        for ids in &sets {
+            assert!(ids.contains(&"toggle-usage"), "{ids:?}");
+            assert!(ids.contains(&"clear-usage"), "{ids:?}");
+        }
+        // Label follows persisted state.
+        let paused = pg::page_actions_with_usage(
+            PageId::Root, None, &PageStore::default(), false);
+        assert!(paused.iter().any(|a| a.id == "toggle-usage"
+            && a.label == "Resume Usage History"));
+        let active = pg::page_actions_with_usage(
+            PageId::Root, None, &PageStore::default(), true);
+        assert!(active.iter().any(|a| a.id == "toggle-usage"
+            && a.label == "Pause Usage History"));
+    }
+
     #[test]
     fn store_load_preserves_corrupt_and_warning_files() {
         let tmp = std::env::temp_dir().join(format!("matcha-store-test-{}", std::process::id()));
@@ -6533,6 +6856,7 @@ mod interaction_regression_tests {
             "favorite", "unfavorite", "app-grid", "settings", "swap", "copy-path",
             "copy-notification", "dismiss-notification", "clear-notifications",
             "refresh-calendar", "connect-google", "open-ics-folder", "clear-usage",
+            "toggle-usage",
         ];
         let mut store = PageStore::default();
         store.snippets.push(pg::SnippetEntry::new("s1", "S", "s", "b", false));

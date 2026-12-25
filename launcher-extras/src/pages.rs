@@ -1180,6 +1180,18 @@ pub fn rows_for(page: PageId, query: &str, filter: &str,
 pub fn page_actions(page: PageId, row: Option<&PageRow>, store: &PageStore)
     -> Vec<crate::modk::Action>
 {
+    page_actions_with_usage(page, row, store, true)
+}
+
+/// `page_actions` with the real usage-recording state so the
+/// Pause/Resume label is truthful in root/calculator Mod+K.
+pub fn page_actions_with_usage(
+    page: PageId,
+    row: Option<&PageRow>,
+    store: &PageStore,
+    usage_enabled: bool,
+) -> Vec<crate::modk::Action>
+{
     use crate::modk::{Action, Safety};
     let mut out: Vec<Action> = Vec::new();
     let primary = spec(page).primary_action;
@@ -1207,7 +1219,7 @@ pub fn page_actions(page: PageId, row: Option<&PageRow>, store: &PageStore)
                 ("page:functions", "Functions"),
                 ("fn:settings", "Open Settings"),
             ];
-            out.push(Action::simple("clear-usage", "Clear Usage History", None).sep());
+            out.extend(crate::modk::usage_actions(usage_enabled));
             let mut first_sep = true;
             for (id, label) in page_entries {
                 if !store.is_enabled(id) { continue; }
@@ -1242,6 +1254,7 @@ pub fn page_actions(page: PageId, row: Option<&PageRow>, store: &PageStore)
                 }
             }
             out.push(Action::simple("clear-calc", "Clear History", None).sep().safety(Safety::Confirm));
+            out.extend(crate::modk::usage_actions(usage_enabled));
         }
         PageId::Snippets => {
             if let Some(r) = row {
