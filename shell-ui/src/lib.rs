@@ -84,7 +84,9 @@ impl Panel {
         }
     }
     /// Visible panel rect inside the fullscreen catcher surface.
-    /// Control center / notifications hug the top-right under the bar;
+    /// Control center / notifications hug the top-right under the
+    /// bar; session anchors top-left under the Diamond mark (the
+    /// Apple-menu drop-down spot, x aligned with the mark pill);
     /// the rest center horizontally. Clamped inside small outputs.
     pub fn rect_in(self, surf_w: f32, surf_h: f32) -> (f32, f32, f32, f32) {
         if self == Panel::Lock {
@@ -95,11 +97,15 @@ impl Panel {
         let h = h.min(surf_h);
         let x = match self {
             Panel::ControlCenter | Panel::Notifications => (surf_w - w - 12.0).max(0.0),
+            // Anchored menu: left edge aligns with the menu-bar
+            // mark pill (x=8), not screen center.
+            Panel::Session => 8.0_f32.min((surf_w - w).max(0.0)),
             _ => ((surf_w - w) / 2.0).max(0.0),
         };
         let y = match self {
-            Panel::ControlCenter | Panel::Notifications => 40.0,
-            Panel::Settings | Panel::Session => ((surf_h - h) / 2.0).max(40.0),
+            // Under the 32px bar + 8px air, like CC/notifications.
+            Panel::ControlCenter | Panel::Notifications | Panel::Session => 40.0,
+            Panel::Settings => ((surf_h - h) / 2.0).max(40.0),
             _ => 110.0_f32.min((surf_h - h).max(0.0)),
         };
         (x, y.min((surf_h - h).max(0.0)), w, h)
@@ -281,6 +287,9 @@ mod tests {
         assert_eq!(Panel::ControlCenter.rect_in(1920.0, 1080.0).0, 1920.0 - 420.0 - 12.0);
         assert_eq!(Panel::Launcher.rect_in(1920.0, 1080.0).0, (1920.0 - 880.0) / 2.0);
         assert_eq!(Panel::Lock.rect_in(1920.0, 1080.0), (0.0, 0.0, 1920.0, 1080.0));
+        // Session is an anchored menu under the mark, never centered.
+        assert_eq!(Panel::Session.rect_in(1920.0, 1080.0), (8.0, 40.0, 400.0, 384.0));
+        assert_eq!(Panel::Session.rect_in(1280.0, 720.0).0, 8.0);
     }
     #[test]
     fn window_aggregation_and_matching() {

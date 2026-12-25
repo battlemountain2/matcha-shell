@@ -435,6 +435,10 @@ mod tests {
         assert_eq!(send(&mut s, "osd show volume 72")[3], "osd=volume:72:2");
         assert!(send(&mut s, "status").iter().any(|x| x == "osd=volume:72:2"));
         assert_eq!(send(&mut s, "osd show bogus 1")[3], "E_BAD_ARGS");
+        // Conditional hide with a stale seq must not kill a newer
+        // capsule; matching seq clears it (shell expiry path).
+        assert_eq!(send(&mut s, "osd hide 1")[3], "osd=volume:72:2");
+        assert_eq!(send(&mut s, "osd hide 2")[3], "osd=none");
         assert_eq!(send(&mut s, "osd hide")[3], "osd=none");
         // Media-key path: volume verb auto-shows the capsule.
         send(&mut s, "control-center volume 40");

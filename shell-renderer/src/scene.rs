@@ -413,8 +413,12 @@ pub fn menu_bar_layout(
     }
     s.input_regions.push(mark_pill);
     hits.push((mark_pill, BarHit::Session));
-    s.icons.push(IconItem::new(Rect::new(15.0, 7.0, 18.0, 18.0),
-                               owned_icon("launcher.svg")).headroom(2.0));
+    // Bare Diamond glyph (session-mark), not the launcher app
+    // tile: a plated icon reads as an app, the Apple-menu spot
+    // wants a glyph. 16px at x=16 (BAR_PAD_X optical left pad,
+    // centered in the 32px mark pill), 18px gap to the app name.
+    s.icons.push(IconItem::new(Rect::new(16.0, 8.0, 16.0, 16.0),
+                               owned_icon("session-mark.svg")).headroom(2.0));
     let mut x = BAR_PAD_X + 34.0;
     let mut left_hitbox_right = mark_pill.right();
 
@@ -1151,39 +1155,53 @@ pub fn footer_pill_parts(rect: Rect, chip: &str) -> (Rect, Rect) {
 /// Translucent macOS capsule material for footer controls, calibrated
 /// against Raycast's footer buttons: a dark translucent tint so the
 /// capsule reads as glass over the 0.68 panel (never an opaque slab),
-/// a whisper white wash, a specular top hairline, and a hollow rim.
-/// `emphasis` (primary action) only strengthens the wash; geometry,
-/// typography and baseline are identical for every footer control.
+/// a whisper white wash, and a concentric inset rim for the specular
+/// edge. The old straight specular hairline floated inside the
+/// capsule with hard ends; an inset rim (rect -1px, radius -1)
+/// follows the crown and stays concentric with the outer rim.
+/// `emphasis` (primary action) is visibly stronger than the quiet
+/// Actions capsule; geometry/typography/baseline are identical.
 pub fn draw_footer_capsule(s: &mut Surface, rect: Rect, emphasis: bool) {
     let radius = rect.h * 0.5;
     // Dark translucent tint: capsule separates from panel glass by value,
     // wallpaper hue still bleeds through (alpha well under panel 0.68).
     s.quads.push(Quad::new(rect, radius,
-        Color::hex(0x000000, if emphasis { 0.30 } else { 0.22 }), QuadKind::Solid));
+        Color::hex(0x000000, if emphasis { 0.34 } else { 0.20 }), QuadKind::Solid));
     s.quads.push(Quad::new(rect, radius,
-        Color::hex(0xffffff, if emphasis { 0.10 } else { 0.07 }), QuadKind::Solid));
-    // Specular top edge: inset hairline following the capsule crown.
-    s.quads.push(Quad::new(
-        Rect::new(rect.x + radius * 0.72, rect.y + 1.0,
-                  (rect.w - radius * 1.44).max(0.0), 1.0),
-        0.5, Color::hex(0xffffff, if emphasis { 0.16 } else { 0.11 }), QuadKind::Hairline));
+        Color::hex(0xffffff, if emphasis { 0.13 } else { 0.06 }), QuadKind::Solid));
+    // Concentric specular rim: inset exactly 1px, radius shrinks
+    // by the same 1px so the two rims never converge or cross.
+    let inset = Rect::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0, rect.h - 2.0);
+    s.quads.push(Quad::rim(inset, (radius - 1.0).max(0.0), 1.0,
+        Color::hex(0xffffff, if emphasis { 0.15 } else { 0.09 })));
     s.quads.push(Quad::rim(rect, radius, 1.0,
-        Color::hex(0xffffff, if emphasis { 0.10 } else { 0.07 })));
+        Color::hex(0xffffff, if emphasis { 0.16 } else { 0.07 })));
+}
+
+/// Recessed chip material shared by footer key chips and row alias
+/// pills: darker than its host capsule/row, hollow rim, capsule
+/// radius. One material so alias pills and kbd chips cannot drift
+/// into different-looking controls (alias was a flat white wash).
+pub fn draw_recessed_chip(s: &mut Surface, rect: Rect) {
+    let radius = rect.h * 0.5;
+    s.quads.push(Quad::new(rect, radius,
+        Color::hex(0x000000, 0.22), QuadKind::Solid));
+    s.quads.push(Quad::rim(rect, radius, 1.0,
+        Color::hex(0xffffff, 0.08)));
 }
 
 /// Draw one footer pill (label + key chip) on the capsule material.
 /// The chip is a recessed translucent capsule: darker than the pill,
 /// rim only, so the key reads inset like macOS/Raycast kbd chips.
+/// Chip vertical inset is (28-20)/2 = 4 and chip radius 10 =
+/// pill radius 14 - 4: concentric with the pill crown.
 pub fn draw_footer_pill(s: &mut Surface, rect: Rect, label: &str, chip: &str, emphasis: bool) {
     let (label_rect, chip_rect) = footer_pill_parts(rect, chip);
     draw_footer_capsule(s, rect, emphasis);
     // Same baseline for label and chip text (12px label, 11px chip).
     s.texts.push(TextItem::new(label_rect.x, rect.y + 7.0, label_rect.w,
         label, 12.0, if emphasis { primary() } else { secondary().with_alpha(0.95) }).weight(500));
-    s.quads.push(Quad::new(chip_rect, FOOTER_CHIP_RADIUS,
-        Color::hex(0x000000, 0.20), QuadKind::Solid));
-    s.quads.push(Quad::rim(chip_rect, FOOTER_CHIP_RADIUS, 1.0,
-        Color::hex(0xffffff, 0.07)));
+    draw_recessed_chip(s, chip_rect);
     s.texts.push(TextItem::new(chip_rect.x, rect.y + 7.5, chip_rect.w,
         chip, 11.0, secondary()).weight(500).center());
 }
@@ -1525,8 +1543,7 @@ pub fn launcher_live_with_prompt(
         }
         if let Some(alias) = &row.alias {
             if alias_x >= tx + 18.0 || row.subtitle.is_empty() {
-                s.quads.push(Quad::new(Rect::new(alias_x, y + 10.0, alias_w, 21.0), 10.5,
-                                       Color::hex(0xffffff, 0.08), QuadKind::Solid));
+                draw_recessed_chip(&mut s, Rect::new(alias_x, y + 10.0, alias_w, 21.0));
                 s.texts.push(TextItem::new(alias_x, y + 13.5, alias_w, alias, 11.0,
                                            primary().with_alpha(0.84)).weight(500).center());
             }
@@ -1727,7 +1744,6 @@ mod tests {
         assert!(long.w > primary.w);
     }
     #[test]
-    #[test]
     fn footer_pills_are_translucent_capsules() {
         // macOS/Raycast footer: capsule radius = h/2, every material
         // layer translucent (panel glass 0.68 shows through), chip
@@ -1741,11 +1757,26 @@ mod tests {
         assert!(s.quads.iter().all(|q| q.color.3 < 0.68),
                 "footer material must stay translucent: {:?}", s.quads.iter().map(|q| q.color.3).collect::<Vec<_>>());
         assert!(s.quads.iter().any(|q| q.rect == rect && q.radius == FOOTER_PILL_RADIUS));
-        assert!(s.quads.iter().any(|q| q.kind == QuadKind::Hairline && q.rect.y == rect.y + 1.0),
-                "specular top hairline");
+        // Specular edge is a concentric inset rim, never a straight
+        // hairline floating inside the capsule.
+        assert!(!s.quads.iter().any(|q| q.kind == QuadKind::Hairline),
+                "no straight specular hairline");
+        let inset = Rect::new(rect.x + 1.0, rect.y + 1.0, rect.w - 2.0, rect.h - 2.0);
+        assert!(s.quads.iter().any(|q| q.kind == QuadKind::Rim && q.rect == inset
+                && q.radius == FOOTER_PILL_RADIUS - 1.0),
+                "concentric inset specular rim");
+        // Primary capsule is visibly stronger than the quiet one.
+        let mut quiet = Surface::default();
+        draw_footer_pill(&mut quiet, rect, "Actions", "Mod+K", false);
+        let wash = |surf: &Surface| surf.quads.iter()
+            .filter(|q| q.rect == rect && q.color.0 > 0.9)
+            .map(|q| q.color.3).fold(0.0f32, f32::max);
+        assert!(wash(&s) > wash(&quiet), "primary emphasis {} vs quiet {}",
+                wash(&s), wash(&quiet));
         let (_, chip) = footer_pill_parts(rect, "\u{21b5}");
         assert!(s.quads.iter().any(|q| q.rect == chip && q.radius == FOOTER_CHIP_RADIUS));
     }
+    #[test]
     fn default_bar_tinted_glass_real_text_and_tray() {
         let s = menu_bar(1920.0, false, false);
         let g = s.quads.iter().find(|q| q.kind == QuadKind::Glass).unwrap();
@@ -1761,12 +1792,16 @@ mod tests {
         assert!(s.texts.iter().all(|t| t.size == BAR_TEXT_SIZE && t.y == BAR_TEXT_Y), "one size, one baseline");
         assert!(s.texts.iter().filter(|t| t.text != "Files").all(|t| t.weight == 500));
         assert!(s.texts.iter().any(|t| t.text.contains("PM") && !t.mono), "Geist clock");
-        assert_eq!(s.icons.len(), 6, "5 owned status glyphs + owned control center");
-        assert!(s.icons[..5].iter().all(|i| i.tint.is_some()), "status glyphs tinted primary");
-        assert!(s.icons[..5].iter().all(|i| i.path.to_string_lossy().contains("status-")),
+        // Bare Diamond mark first (16px glyph at the 16px pad),
+        // then 5 owned status glyphs + owned control center.
+        assert_eq!(s.icons.len(), 7, "mark + 5 status glyphs + control center");
+        assert!(s.icons[0].path.ends_with("session-mark.svg"));
+        assert_eq!(s.icons[0].rect, Rect::new(16.0, 8.0, 16.0, 16.0));
+        assert!(s.icons[1..6].iter().all(|i| i.tint.is_some()), "status glyphs tinted primary");
+        assert!(s.icons[1..6].iter().all(|i| i.path.to_string_lossy().contains("status-")),
                 "owned status masters, never Breeze symbolic fixtures");
-        assert!(s.icons[5].tint.is_none(), "owned CC icon untouched");
-        assert!(s.icons[5].path.ends_with("control-center.svg"));
+        assert!(s.icons[6].tint.is_none(), "owned CC icon untouched");
+        assert!(s.icons[6].path.ends_with("control-center.svg"));
     }
     #[test]
     fn tinted_bar_glass_is_052() {
@@ -1858,7 +1893,7 @@ mod tests {
         };
         let (s, hits) = menu_bar_layout(1280.0, BarGlass::Tinted, &content, &BarState::default());
         assert_eq!(s.icons.len(), 2, "Diamond mark + control center when tray empty");
-        assert!(s.icons[0].path.ends_with("launcher.svg"), "Diamond Facet mark first");
+        assert!(s.icons[0].path.ends_with("session-mark.svg"), "bare Diamond mark first");
         assert!(s.icons[1].path.ends_with("control-center.svg"));
         assert!(hits.iter().any(|(_, h)| *h == BarHit::Session));
         assert!(!hits.iter().any(|(_, h)| matches!(h, BarHit::Tray(_) | BarHit::TrayOverflow)));

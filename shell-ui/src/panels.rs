@@ -832,29 +832,36 @@ pub fn overview(windows: &[WindowInfo], workspace: u32, source: &str,
     s
 }
 
-/// OSD capsule 300x68: translucent glass (0.68, same material as
+/// OSD capsule 308x68: translucent glass (0.68, same material as
 /// every panel), owned glyph in a wash circle, label + percent,
 /// 16-segment level bar (macOS blocks). Click-through: input
 /// regions empty, no keyboard, auto-hide is the shell's timer.
+/// Geometry: 16px insets both sides (glyph circle left, bar and
+/// percent end at the right inset); label/bar block optically
+/// centered against the glyph circle, not top-heavy.
 pub fn osd(state: surfaces_core::osd::OsdState, solid: bool) -> Surface {
-    use surfaces_core::osd::{OSD_H, OSD_SEGMENTS, OSD_W};
+    use surfaces_core::osd::{OSD_BAR_W, OSD_GLYPH_D, OSD_H, OSD_PAD_X,
+                             OSD_SEGMENTS, OSD_TEXT_X, OSD_W};
     let mut s = panel_surface(OSD_W, OSD_H, solid, OSD_H * 0.5);
     s.input_regions.clear();
     // Glyph circle, CC grammar (wash fill + tinted owned glyph).
-    let (cx, cy, d) = (36.0, OSD_H * 0.5, 40.0);
+    let (cx, cy, d) = (OSD_PAD_X + OSD_GLYPH_D * 0.5, OSD_H * 0.5, OSD_GLYPH_D);
     s.quads.push(Quad::new(Rect::new(cx - d / 2.0, cy - d / 2.0, d, d), d / 2.0,
                            Color::hex(0xffffff, 0.10), QuadKind::Dot));
     let g = 21.0;
     s.icons.push(IconItem::new(Rect::new(cx - g / 2.0, cy - g / 2.0, g, g),
                                owned_icon(state.kind.icon(state.level)))
         .tinted(primary().with_alpha(0.94)).headroom(2.0));
-    s.texts.push(TextItem::new(66.0, 13.0, 150.0, state.kind.label(), 13.0, primary()).weight(600));
-    s.texts.push(TextItem::new(OSD_W - 76.0, 13.0, 52.0, &state.percent_label(), 13.0,
+    // Label + percent share one baseline; percent right edge and
+    // bar right edge both land on the 16px right inset.
+    s.texts.push(TextItem::new(OSD_TEXT_X, 15.0, 140.0, state.kind.label(), 13.0, primary()).weight(600));
+    s.texts.push(TextItem::new(OSD_W - OSD_PAD_X - 64.0, 15.0, 64.0, &state.percent_label(), 13.0,
                                secondary()).weight(500).right().mono());
-    // Segment bar: filled = primary, empty = faint wash; 2px gaps.
-    let (bar_x, bar_y, bar_w, bar_h) = (66.0, 40.0, OSD_W - 66.0 - 24.0, 6.0);
-    let gap = 2.0;
-    let seg_w = (bar_w - gap * (OSD_SEGMENTS as f32 - 1.0)) / OSD_SEGMENTS as f32;
+    // Segment bar: filled = primary, empty = faint wash; 3px gaps,
+    // radius 2.5 so segments read as blocks, not dots.
+    let (bar_x, bar_y, bar_h) = (OSD_TEXT_X, 42.0, 7.0);
+    let gap = 3.0;
+    let seg_w = (OSD_BAR_W - gap * (OSD_SEGMENTS as f32 - 1.0)) / OSD_SEGMENTS as f32;
     let filled = state.filled_segments();
     for i in 0..OSD_SEGMENTS {
         let x = bar_x + i as f32 * (seg_w + gap);
@@ -863,15 +870,17 @@ pub fn osd(state: surfaces_core::osd::OsdState, solid: bool) -> Surface {
         } else {
             Color::hex(0xffffff, 0.16)
         };
-        s.quads.push(Quad::new(Rect::new(x, bar_y, seg_w, bar_h), 3.0, color, QuadKind::Solid));
+        s.quads.push(Quad::new(Rect::new(x, bar_y, seg_w, bar_h), 2.5, color, QuadKind::Solid));
     }
     s
 }
 
-/// Session/power panel 400x384: macOS Apple-menu tail. Rows share
-/// the launcher row grammar (selection wash, glyph circle, title +
+/// Session/power panel 400x384: macOS Apple-menu tail, anchored
+/// under the menu-bar mark (Panel::rect_in). Rows share the
+/// launcher row grammar (selection wash, glyph circle, title +
 /// subtitle); an armed destructive row turns into its confirm
-/// state in place — no second dialog, Esc backs out.
+/// state in place — no second dialog, Esc backs out. Lock renders
+/// disabled (dim, unselectable) until PAM unlock exists.
 pub const SESSION_W: f32 = 400.0;
 pub const SESSION_H: f32 = 384.0;
 pub const SESSION_ROW_TOP: f32 = 76.0;
@@ -884,13 +893,16 @@ pub fn session(menu: &surfaces_core::session::SessionMenu,
                user: &str, status: Option<&str>, solid: bool) -> Surface {
     use surfaces_core::session::SessionAction;
     let mut s = panel_surface(SESSION_W, SESSION_H, solid, 24.0);
-    s.icons.push(IconItem::new(Rect::new(24.0, 20.0, 28.0, 28.0),
-                               owned_icon("launcher.svg")).headroom(2.0));
-    s.texts.push(TextItem::new(62.0, 25.0, 300.0, user, 15.0, primary()).weight(600));
+    // Bare Diamond mark (same glyph as the menu bar, no app tile).
+    s.icons.push(IconItem::new(Rect::new(24.0, 22.0, 24.0, 24.0),
+                               owned_icon("session-mark.svg")).headroom(2.0));
+    s.texts.push(TextItem::new(60.0, 25.0, SESSION_W - 84.0, &trunc(user, 34),
+                               15.0, primary()).weight(600));
     for (i, action) in SessionAction::ALL.iter().enumerate() {
         let r = session_row_rect(i);
         let armed = menu.armed == Some(*action);
-        if i == menu.selected {
+        let enabled = action.enabled();
+        if enabled && i == menu.selected {
             s.quads.push(Quad::new(r, 14.0,
                 if armed { Color::hex(0xec877d, 0.20) }
                 else { Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA) },
@@ -898,25 +910,44 @@ pub fn session(menu: &surfaces_core::session::SessionMenu,
         }
         let (cx, cy, d) = (r.x + 30.0, r.y + r.h * 0.5, 38.0);
         s.quads.push(Quad::new(Rect::new(cx - d / 2.0, cy - d / 2.0, d, d), d / 2.0,
-            if armed { Color::hex(0xec877d, 0.85) } else { Color::hex(0xffffff, 0.10) },
+            if armed { Color::hex(0xec877d, 0.85) }
+            else if enabled { Color::hex(0xffffff, 0.10) }
+            else { Color::hex(0xffffff, 0.05) },
             QuadKind::Dot));
         let g = 19.0;
         s.icons.push(IconItem::new(Rect::new(cx - g / 2.0, cy - g / 2.0, g, g),
                                    owned_icon(action.icon()))
-            .tinted(if armed { Color::hex(0x2a1410, 1.0) } else { primary().with_alpha(0.94) })
+            .tinted(if armed { Color::hex(0x2a1410, 1.0) }
+                    else if enabled { primary().with_alpha(0.94) }
+                    else { primary().with_alpha(0.38) })
             .headroom(2.0));
         let title = if armed { action.confirm_label() } else { action.label().to_string() };
         let sub = if armed { "Press Enter again to confirm · Esc cancels" }
                   else { action.subtitle() };
-        s.texts.push(TextItem::new(r.x + 62.0, r.y + 10.0, r.w - 78.0, &title, 14.0,
-                                   primary()).weight(600));
-        s.texts.push(TextItem::new(r.x + 62.0, r.y + 30.0, r.w - 78.0, sub, 12.0,
-                                   if armed { Color::hex(0xec877d, 0.95) } else { secondary() }));
+        s.texts.push(TextItem::new(r.x + 62.0, r.y + 10.0, r.w - 78.0, &trunc(&title, 36), 14.0,
+                                   if enabled { primary() } else { primary().with_alpha(0.45) })
+                       .weight(600));
+        // Armed subtitle is a lighter red on the red wash (contrast);
+        // disabled subtitle stays legible, just quiet.
+        s.texts.push(TextItem::new(r.x + 62.0, r.y + 30.0, r.w - 78.0, &trunc(sub, 44), 12.0,
+                                   if armed { Color::hex(0xf4b3aa, 1.0) }
+                                   else if enabled { secondary() }
+                                   else { secondary().with_alpha(0.72) })
+                       .weight(500));
     }
-    let foot = status.filter(|m| !m.is_empty())
-        .unwrap_or("Esc to cancel");
-    s.texts.push(TextItem::new(24.0, SESSION_H - 30.0, SESSION_W - 48.0, foot, 11.5,
-                               secondary().with_alpha(0.85)).center());
+    // Footer: status line if present, else the Esc hint — but not
+    // while a row is armed, whose subtitle already says Esc
+    // cancels (no duplicate Esc). Long status truncates instead
+    // of overflowing the panel.
+    let foot = match status.filter(|m| !m.is_empty()) {
+        Some(m) => Some(trunc(m, 56)),
+        None if menu.armed.is_none() => Some("Esc to cancel".to_string()),
+        None => None,
+    };
+    if let Some(foot) = foot {
+        s.texts.push(TextItem::new(24.0, SESSION_H - 30.0, SESSION_W - 48.0, &foot, 11.5,
+                                   secondary()).weight(500).center());
+    }
     s
 }
 
@@ -1100,10 +1131,15 @@ pub const PAGE_LIST_TOP: f32 = 144.0;
 pub const PAGE_ROW_H: f32 = 44.0;
 pub const PAGE_ROW_PITCH: f32 = 48.0;
 pub const PAGE_FOOTER_Y: f32 = PAGE_H - matcha_render::scene::FOOTER_BAR_H;
-pub const EMOJI_COLS: usize = 10;
-pub const EMOJI_CELL: f32 = 76.0;
+// Emoji grid density: 12 cols x 4 rows = 48 cells (whole curated
+// catalog visible, no scroll for the common case). 12*62 + 11*8 =
+// 832 = content width exactly, so side pads stay 24/24. Glyph
+// stays 36px; the cell shrinks around it instead of sparse air.
+pub const EMOJI_COLS: usize = 12;
+pub const EMOJI_CELL: f32 = 62.0;
+pub const EMOJI_CELL_H: f32 = 56.0;
 pub const EMOJI_GAP: f32 = 8.0;
-pub const EMOJI_PITCH: f32 = 78.0;
+pub const EMOJI_PITCH: f32 = EMOJI_CELL_H + EMOJI_GAP; // 64
 
 use matcha_launcher_extras::pages::{spec, DetailKind, PageId, PageRow};
 
@@ -1142,7 +1178,7 @@ pub fn emoji_cell_rect(vi: usize) -> Rect {
     let col = (vi % EMOJI_COLS) as f32;
     let r = (vi / EMOJI_COLS) as f32;
     Rect::new(24.0 + col * (EMOJI_CELL + EMOJI_GAP),
-              PAGE_LIST_TOP + r * EMOJI_PITCH, EMOJI_CELL, EMOJI_CELL - 6.0)
+              PAGE_LIST_TOP + r * EMOJI_PITCH, EMOJI_CELL, EMOJI_CELL_H)
 }
 
 /// Exact row/cell hit-test shared by pointer input and tests. Excludes
@@ -1313,7 +1349,8 @@ pub fn launcher_page_with_prompt(
                                        QuadKind::Selection));
             }
             let glyph = row.copy_text.as_deref().unwrap_or("");
-            s.texts.push(TextItem::new(cell.x, cell.y + 16.0, cell.w, glyph, 36.0,
+            // 36px glyph optically centered in the 56px cell.
+            s.texts.push(TextItem::new(cell.x, cell.y + 9.0, cell.w, glyph, 36.0,
                                        primary()).emoji().center());
             if row.pinned {
                 s.quads.push(Quad::new(Rect::new(cell.right() - 12.0, cell.y + 8.0, 6.0, 6.0),
@@ -1326,11 +1363,17 @@ pub fn launcher_page_with_prompt(
             let cat = row.detail.iter().find(|(k, _)| k == "Category")
                 .map(|(_, v)| v.as_str()).unwrap_or("");
             let kw = row.alias.as_deref().map(|a| format!("  ·  Keyword: {a}")).unwrap_or_default();
+            // Preview strip: 30px glyph and 13px label share an
+            // optical center line. Emoji ink sits low in its em
+            // box, so the glyph rides 11px above the label top and
+            // the label drops 3px — baselines read aligned instead
+            // of the label floating at the glyph's eye line.
             let preview_y = PAGE_FOOTER_Y - 40.0;
             let glyph = row.copy_text.as_deref().unwrap_or("");
-            s.texts.push(TextItem::new(24.0, preview_y - 9.0, 40.0, glyph, 30.0, primary()).emoji());
-            s.texts.push(TextItem::new(68.0, preview_y, PAGE_W - 92.0,
-                                       &format!("{name}  ·  {cat}{kw}"), 13.0, primary()).weight(500));
+            s.texts.push(TextItem::new(24.0, preview_y - 11.0, 40.0, glyph, 30.0, primary()).emoji());
+            s.texts.push(TextItem::new(68.0, preview_y + 3.0, PAGE_W - 92.0,
+                                       &trunc(&format!("{name}  ·  {cat}{kw}"), 72),
+                                       13.0, primary()).weight(500));
         }
     } else {
         let visible = page_visible_rows(page);
@@ -1374,8 +1417,8 @@ pub fn launcher_page_with_prompt(
             }
             if let Some(alias) = &row.alias {
                 if alias_x >= 68.0 + 40.0 {
-                    s.quads.push(Quad::new(Rect::new(alias_x, y + 11.0, alias_w, 22.0), 11.0,
-                                           Color::hex(0xffffff, 0.08), QuadKind::Solid));
+                    matcha_render::scene::draw_recessed_chip(
+                        &mut s, Rect::new(alias_x, y + 11.0, alias_w, 22.0));
                     s.texts.push(TextItem::new(alias_x, y + 15.0, alias_w, alias, 11.5,
                                                primary().with_alpha(0.84)).weight(500).center());
                 }
@@ -1913,5 +1956,42 @@ mod page_scene_tests {
         let ed = control_center_with_state(&cc, false, None, true, None);
         assert!(ed.texts.iter().any(|t| t.text == "Airplane Mode"));
         assert!(ed.texts.iter().any(|t| t.text == "Done"));
+    }
+
+    #[test]
+    fn session_osd_emoji_geometry_contracts() {
+        use surfaces_core::osd::{OsdKind, OsdState, OSD_PAD_X, OSD_W};
+        // Session: Lock disabled + honest subtitle, no duplicate Esc
+        // while armed, long status truncates inside the panel.
+        let mut menu = surfaces_core::session::SessionMenu::default();
+        menu.select(4);
+        let _ = menu.activate(); // armed Shut Down
+        let s = session(&menu, "Brayan", None, false);
+        assert!(s.texts.iter().any(|t| t.text == "Unavailable until PAM unlock lands"));
+        assert!(!s.texts.iter().any(|t| t.text == "Require password to return"));
+        assert_eq!(s.texts.iter().filter(|t| t.text.contains("Esc")).count(), 1,
+                   "exactly one Esc hint while armed");
+        assert!(s.icons[0].path.ends_with("session-mark.svg"), "bare mark, no tile");
+        let long = "Dry-run: loginctl terminate-session 1234567890abcdef (MATCHA_CONTROLS=live to enable)";
+        let s2 = session(&surfaces_core::session::SessionMenu::default(),
+                         "A very long user name that would overflow the header row",
+                         Some(long), false);
+        assert!(s2.texts.iter().all(|t| t.x + t.w <= SESSION_W + 0.01),
+                "no session text overflows: {:?}",
+                s2.texts.iter().map(|t| (t.text.clone(), t.x + t.w)).collect::<Vec<_>>());
+        assert!(s2.texts.iter().any(|t| t.text.ends_with('…')), "status truncates");
+        // OSD: bar + percent end at the right inset, glyph at left.
+        let o = osd(OsdState::new(OsdKind::Volume, 0.68, 1), false);
+        let segs: Vec<_> = o.quads.iter().filter(|q| q.rect.h == 7.0).collect();
+        assert_eq!(segs.len(), 16);
+        assert!((segs.last().unwrap().rect.right() - (OSD_W - OSD_PAD_X)).abs() < 0.01);
+        let pct = o.texts.iter().find(|t| t.text == "68%").unwrap();
+        assert!((pct.x + pct.w - (OSD_W - OSD_PAD_X)).abs() < 0.01);
+        // Emoji: 12x4 grid fills content width exactly, pads 24/24.
+        assert_eq!(page_visible_rows(PageId::Emoji), 48);
+        assert_eq!(emoji_cell_rect(11).right(), PAGE_W - 24.0);
+        assert_eq!(emoji_cell_rect(0).x, 24.0);
+        assert!(emoji_cell_rect(47).bottom() < PAGE_FOOTER_Y - 40.0,
+                "grid clears preview strip");
     }
 }

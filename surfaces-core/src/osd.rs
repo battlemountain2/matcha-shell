@@ -8,8 +8,16 @@
 //! the daemon owns the state, shell-ui renders and expires it.
 
 /// Capsule size (logical px), bottom-center above the dock.
-pub const OSD_W: f32 = 300.0;
+/// Geometry contract (panels::osd): 16px outer insets both sides,
+/// glyph circle 40px at left inset, text/bar column starts after
+/// the circle + 12px gap and ends at the right inset, so left and
+/// right air match instead of the old 16-vs-24 mismatch.
+pub const OSD_W: f32 = 308.0;
 pub const OSD_H: f32 = 68.0;
+pub const OSD_PAD_X: f32 = 16.0;
+pub const OSD_GLYPH_D: f32 = 40.0;
+pub const OSD_TEXT_X: f32 = OSD_PAD_X + OSD_GLYPH_D + 12.0; // 68
+pub const OSD_BAR_W: f32 = OSD_W - OSD_TEXT_X - OSD_PAD_X; // 224
 /// Bottom margin: clears dock slab (74) + dock margin (10) + air.
 pub const OSD_BOTTOM_MARGIN: f32 = 108.0;
 /// Visible lifetime after the last update (macOS ~1.5s).
@@ -115,6 +123,17 @@ pub fn osd_visible(shown_ms: u64, now_ms: u64) -> bool {
     now_ms.saturating_sub(shown_ms) < OSD_TTL_MS
 }
 
+/// Resurrect guard: the shell keeps a high-water `seen_seq` for the
+/// whole session. A status snapshot carrying an already-seen (or
+/// older) seq must never re-show an expired capsule — the daemon
+/// keeps reporting the last OSD until it is hidden, so comparing
+/// only against the currently-shown capsule resurrects it on the
+/// next status event after expiry. Only a strictly newer seq
+/// (a fresh media-key press) shows and resets the timer.
+pub fn osd_should_show(seen_seq: u64, incoming_seq: u64) -> bool {
+    incoming_seq > seen_seq
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +155,17 @@ mod tests {
         assert_eq!(OsdKind::Volume.icon(0.0), "status-volume-mute.svg");
         assert_eq!(OsdKind::Volume.icon(0.3), "status-volume-low.svg");
         assert_eq!(OsdKind::Volume.icon(0.9), "status-volume.svg");
+    }
+
+    #[test]
+    fn stale_seq_never_resurrects() {
+        assert!(osd_should_show(0, 1), "first show");
+        assert!(!osd_should_show(5, 5), "same seq replay after expiry");
+        assert!(!osd_should_show(5, 3), "older snapshot replay");
+        assert!(osd_should_show(5, 6), "fresh press coalesces");
+        // Geometry: symmetric outer insets, bar ends at right inset.
+        assert_eq!(OSD_TEXT_X + OSD_BAR_W, OSD_W - OSD_PAD_X);
+        assert_eq!(OSD_PAD_X + OSD_GLYPH_D + 12.0, OSD_TEXT_X);
     }
 
     #[test]

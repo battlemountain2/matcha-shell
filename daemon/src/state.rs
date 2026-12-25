@@ -46,7 +46,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("app-grid", VIS, "App grid from the dock launcher button", ""),
     ("overview", "toggle|show|hide|status|workspace N", "Workspace overview (Umbriel)", ""),
     ("session", VIS, "Session/power menu (lock, sleep, log out, restart, shut down)", ""),
-    ("osd", "show KIND PCT|hide|status", "Level capsule overlay (volume|muted|brightness|keyboard); auto-shows on media-key control verbs", ""),
+    ("osd", "show KIND PCT|hide [SEQ]|status", "Level capsule overlay (volume|muted|brightness|keyboard); auto-shows on media-key control verbs", ""),
     ("subscribe", "[SINCE_REVISION]", "Stream status events on revision change", ""),
 ];
 
@@ -821,6 +821,20 @@ impl State {
             ["osd", "hide"] => {
                 if self.osd.take().is_some() { self.bump(); }
                 one("osd=none")
+            }
+            // Conditional hide: the shell expires a capsule locally
+            // and asks the daemon to clear exactly that seq, so a
+            // newer media-key press that landed in between is not
+            // killed by the stale expiry (and the cleared state
+            // cannot resurrect on the next status snapshot).
+            ["osd", "hide", seq] => {
+                let seq: u64 = seq.parse().map_err(|_| bad())?;
+                if self.osd.map(|o| o.seq) == Some(seq) {
+                    self.osd = None;
+                    self.bump();
+                }
+                one(format!("osd={}",
+                    self.osd.map(|o| o.field()).unwrap_or_else(|| "none".into())))
             }
             ["osd", "status"] => one(format!("osd={}",
                 self.osd.map(|o| o.field()).unwrap_or_else(|| "none".into()))),

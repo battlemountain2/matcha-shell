@@ -14,7 +14,7 @@ composited over a gradient stand-in; Umbriel blur is never faked).
 | Launcher footer | Squarish 8px-radius white-wash pills, opaque-looking | Translucent macOS capsules (radius h/2): dark tint 0.22/0.30 + wash + specular top hairline + rim; key chip recessed capsule; menu button + status pill share `draw_footer_capsule` on root, pages, calendar, file search, clipboard |
 | Menu bar | No Apple-menu equivalent; hover pills squarish | Diamond Facet mark at far left opens session/power panel; hover/open pills capsule radius 12 |
 | Web search | Every engine same grey magnifier; root fallback "Search Web"; settings fallback defaulted DuckDuckGo | Owned provider tiles (Google segmented ring, DDG, YouTube, GitHub, Wikipedia — abstract originals, no copied logos); Google first/default everywhere: Internet Search, root fallback "Search Google", seeded quicklink q0, settings fallback; quicklink rows get provider tile by host |
-| Emoji | Preview glyph 18px; fallback chain thin; no proof of color | Cell 36px, preview 30px; chain Noto Color → Apple → Twemoji → Segoe → JoyPixels → Noto Emoji (mono last, not tofu); font report names emoji family; 2x color-pixel test |
+| Emoji | Preview glyph 18px; fallback chain thin; no proof of color | Glyph 36px, preview 30px; chain Noto Color → Apple → Twemoji → Segoe → JoyPixels → Noto Emoji (mono last, not tofu); font report names emoji family; 2x color-pixel test |
 | OSD | Missing entirely (volume/brightness keys had no feedback) | `surfaces-core::osd` model + daemon `osd show/hide/status` + auto-show on media-key control verbs (suppressed while CC open) + shell-ui click-through capsule surface `matcha-osd`, 16 segments, 1.5s expiry, seq coalescing |
 | Session/power | Missing (no lock/sleep/logout/restart/shutdown surface) | `surfaces-core::session` model + `Panel::Session` + daemon `session` panel + Diamond mark entry; destructive actions arm-then-confirm in place; execution gated `MATCHA_CONTROLS=live`, dry-run status line otherwise |
 | Perf: root search | `rows_cache` invalidated in 7 places but never read; full search + page_data rebuild several times per keystroke/frame | Cache wired (query-keyed, invalidated on usage/store/calendar/clipboard/windows/page) |
@@ -68,3 +68,23 @@ composited over a gradient stand-in; Umbriel blur is never faked).
   search, emoji, session (armed confirm), OSD volume/brightness,
   control center, menu bar closeup.
 - Live matcha untouched; nothing pushed or synced.
+
+## Astra blockers on 6c4ef10 — fixed in follow-up
+
+| Blocker | Fix |
+|---|---|
+| OSD resurrects after expiry (daemon keeps reporting same seq, shell compared only to shown capsule) | Shell high-water `osd_seen_seq` + `osd_should_show` (strictly newer seq only); expiry sends conditional daemon `osd hide SEQ` so snapshots clear without killing a newer press; daemon-restart revision rollback resets the mark |
+| Lock trap: Lock executed immediately into a lock surface with no PAM unlock, subtitle promised password return | Lock disabled in the model (unselectable, activation refused, dim row), subtitle "Unavailable until PAM unlock lands", default selection Sleep; shell never enters the lock panel from session |
+| Session panel centered, duplicate Esc, overflow, contrast | Anchored top-left under the mark (x=8, y=40); footer Esc hint suppressed while armed (subtitle already says it); user/title/subtitle/status truncate; armed subtitle lighter red, footer full secondary |
+| Dead test: stacked `#[test]#[test]` left `default_bar_tinted_glass_real_text_and_tray` unrun | Attribute moved to the dead test; expectations updated to mark + 5 status + CC icons; it runs and passes |
+| Footer specular straight hairline, primary ≈ quiet, concentric/alias material drift | Specular is a concentric inset rim (rect/radius -1); primary wash/tint/rim visibly stronger; shared `draw_recessed_chip` material for footer key chips and row alias pills (root + pages) |
+| Menu mark was a plated app tile, padding/gap off | Bare Diamond glyph `session-mark.svg`, 16px at the 16px pad centered in the mark pill, 18px gap to app name; session header uses the same glyph |
+| Search tiles optical sizes inconsistent; Google default only in fresh stores; host match exact-only | Glyph boxes normalized to ~36-38px centered (Wikipedia shrunk, GitHub/DDG enlarged, Google ring 36px); existing PageStores migrate once via persisted `google-seed` marker (deletion sticks, own Google quicklink counts); legacy settings DDG fallback migrates; subdomain hosts match provider with dot boundary (evilgoogle.com / google.com.evil.example rejected) |
+| Emoji sparse cells, preview baseline floating | 12x4 grid (62x56 cells, 8px gaps, pads 24/24 exact, whole catalog visible), glyph stays 36px; preview glyph/label optical centers aligned |
+| OSD geometry asymmetric insets, dotty segments | 308x68, 16px insets both sides, bar/percent end at right inset, segment radius 2.5 with 3px gaps, label/bar block centered on glyph circle |
+| Perf: cache hit deep-cloned rows, query-only key stale across time | Root cache values are `Rc` (hit = refcount bumps, miss no longer clones into cache); key is (query, day, minute) so calendar/date rows cannot go stale across event starts or midnight |
+
+Proofs regenerated (`--polish-proofs` + composited `proof-*.png` in
+`~/workspace/matcha-big-polish/assets/`): session (dim Lock, single
+Esc), OSD volume/brightness, emoji 12-col, internet search tiles,
+launcher footer/alias, menu bar bare mark. Inspected full-size.

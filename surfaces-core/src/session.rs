@@ -3,7 +3,10 @@
 //!
 //! Safety contract: destructive actions (log out, restart, shut
 //! down) require an explicit second confirmation in the panel;
-//! lock and sleep are immediate. Execution itself is the shell's
+//! sleep is immediate. Lock is DISABLED until a PAM unlock path
+//! exists: the lock surface renders but nothing can unlock it, so
+//! offering Lock would trap the user (Astra blocker). Execution
+//! itself is the shell's
 //! job and stays gated behind `MATCHA_CONTROLS=live` like every
 //! other real system control — this model only decides what a
 //! selection means, never runs anything.
@@ -36,7 +39,7 @@ impl SessionAction {
     }
     pub fn subtitle(self) -> &'static str {
         match self {
-            SessionAction::Lock => "Require password to return",
+            SessionAction::Lock => "Unavailable until PAM unlock lands",
             SessionAction::Sleep => "Suspend to RAM",
             SessionAction::LogOut => "Close all apps and sign out",
             SessionAction::Restart => "Close all apps and restart",
@@ -52,8 +55,14 @@ impl SessionAction {
             SessionAction::ShutDown => "session-power.svg",
         }
     }
+    /// Lock stays disabled until PAM authentication can unlock the
+    /// lock surface. Every other row is available (execution is
+    /// still live-gated by the shell).
+    pub fn enabled(self) -> bool {
+        self != SessionAction::Lock
+    }
     /// Destructive actions confirm first (macOS dialog behavior);
-    /// lock/sleep are reversible and immediate.
+    /// sleep is reversible and immediate.
     pub fn needs_confirm(self) -> bool {
         matches!(self, SessionAction::LogOut
             | SessionAction::Restart | SessionAction::ShutDown)
@@ -65,7 +74,7 @@ impl SessionAction {
 
 /// Panel state: selection + armed confirmation. Selecting a
 /// different row disarms; confirming the armed row executes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionMenu {
     pub selected: usize,
     pub armed: Option<SessionAction>,
@@ -73,10 +82,19 @@ pub struct SessionMenu {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionOutcome {
+    /// Disabled row (Lock until PAM): nothing ran, UI explains why.
+    Disabled(SessionAction),
     /// Row armed; UI shows the confirm state, nothing ran.
     Armed(SessionAction),
     /// Run this action now (shell gates live execution).
     Execute(SessionAction),
+}
+
+impl Default for SessionMenu {
+    fn default() -> Self {
+        // First enabled row (Sleep); Lock is disabled until PAM.
+        Self { selected: 1, armed: None }
+    }
 }
 
 impl SessionMenu {
@@ -84,15 +102,31 @@ impl SessionMenu {
         SessionAction::ALL[self.selected.min(SessionAction::ALL.len() - 1)]
     }
     pub fn move_selection(&mut self, delta: i32) {
-        let len = SessionAction::ALL.len() as i32;
-        let cur = self.selected.min(SessionAction::ALL.len() - 1) as i32;
-        self.selected = (cur + delta).clamp(0, len - 1) as usize;
+        // Step row by row, skipping disabled rows, clamped at the
+        // first/last enabled row (never lands on Lock).
+        let step = delta.signum();
+        for _ in 0..delta.unsigned_abs() {
+            let mut next = self.selected as i32 + step;
+            while next >= 0 && (next as usize) < SessionAction::ALL.len()
+                && !SessionAction::ALL[next as usize].enabled()
+            {
+                next += step;
+            }
+            if next < 0 || next as usize >= SessionAction::ALL.len() {
+                break;
+            }
+            self.selected = next as usize;
+        }
         if self.armed != Some(self.action()) {
             self.armed = None;
         }
     }
     pub fn select(&mut self, idx: usize) {
-        self.selected = idx.min(SessionAction::ALL.len() - 1);
+        let idx = idx.min(SessionAction::ALL.len() - 1);
+        if !SessionAction::ALL[idx].enabled() {
+            return; // disabled rows are not selectable
+        }
+        self.selected = idx;
         if self.armed != Some(self.action()) {
             self.armed = None;
         }
@@ -100,7 +134,10 @@ impl SessionMenu {
     /// Enter/click on the selected row.
     pub fn activate(&mut self) -> SessionOutcome {
         let action = self.action();
-        if action.needs_confirm() && self.armed != Some(action) {
+        if !action.enabled() {
+            self.armed = None;
+            SessionOutcome::Disabled(action)
+        } else if action.needs_confirm() && self.armed != Some(action) {
             self.armed = Some(action);
             SessionOutcome::Armed(action)
         } else {
@@ -109,8 +146,7 @@ impl SessionMenu {
         }
     }
     pub fn reset(&mut self) {
-        self.selected = 0;
-        self.armed = None;
+        *self = Self::default();
     }
 }
 
@@ -121,8 +157,18 @@ mod tests {
     #[test]
     fn destructive_actions_confirm_first() {
         let mut m = SessionMenu::default();
-        // Lock is immediate.
-        assert_eq!(m.activate(), SessionOutcome::Execute(SessionAction::Lock));
+        // Lock is disabled until PAM unlock exists: default selection
+        // is Sleep, Lock cannot be selected or activated (no trap).
+        assert_eq!(m.action(), SessionAction::Sleep);
+        assert!(!SessionAction::Lock.enabled());
+        assert_eq!(SessionAction::Lock.subtitle(),
+                   "Unavailable until PAM unlock lands");
+        m.select(0);
+        assert_eq!(m.action(), SessionAction::Sleep, "disabled row not selectable");
+        m.selected = 0; // even if forced, activation refuses
+        assert_eq!(m.activate(), SessionOutcome::Disabled(SessionAction::Lock));
+        m.reset();
+        assert_eq!(m.activate(), SessionOutcome::Execute(SessionAction::Sleep));
         // Shut Down arms, then executes on second activation.
         m.select(4);
         assert_eq!(m.activate(), SessionOutcome::Armed(SessionAction::ShutDown));
@@ -134,10 +180,10 @@ mod tests {
         m.move_selection(1);
         assert_eq!(m.armed, None);
         assert_eq!(m.activate(), SessionOutcome::Armed(SessionAction::Restart));
-        // Selection clamps at both ends.
+        // Selection clamps at both ends, skipping disabled Lock.
         m.move_selection(99);
         assert_eq!(m.action(), SessionAction::ShutDown);
         m.move_selection(-99);
-        assert_eq!(m.action(), SessionAction::Lock);
+        assert_eq!(m.action(), SessionAction::Sleep);
     }
 }

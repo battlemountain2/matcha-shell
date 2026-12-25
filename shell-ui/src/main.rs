@@ -260,13 +260,23 @@ struct App {
     dock_hide_at: Option<Instant>,
     /// Icon paths resolved once at startup (stat storm was per rebuild).
     icon_paths: HashMap<String, PathBuf>,
-    /// Root entries cache keyed by query. root_entries() is called
-    /// several times per keystroke/frame (scene, layout, hit-test,
-    /// selection reconcile); rebuilding search + page_data clones
-    /// each time was the launcher's main CPU cost. Invalidated at
-    /// every mutation site that already cleared it (usage, store,
-    /// calendar, clipboard, windows, page change).
-    rows_cache: std::cell::RefCell<Option<(String, Vec<(String, String, PathBuf)>, Vec<RootEntry>)>>,
+    /// Root entries cache. root_entries() is called several times
+    /// per keystroke/frame (scene, layout, hit-test, selection
+    /// reconcile); rebuilding search + page_data each time was the
+    /// launcher's main CPU cost. Values are Rc so a cache hit is
+    /// two refcount bumps, not a deep clone of every row string
+    /// (the old hit path cloned both Vecs, and the miss path
+    /// cloned the built value into the cache). Key is
+    /// (query, day, minute): calendar upcoming-ness and date rows
+    /// are minute/day sensitive, so a query-only key served stale
+    /// rows across midnight and event start times. Mutation sites
+    /// still invalidate explicitly (usage, store, calendar,
+    /// clipboard, windows, page change).
+    rows_cache: std::cell::RefCell<Option<(
+        (String, i64, u32),
+        std::rc::Rc<Vec<(String, String, PathBuf)>>,
+        std::rc::Rc<Vec<RootEntry>>,
+    )>>,
     // System tray + menu bar + overlay menus.
     tray: TrayHandle,
     tray_items: Vec<TrayItem>,
@@ -294,6 +304,11 @@ struct App {
     // OSD capsule overlay (daemon-owned state, shell expires it).
     osd: Option<surfaces_core::osd::OsdState>,
     osd_shown_at: Instant,
+    /// High-water OSD seq ever shown this session. The daemon keeps
+    /// reporting the last capsule until hidden, so expiry alone
+    /// resurrects it on the next status event unless stale seqs
+    /// are refused here (surfaces_core::osd::osd_should_show).
+    osd_seen_seq: u64,
     // Session/power menu model + dry-run status line.
     session_menu: surfaces_core::session::SessionMenu,
     session_status: Option<String>,
@@ -1348,8 +1363,8 @@ impl App {
                     } else { 0 };
                     let rows: Vec<LauncherRow> = entries.iter().skip(fav_shown)
                         .map(|e| e.row.clone()).collect();
-                    let fav_display: Vec<(String, PathBuf)> = favs.into_iter()
-                        .map(|(_, name, icon)| (name, icon)).collect();
+                    let fav_display: Vec<(String, PathBuf)> = favs.iter()
+                        .map(|(_, name, icon)| (name.clone(), icon.clone())).collect();
                     let footer = entries.get(self.state.selected)
                         .map(|e| e.footer).unwrap_or("");
                     let widgets = self.widget_snapshot();
@@ -2195,6 +2210,12 @@ impl App {
     fn apply_status(&mut self, fields: &[String], qh: &QueueHandle<Self>) {
         let get = |k: &str| fields.iter().find_map(|f| f.strip_prefix(k));
         if let Some(rev) = get("revision=").and_then(|v| v.parse().ok()) {
+            // Revision going backwards = daemon restarted; its OSD
+            // seq counter restarted too, so reset the high-water
+            // mark or the first post-restart capsule is refused.
+            if rev < self.revision {
+                self.osd_seen_seq = 0;
+            }
             self.revision = rev;
         }
         if let Some(ws) = get("workspace=").and_then(|v| v.parse().ok()) {
@@ -2218,10 +2239,14 @@ impl App {
             self.state.dock_visible = dock_want;
             self.resize_dock();
         }
-        // OSD: newer seq (re)shows + resets the hide timer; a stale
-        // snapshot replay must not resurrect an expired capsule.
+        // OSD: only a seq newer than every seq already shown
+        // (re)shows + resets the hide timer. Comparing against the
+        // currently-shown capsule alone resurrects an expired one:
+        // expiry clears self.osd, then the next status snapshot
+        // still carries the same seq and it pops back up.
         match get("osd=").and_then(surfaces_core::osd::OsdState::parse_field) {
-            Some(osd) if self.osd.map(|o| osd.seq > o.seq).unwrap_or(true) => {
+            Some(osd) if surfaces_core::osd::osd_should_show(self.osd_seen_seq, osd.seq) => {
+                self.osd_seen_seq = osd.seq;
                 self.osd = Some(osd);
                 self.osd_shown_at = Instant::now();
                 self.sync_osd_surface(qh);
@@ -2487,12 +2512,18 @@ impl App {
     /// latency), and tray tooltip 600ms hover dwell.
     /// Panel state arrives by subscribe event, never by polling.
     fn tick(&mut self, qh: &QueueHandle<Self>) {
-        if self.osd.is_some()
-            && !surfaces_core::osd::osd_visible(
+        if let Some(osd) = self.osd {
+            if !surfaces_core::osd::osd_visible(
                 0, self.osd_shown_at.elapsed().as_millis() as u64)
-        {
-            self.osd = None;
-            self.sync_osd_surface(qh);
+            {
+                self.osd = None;
+                self.sync_osd_surface(qh);
+                // Clear the daemon's copy of exactly this seq so
+                // later snapshots report osd=none; conditional, so
+                // a newer press in flight is never killed.
+                let seq = osd.seq.to_string();
+                let _ = self.daemon(&["osd", "hide", &seq]);
+            }
         }
         self.drain_tray(qh);
         self.ensure_subscribe(qh);
@@ -3134,7 +3165,7 @@ impl App {
                     return;
                 }
                 let (_, entries) = self.root_entries();
-                if let Some(entry) = entries.into_iter().nth(self.state.selected) {
+                if let Some(entry) = entries.get(self.state.selected).cloned() {
                     match entry.action {
                         RootAction::App(id) => {
                             self.launch_app(&id);
@@ -3250,15 +3281,16 @@ impl App {
                 self.mark_panel_dirty();
                 return;
             }
+            // Lock is disabled until PAM unlock exists; never enter
+            // a lock surface nothing can unlock.
+            SessionOutcome::Disabled(a) => {
+                self.session_status = Some(format!(
+                    "{} unavailable until PAM unlock lands", a.label()));
+                self.mark_panel_dirty();
+                return;
+            }
             SessionOutcome::Execute(a) => a,
         };
-        if action == SessionAction::Lock {
-            let _ = self.daemon(&["lock"]);
-            self.state.set_panel(Panel::Lock);
-            self.on_panel_show(Panel::Lock);
-            self.sync_panels(qh);
-            return;
-        }
         let live = surfaces_core::system_controls::is_live_env_value(
             std::env::var(surfaces_core::system_controls::LIVE_ENV).ok().as_deref());
         let (program, args): (&str, Vec<String>) = match action {
@@ -3275,7 +3307,13 @@ impl App {
                     return;
                 }
             },
-            SessionAction::Lock => unreachable!(),
+            // Disabled in the model; handled above, never executed.
+            SessionAction::Lock => {
+                self.session_status =
+                    Some("Lock Screen unavailable until PAM unlock lands".into());
+                self.mark_panel_dirty();
+                return;
+            }
         };
         if !live {
             self.session_status = Some(format!(
@@ -4171,8 +4209,8 @@ impl App {
     }
     fn reconcile_current_selection(&mut self, prev_id: Option<&str>) {
         if self.page == PageId::Root && self.state.panel == Panel::Launcher {
-            let ids: Vec<String> = self.root_entries().1.into_iter()
-                .map(|e| e.row.action).collect();
+            let ids: Vec<String> = self.root_entries().1.iter()
+                .map(|e| e.row.action.clone()).collect();
             self.state.selected = reconcile_selection(prev_id, &ids, self.state.selected);
             let vis = self.root_visible_len();
             if self.state.selected >= vis {
@@ -4338,7 +4376,8 @@ impl App {
     }
     fn current_page_row(&self) -> Option<PageRow> {
         if self.page == PageId::Root {
-            match self.root_entries().1.into_iter().nth(self.state.selected)?.action {
+            let entries = self.root_entries().1;
+            match entries.get(self.state.selected)?.action.clone() {
                 RootAction::Row(r) => Some(r),
                 RootAction::Extra(true) => self.extra_page_row(),
                 RootAction::Extra(false) | RootAction::App(_) => None,
@@ -4473,17 +4512,19 @@ impl App {
         }
     }
     /// Unified root selection using the shared pure `build_root_entries`.
-    fn root_entries(&self) -> (Vec<(String, String, PathBuf)>, Vec<RootEntry>) {
-        if let Some((q, favs, entries)) = &*self.rows_cache.borrow() {
-            if q == &self.state.query {
-                return (favs.clone(), entries.clone());
+    fn root_entries(&self) -> (std::rc::Rc<Vec<(String, String, PathBuf)>>,
+                                std::rc::Rc<Vec<RootEntry>>) {
+        let key = (self.state.query.clone(), today_days(), minutes_now());
+        if let Some((k, favs, entries)) = &*self.rows_cache.borrow() {
+            if *k == key {
+                return (favs.clone(), entries.clone()); // Rc bumps only
             }
         }
         let built = build_root_entries(&self.apps, &self.store, &self.page_data(),
                            &self.icon_paths, &self.state.query, today(),
                            &self.usage, now_unix());
-        *self.rows_cache.borrow_mut() =
-            Some((self.state.query.clone(), built.0.clone(), built.1.clone()));
+        let built = (std::rc::Rc::new(built.0), std::rc::Rc::new(built.1));
+        *self.rows_cache.borrow_mut() = Some((key, built.0.clone(), built.1.clone()));
         built
     }
     /// Shared `RootLayout` matching `launcher_live_full` pixel-for-pixel.
@@ -6739,6 +6780,7 @@ fn main() {
         tooltip_shown: None,
         osd: None,
         osd_shown_at: Instant::now(),
+        osd_seen_seq: 0,
         session_menu: surfaces_core::session::SessionMenu::default(),
         session_status: None,
     };

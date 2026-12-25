@@ -407,6 +407,11 @@ pub struct PageStore {
     /// True once favorites have been explicitly persisted (distinguishes
     /// intentional empty favorites from a legacy store without favorites).
     pub favorites_initialized: bool,
+    /// True once the Google quicklink seed/migration has run.
+    /// Existing stores (written before Google became the default)
+    /// lack the marker and get q0 inserted once on load; after
+    /// that, deleting it is respected forever.
+    pub google_quicklink_seeded: bool,
     pub calc: CalcHistory,
 }
 
@@ -430,6 +435,7 @@ impl Default for PageStore {
             pinned_emoji: Vec::new(),
             favorites: Vec::new(),
             favorites_initialized: false,
+            google_quicklink_seeded: true, // q0 seeded above
             calc: CalcHistory::default(),
         }
     }
@@ -626,6 +632,34 @@ impl PageStore {
         self.favorites.push(desktop_id.to_string());
         Ok(true)
     }
+    /// One-time Google-default migration for stores written before
+    /// q0 existed: insert "Search Google" at the front unless a
+    /// Google-host quicklink already exists (user's own counts).
+    /// The persisted marker makes deletion stick after this runs.
+    pub fn migrate_google_quicklink(&mut self) -> bool {
+        if self.google_quicklink_seeded {
+            return false;
+        }
+        self.google_quicklink_seeded = true;
+        let has_google = self.quicklinks.iter()
+            .any(|q| search_icon_for_template(&q.template) == "search-google.svg");
+        if has_google {
+            return false;
+        }
+        let id = if self.quicklinks.iter().any(|q| q.id == "q0") {
+            self.next_quicklink_id()
+        } else {
+            "q0".to_string()
+        };
+        self.quicklinks.insert(0, QuicklinkEntry {
+            id,
+            name: "Search Google".into(),
+            template: "https://www.google.com/search?q={query}".into(),
+            pinned: false,
+            hidden_root: false,
+        });
+        true
+    }
     pub fn serialize(&self) -> String {
         let mut out = String::from(STORE_HEADER);
         out.push('\n');
@@ -647,6 +681,9 @@ impl PageStore {
         }
         if self.favorites_initialized {
             out.push_str("favorites-set\t1\n");
+        }
+        if self.google_quicklink_seeded {
+            out.push_str("google-seed\t1\n");
         }
         for id in &self.favorites {
             out.push_str(&format!("favorite\t{}\n", esc(id)));
@@ -671,7 +708,8 @@ impl PageStore {
         let mut store = PageStore {
             snippets: Vec::new(), quicklinks: Vec::new(), overlays: Vec::new(),
             pinned_emoji: Vec::new(), favorites: Vec::new(),
-            favorites_initialized: false, calc: CalcHistory::default(),
+            favorites_initialized: false, google_quicklink_seeded: false,
+            calc: CalcHistory::default(),
         };
         let mut warnings = Vec::new();
         for (idx, line) in lines.enumerate() {
@@ -761,11 +799,17 @@ impl PageStore {
                         store.favorites.push(did);
                     }
                 }
+                ["google-seed", flag] => {
+                    if parse_bool_flag(flag, line_no, "google-seed", &mut warnings).is_some() {
+                        store.google_quicklink_seeded = true;
+                    }
+                }
                 ["calc", expr, result] => store.calc.entries.push((unesc(expr), unesc(result))),
                 _ => warnings.push(format!("line {line_no}: skipped unrecognized record")),
             }
         }
         store.calc.entries.truncate(50);
+        store.migrate_google_quicklink();
         Ok((store, warnings))
     }
     pub fn parse(text: &str) -> PageStore {
@@ -777,19 +821,42 @@ impl PageStore {
 pub fn expand_snippet(body: &str, date: &str, clipboard: &str) -> String {
     body.replace("{date}", date).replace("{clipboard}", clipboard).replace("{cursor}", "")
 }
+/// Host of a search template URL: scheme, userinfo, port, path,
+/// query and trailing dot stripped, lowercased. Query text is
+/// data, never part of the host.
+pub fn template_host(template: &str) -> String {
+    let rest = template.split("://").nth(1).unwrap_or(template);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("");
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
 /// Owned provider tile for a search template URL, by host. Known
 /// engines scan by color in Quicklinks/root; everything else keeps
-/// the neutral quicklink tile. Host match only — query text is data.
+/// the neutral quicklink tile. Subdomains match their provider
+/// (m.youtube.com, de.wikipedia.org, scholar.google.com) with a
+/// dot boundary, so evilgoogle.com and google.com.evil.example
+/// never claim a provider tile.
 pub fn search_icon_for_template(template: &str) -> &'static str {
-    let host = template.split("://").nth(1).unwrap_or(template)
-        .split('/').next().unwrap_or("");
-    match host {
-        "www.google.com" | "google.com" => "search-google.svg",
-        "duckduckgo.com" | "www.duckduckgo.com" => "search-duckduckgo.svg",
-        "www.youtube.com" | "youtube.com" => "search-youtube.svg",
-        "github.com" | "www.github.com" => "search-github.svg",
-        "en.wikipedia.org" | "wikipedia.org" => "search-wikipedia.svg",
-        _ => "launcher-quicklink.svg",
+    let host = template_host(template);
+    let is = |domain: &str| {
+        host == domain
+            || host.strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    };
+    if is("google.com") {
+        "search-google.svg"
+    } else if is("duckduckgo.com") {
+        "search-duckduckgo.svg"
+    } else if is("youtube.com") || host == "youtu.be" {
+        "search-youtube.svg"
+    } else if is("github.com") {
+        "search-github.svg"
+    } else if is("wikipedia.org") {
+        "search-wikipedia.svg"
+    } else {
+        "launcher-quicklink.svg"
     }
 }
 
@@ -1526,9 +1593,13 @@ mod page_model_tests {
         assert_eq!(parsed.snippets.len(), 1);
         assert_eq!(parsed.snippets[0].id, "s1");
         assert_eq!(parsed.snippets[0].body, "Hello \nWorld");
-        assert_eq!(parsed.quicklinks.len(), 1);
-        assert_eq!(parsed.quicklinks[0].id, "q1");
-        assert!(parsed.quicklinks[0].hidden_root);
+        // Legacy quicklink kept (now second): the one-time Google
+        // migration inserts q0 at the front of pre-Google stores.
+        assert_eq!(parsed.quicklinks.len(), 2);
+        assert_eq!(parsed.quicklinks[0].id, "q0");
+        assert_eq!(parsed.quicklinks[0].name, "Search Google");
+        assert_eq!(parsed.quicklinks[1].id, "q1");
+        assert!(parsed.quicklinks[1].hidden_root);
         assert!(parsed.overlays.is_empty(), "invalid bool overlay skipped");
         assert_eq!(parsed.favorites.len(), MAX_FAVORITES);
         // 3 bad bools + favorites-set bad bool + excess 'g' + duplicate 'a' = 6 warnings.
@@ -1901,6 +1972,34 @@ mod page_model_tests {
         assert_eq!(store.quicklinks[0].name, "Search Google");
         assert_eq!(search_icon_for_template("https://github.com/search?q={query}"), "search-github.svg");
         assert_eq!(search_icon_for_template("https://example.com/?q={query}"), "launcher-quicklink.svg");
+        // Subdomains claim their provider tile (dot boundary only).
+        for (tpl, icon) in [
+            ("https://scholar.google.com/scholar?q={query}", "search-google.svg"),
+            ("https://html.duckduckgo.com/html/?q={query}", "search-duckduckgo.svg"),
+            ("https://music.youtube.com/search?q={query}", "search-youtube.svg"),
+            ("https://gist.github.com/search?q={query}", "search-github.svg"),
+            ("https://de.wikipedia.org/w/index.php?search={query}", "search-wikipedia.svg"),
+            ("https://WWW.GOOGLE.COM.:443/search?q={query}", "search-google.svg"),
+            ("https://evilgoogle.com/?q={query}", "launcher-quicklink.svg"),
+            ("https://google.com.evil.example/?q={query}", "launcher-quicklink.svg"),
+            ("https://user@github.com@evil.example/?q={query}", "launcher-quicklink.svg"),
+        ] {
+            assert_eq!(search_icon_for_template(tpl), icon, "{tpl}");
+        }
+        // Existing store without the marker migrates once; deleting
+        // q0 afterwards sticks (marker persisted).
+        let old = format!("{STORE_HEADER}\nquicklink\tq1\tSearch GitHub\thttps://github.com/search?q={{query}}\t0\t0\n");
+        let (mut migrated, _) = PageStore::parse_checked(&old).unwrap();
+        assert_eq!(migrated.quicklinks[0].id, "q0");
+        assert!(migrated.google_quicklink_seeded);
+        migrated.quicklinks.retain(|q| q.id != "q0");
+        let (reparsed, _) = PageStore::parse_checked(&migrated.serialize()).unwrap();
+        assert!(reparsed.quicklinks.iter().all(|q| q.id != "q0"),
+                "deleted Google quicklink must not re-seed");
+        // A user's own Google quicklink counts; no duplicate q0.
+        let own = format!("{STORE_HEADER}\nquicklink\tq7\tMy Google\thttps://scholar.google.com/scholar?q={{query}}\t0\t0\n");
+        let (own_parsed, _) = PageStore::parse_checked(&own).unwrap();
+        assert_eq!(own_parsed.quicklinks.len(), 1);
         let qrows = rows_for(PageId::Quicklinks, "", "All", &store, &PageData::default(), today);
         let g = qrows.iter().find(|r| r.id == "quicklink:q0").unwrap();
         assert_eq!(g.icon, "search-google.svg");
