@@ -196,11 +196,8 @@ fn paint_surface_pass(
             blend(img, x, y, q.color.0, q.color.1, q.color.2, q.color.3 * cover);
         }}
     }
-    // 2. Icons, smallest first so the magnified dock icon wins overlaps.
-    let mut order: Vec<usize> = (0..surface.icons.len()).collect();
-    order.sort_by(|&a, &b| surface.icons[a].z.cmp(&surface.icons[b].z)
-        .then_with(|| surface.icons[a].rect.w
-            .partial_cmp(&surface.icons[b].rect.w).unwrap_or(std::cmp::Ordering::Equal)));
+    // 2. Icons in shared painter order (z, then smallest first).
+    let order = crate::icon_draw_order(&surface.icons);
     for idx in order {
         let item = &surface.icons[idx];
         let key = IconKey::new(item.path.clone(), item.raster_px(scale));

@@ -88,18 +88,53 @@ pub fn screenshots_dir() -> PathBuf {
     PathBuf::from(home).join("Pictures/Screenshots")
 }
 
+/// Reserve a unique screenshot path: timestamp + process counter,
+/// created with O_EXCL (`create_new`) so two shots in the same
+/// second never overwrite each other and a pre-planted symlink at
+/// a candidate name is skipped, never followed by grim. The empty
+/// placeholder is overwritten by grim; `run` removes it on failure.
+/// If the directory cannot be created, the first candidate is
+/// returned unreserved and `run` reports the real error.
 pub fn save_path_now(dir: &Path) -> PathBuf {
-    let secs = SystemTime::now()
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs()).unwrap_or(0);
-    dir.join(format!("Screenshot-{secs}.png"))
+        .unwrap_or_default();
+    let start = COUNTER.fetch_add(1, Ordering::Relaxed);
+    reserve_save_path(dir, now.as_secs(), now.subsec_millis(), start)
+}
+
+fn reserve_save_path(dir: &Path, secs: u64, millis: u32, start: u64) -> PathBuf {
+    let candidate = |n: u64| {
+        dir.join(format!("Screenshot-{secs}-{millis:03}-{n}.png"))
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return candidate(start);
+    }
+    for n in start..start.saturating_add(10_000) {
+        let path = candidate(n);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => return path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return path,
+        }
+    }
+    candidate(start)
 }
 
 #[derive(Clone, Debug)]
 pub struct CaptureOutcome {
     pub saved: Option<PathBuf>,
     pub copied: bool,
-    pub png_bytes: usize,
+    /// Copy was requested and wl-copy failed, but the shot was
+    /// saved (Copy+Save): caller must say so, not claim both.
+    /// Copy-only failure is an `Err` from `run`, never this flag.
+    pub copy_failed: bool,
+    /// The exact grim PNG bytes. Copy-only history stores these,
+    /// never a clipboard re-read (which could be someone else's
+    /// later copy, or the stale image wl-copy failed to replace).
+    pub png: Vec<u8>,
     pub w: u32,
     pub h: u32,
 }
@@ -113,6 +148,15 @@ pub fn run(plan: &CapturePlan, delay_secs: u32) -> Result<CaptureOutcome, String
     if plan.copy && !tool_available("wl-copy") {
         return Err("wl-copy not installed (clipboard copy unavailable)".into());
     }
+    run_with(plan, delay_secs, "grim", "wl-copy")
+}
+
+fn run_with(
+    plan: &CapturePlan,
+    delay_secs: u32,
+    grim: &str,
+    wl_copy: &str,
+) -> Result<CaptureOutcome, String> {
     if delay_secs > 0 {
         std::thread::sleep(Duration::from_secs(delay_secs as u64));
     }
@@ -122,32 +166,56 @@ pub fn run(plan: &CapturePlan, delay_secs: u32) -> Result<CaptureOutcome, String
                 .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
     }
-    let out = Command::new("grim")
+    // On any failure after reserving the save path, remove the
+    // placeholder/partial file so Pictures never gains empty shots.
+    let fail = |msg: String| -> String {
+        if let Some(p) = &plan.save_path {
+            let _ = std::fs::remove_file(p);
+        }
+        msg
+    };
+    let out = Command::new(grim)
         .args(&plan.grim_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("grim: {e}"))?;
+        .map_err(|e| fail(format!("grim: {e}")))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("grim failed: {}", err.trim().chars().take(160).collect::<String>()));
+        return Err(fail(format!(
+            "grim failed: {}",
+            err.trim().chars().take(160).collect::<String>()
+        )));
     }
     let png: Vec<u8> = match &plan.save_path {
         Some(p) => std::fs::read(p)
-            .map_err(|e| format!("read {}: {e}", p.display()))?,
+            .map_err(|e| fail(format!("read {}: {e}", p.display())))?,
         None => out.stdout,
     };
     let (w, h) = png_dimensions(&png)
-        .ok_or("grim output was not a PNG")?;
-    let copied = if plan.copy {
-        copy_image_bytes(&png, "image/png")?
-    } else {
-        false
-    };
+        .ok_or_else(|| fail("grim output was not a PNG".into()))?;
+    let mut copied = false;
+    let mut copy_failed = false;
+    if plan.copy {
+        match copy_image_bytes_with(&png, "image/png", wl_copy) {
+            Ok(true) => copied = true,
+            Ok(false) | Err(_) if plan.save_path.is_none() => {
+                // Copy-only: nothing was delivered. Error, never a
+                // fake "captured" over whatever the clipboard held.
+                return Err("wl-copy failed (screenshot not copied)".into());
+            }
+            Ok(false) => copy_failed = true,
+            Err(e) => {
+                copy_failed = true;
+                eprintln!("screenshot copy failed, save kept: {e}");
+            }
+        }
+    }
     Ok(CaptureOutcome {
         saved: plan.save_path.clone(),
         copied,
-        png_bytes: png.len(),
+        copy_failed,
+        png,
         w,
         h,
     })
@@ -163,13 +231,119 @@ pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+/// JPEG dimensions from the first SOF segment (no decode). Segment
+/// walk skips APPn/DQT/DHT etc. by their length fields; SOS/EOI
+/// before any SOF means no dimensions to report.
+pub fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !bytes.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    let mut i = 2usize;
+    loop {
+        // Markers are 0xFF + non-zero byte; 0xFF padding may repeat.
+        if bytes.get(i) != Some(&0xff) {
+            return None;
+        }
+        while bytes.get(i) == Some(&0xff) {
+            i += 1;
+        }
+        let marker = *bytes.get(i)?;
+        i += 1;
+        match marker {
+            // Standalone: TEM, RST0-7, SOI. EOI/SOS: no SOF seen.
+            0x01 | 0xd0..=0xd8 => continue,
+            0xd9 | 0xda => return None,
+            _ => {}
+        }
+        let len = u16::from_be_bytes([
+            *bytes.get(i)?,
+            *bytes.get(i + 1)?,
+        ]) as usize;
+        if len < 2 || i + len > bytes.len() {
+            return None;
+        }
+        // SOF0-15 except DHT (c4), JPG (c8), DAC (cc):
+        // payload is precision(1), height(2), width(2).
+        if (0xc0..=0xcf).contains(&marker)
+            && !matches!(marker, 0xc4 | 0xc8 | 0xcc)
+        {
+            if len < 7 {
+                return None;
+            }
+            let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        i += len;
+    }
+}
+
+/// WebP dimensions from the RIFF chunk header (no decode):
+/// VP8X canvas size, VP8 lossy frame header, or VP8L bit-packed
+/// 14-bit (width-1, height-1).
+pub fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 21
+        || !bytes.starts_with(b"RIFF")
+        || &bytes[8..12] != b"WEBP"
+    {
+        return None;
+    }
+    let chunk = &bytes[12..16];
+    let data = &bytes[20..];
+    let le24 = |b: &[u8]| -> u32 {
+        b[0] as u32 | (b[1] as u32) << 8 | (b[2] as u32) << 16
+    };
+    match chunk {
+        b"VP8X" => {
+            // flags(1) + reserved(3) + canvas w-1/h-1 (24-bit LE).
+            if data.len() < 10 {
+                return None;
+            }
+            Some((le24(&data[4..7]) + 1, le24(&data[7..10]) + 1))
+        }
+        b"VP8 " => {
+            // Frame tag(3) + magic 9d 01 2a + scale/dims: 14-bit
+            // width and height, each in a 16-bit LE field.
+            if data.len() < 10 || data[3..6] != [0x9d, 0x01, 0x2a] {
+                return None;
+            }
+            let w = u16::from_le_bytes([data[6], data[7]]) as u32 & 0x3fff;
+            let h = u16::from_le_bytes([data[8], data[9]]) as u32 & 0x3fff;
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        b"VP8L" => {
+            // Signature 0x2f, then 14 bits width-1, 14 bits height-1.
+            if data.len() < 5 || data[0] != 0x2f {
+                return None;
+            }
+            let bits = u32::from_le_bytes(data[1..5].try_into().ok()?);
+            Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+        }
+        _ => None,
+    }
+}
+
+/// Dimensions for any clipboard image MIME we accept.
+pub fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
+    match mime {
+        "image/png" => png_dimensions(bytes),
+        "image/jpeg" => jpeg_dimensions(bytes),
+        "image/webp" => webp_dimensions(bytes),
+        _ => None,
+    }
+}
+
 /// wl-copy an image with an explicit MIME type (paste targets ask
 /// for image/png; a bare wl-copy would offer it as text).
 pub fn copy_image_bytes(bytes: &[u8], mime: &str) -> Result<bool, String> {
-    copy_image_file_bytes(bytes, mime)
+    copy_image_bytes_with(bytes, mime, "wl-copy")
 }
-fn copy_image_file_bytes(bytes: &[u8], mime: &str) -> Result<bool, String> {
-    let mut child = Command::new("wl-copy")
+fn copy_image_bytes_with(
+    bytes: &[u8],
+    mime: &str,
+    wl_copy: &str,
+) -> Result<bool, String> {
+    let mut child = Command::new(wl_copy)
         .args(["--type", mime])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -229,11 +403,13 @@ pub fn store_clipboard_image_in(
     if bytes.is_empty() || bytes.len() > 25_000_000 {
         return Err("clipboard image size out of range".into());
     }
-    let (w, h) = match mime {
-        "image/png" => png_dimensions(bytes).ok_or("not a PNG")?,
-        // JPEG/WebP dims are best-effort (0 = unknown in history).
-        _ => (0, 0),
-    };
+    // Real dims for every accepted type: the daemon rejects 0x0,
+    // so unknown dims must fail here, honestly, before history.
+    let (w, h) = image_dimensions(mime, bytes)
+        .ok_or_else(|| format!("not a valid {mime} image"))?;
+    if w > 16384 || h > 16384 {
+        return Err(format!("clipboard image {w}x{h} too large"));
+    }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -471,6 +647,144 @@ mod tests {
         assert_eq!((a.w, a.h), (640, 480));
         assert!(store_clipboard_image_in(&dir, b"not png", "image/png").is_err());
         assert!(store_clipboard_image_in(&dir, &png, "text/plain").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    // Real 8x4 red/blue fixtures (PIL-encoded), shared shape with
+    // the shell-renderer decode tests.
+    const JPEG_8X4: &str = concat!(
+        "ffd8ffe000104a46494600010100000100010000ffdb0043000201010101010201010102020202020403020202020504",
+        "040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb0043010202",
+        "02020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+        "0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080004000803012200021101031101ffc4001f0000010501010101010100",
+        "000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d010203000411051221",
+        "31410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a",
+        "434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a9293949596979899",
+        "9aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1",
+        "f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100",
+        "020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f015",
+        "6272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a63646566676869",
+        "6a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4",
+        "c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f9",
+        "8fc49ff2c7fe05fd28a28afec9fa3b7fc99ccb3fee37fea45523e937ff0027c336ff00b81ffa8d44ffd9");
+    const WEBP_LOSSY_8X4: &str = concat!(
+        "524946465c0000005745425056503820500000007003009d012a0800040000800825a80274ba01f801f8814a03f002bb",
+        "ff700013761c8fc000fefd9ebd16277ff6daf5ac85dff5d1247735da6bfff5d13ffdfc8183aabcfe2b7f503075579ffc",
+        "4e200000");
+    const WEBP_LOSSLESS_8X4: &str =
+        "5249464620000000574542505650384c140000002f07c000000f509433711f8576fea342e123fa1f";
+
+    #[test]
+    fn jpeg_webp_dimensions_and_store() {
+        let jpeg = unhex(JPEG_8X4);
+        assert_eq!(jpeg_dimensions(&jpeg), Some((8, 4)));
+        assert_eq!(image_dimensions("image/jpeg", &jpeg), Some((8, 4)));
+        assert_eq!(webp_dimensions(&unhex(WEBP_LOSSY_8X4)), Some((8, 4)));
+        assert_eq!(webp_dimensions(&unhex(WEBP_LOSSLESS_8X4)), Some((8, 4)));
+        // VP8X canvas: 640x480 stored minus one, 24-bit LE.
+        let mut vp8x = b"RIFF\x16\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+        vp8x.extend_from_slice(&[0, 0, 0, 0, 0x7f, 0x02, 0, 0xdf, 0x01, 0]);
+        assert_eq!(webp_dimensions(&vp8x), Some((640, 480)));
+        // Truncated / wrong magic never reports dims.
+        assert_eq!(jpeg_dimensions(&jpeg[..20]), None);
+        assert_eq!(jpeg_dimensions(b"not a jpeg"), None);
+        assert_eq!(webp_dimensions(b"RIFFxxxxWEBPVP8L"), None);
+        // Store keeps real dims (daemon rejects 0x0) for both types.
+        let dir = std::env::temp_dir()
+            .join(format!("matcha-clip-jw-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let j = store_clipboard_image_in(&dir, &jpeg, "image/jpeg").unwrap();
+        assert_eq!((j.w, j.h), (8, 4));
+        assert!(j.path.to_string_lossy().ends_with(".jpg"));
+        let w = store_clipboard_image_in(
+            &dir, &unhex(WEBP_LOSSY_8X4), "image/webp").unwrap();
+        assert_eq!((w.w, w.h), (8, 4));
+        assert!(store_clipboard_image_in(&dir, b"junk", "image/jpeg").is_err());
+        assert!(store_clipboard_image_in(&dir, b"junk", "image/webp").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_path_reservation_unique_and_skips_symlink() {
+        let dir = std::env::temp_dir()
+            .join(format!("matcha-shot-name-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Pre-planted symlink at the first candidate + existing file
+        // at the second: both skipped, target never touched.
+        let target = dir.join("victim.txt");
+        std::fs::write(&target, "keep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            &target, dir.join("Screenshot-100-005-0.png")).unwrap();
+        std::fs::write(dir.join("Screenshot-100-005-1.png"), "old").unwrap();
+        let p = reserve_save_path(&dir, 100, 5, 0);
+        assert_eq!(p.file_name().unwrap(), "Screenshot-100-005-2.png");
+        assert!(p.is_file() && !p.is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        // Same-second second shot gets a fresh name.
+        let q = reserve_save_path(&dir, 100, 5, 0);
+        assert_ne!(p, q);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_failure_is_error_copy_only_and_flagged_copy_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir()
+            .join(format!("matcha-shot-run-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Stub grim: writes a minimal PNG header to the save path
+        // argument, or stdout for "-". Stub wl-copy: exits 1.
+        let grim = dir.join("grim");
+        std::fs::write(&grim, concat!(
+            "#!/bin/sh\n",
+            "for a in \"$@\"; do last=$a; done\n",
+            "emit() { printf '\\211PNG\\r\\n\\032\\n\\000\\000\\000\\015IHDR",
+            "\\000\\000\\000\\002\\000\\000\\000\\002\\010\\006\\000\\000\\000'; }\n",
+            "if [ \"$last\" = \"-\" ]; then emit; else emit > \"$last\"; fi\n",
+        )).unwrap();
+        let wl_fail = dir.join("wl-copy-fail");
+        std::fs::write(&wl_fail, "#!/bin/sh\ncat >/dev/null\nexit 1\n").unwrap();
+        let wl_ok = dir.join("wl-copy-ok");
+        std::fs::write(&wl_ok, "#!/bin/sh\ncat >/dev/null\nexit 0\n").unwrap();
+        for f in [&grim, &wl_fail, &wl_ok] {
+            std::fs::set_permissions(
+                f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let grim_s = grim.to_string_lossy().into_owned();
+        let fail_s = wl_fail.to_string_lossy().into_owned();
+        let ok_s = wl_ok.to_string_lossy().into_owned();
+
+        // Copy-only + wl-copy exit 1: Err, no fake success.
+        let plan_copy = plan(
+            &opts(CaptureMode::FullScreen, CaptureDestination::Copy),
+            None, None, dir.join("unused.png")).unwrap();
+        let err = run_with(&plan_copy, 0, &grim_s, &fail_s).unwrap_err();
+        assert!(err.contains("wl-copy failed"), "{err}");
+
+        // Copy-only success keeps the exact grim bytes for history.
+        let out = run_with(&plan_copy, 0, &grim_s, &ok_s).unwrap();
+        assert!(out.copied && !out.copy_failed && out.saved.is_none());
+        assert_eq!((out.w, out.h), (2, 2));
+        assert_eq!(png_dimensions(&out.png), Some((2, 2)));
+
+        // Copy+Save + wl-copy exit 1: saved, copy_failed flagged.
+        let save = reserve_save_path(&dir, 100, 5, 0);
+        let plan_both = plan(
+            &opts(CaptureMode::FullScreen, CaptureDestination::CopyAndSave),
+            None, None, save.clone()).unwrap();
+        let out = run_with(&plan_both, 0, &grim_s, &fail_s).unwrap();
+        assert!(!out.copied && out.copy_failed);
+        assert_eq!(out.saved.as_deref(), Some(save.as_path()));
+        assert!(save.is_file() && std::fs::metadata(&save).unwrap().len() > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

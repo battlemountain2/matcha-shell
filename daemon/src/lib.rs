@@ -489,6 +489,34 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_add_image_jpeg_webp_real_dims() {
+        // JPEG/WebP history entries carry real dims from shell-ui
+        // (SOF/VP8 parse); daemon accepts them, still rejects 0x0.
+        let dir = std::env::temp_dir()
+            .join(format!("matcha-daemon-clip-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let jpg = dir.join("clip.jpg");
+        fs::write(&jpg, [0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0]).unwrap();
+        let webp = dir.join("clip.webp");
+        fs::write(&webp, b"RIFF\x04\0\0\0WEBPVP8L").unwrap();
+        let mut s = State::default();
+        let r = send(&mut s, &format!(
+            "clipboard add-image {} image/jpeg 800 600 8", jpg.display()));
+        assert_eq!(r[2], "ok", "{r:?}");
+        let r = send(&mut s, &format!(
+            "clipboard add-image {} image/webp 640 480 16", webp.display()));
+        assert_eq!(r[2], "ok", "{r:?}");
+        let r = send(&mut s, &format!(
+            "clipboard add-image {} image/jpeg 0 0 8", jpg.display()));
+        assert_eq!(r[2], "err", "0x0 still rejected: {r:?}");
+        let list = send(&mut s, "clipboard list 0 10");
+        assert!(list.iter().any(|f| f.contains("image/jpeg 800x600")), "{list:?}");
+        assert!(list.iter().any(|f| f.contains("image/webp 640x480")), "{list:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn revision_bumps_only_on_mutation() {
         let mut s = State::default();
         let r0 = s.revision();

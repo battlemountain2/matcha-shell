@@ -470,10 +470,9 @@ impl GpuRenderer {
         keys.sort_by(|a, b| a.path.cmp(&b.path).then(a.px.cmp(&b.px)));
         self.ensure_icon_atlas(&keys, cache);
 
-        // Smallest first: magnified dock icon draws last, wins overlaps.
-        let mut order: Vec<usize> = (0..surface.icons.len()).collect();
-        order.sort_by(|&a, &b| surface.icons[a].rect.w
-            .partial_cmp(&surface.icons[b].rect.w).unwrap_or(std::cmp::Ordering::Equal));
+        // Shared painter order with CPU: z first (tray overlay badge
+        // over its app icon), then smallest first (dock magnification).
+        let order = crate::icon_draw_order(&surface.icons);
         let icon_instances: Vec<IconInstance> = {
             let atlas = self.icon_atlas.as_ref().expect("ensured");
             order.iter()
@@ -823,6 +822,40 @@ mod tests {
         assert_eq!(r.atlas_rebuilds, 1, "atlas must not rebuild per frame");
         assert_eq!(r.text_cache_misses, misses, "text must not re-shape per frame");
         assert!(r.text_cache_hits > 0);
+    }
+
+    #[test]
+    fn gpu_tray_overlay_badge_draws_over_app_icon() {
+        let Ok(mut r) = GpuRenderer::new() else {
+            eprintln!("no wgpu adapter here; gpu overlay test skipped");
+            return;
+        };
+        // Synthetic tray fixture: opaque red 18px app icon, opaque
+        // green 9px overlay badge (z=1) at its bottom-right corner.
+        let mut cache = IconCache::default();
+        let solid = |px: u32, rgba: [u8; 4]| crate::icons::RgbaImage {
+            w: px, h: px, rgba: rgba.repeat((px * px) as usize),
+        };
+        cache.insert(IconKey::new("tray-app", 18), solid(18, [220, 30, 30, 255]));
+        cache.insert(IconKey::new("tray-badge", 9), solid(9, [30, 220, 30, 255]));
+        let mut s = Surface { logical_size: (40.0, 40.0), ..Default::default() };
+        s.icons.push(IconItem::new(Rect::new(4.0, 4.0, 18.0, 18.0), "tray-app"));
+        s.icons.push(
+            IconItem::new(Rect::new(14.0, 14.0, 9.0, 9.0), "tray-badge").z(1));
+        let mut text = TextEngine::new();
+        let img = r.render_offscreen(&s, 1.0, &mut cache, &mut text)
+            .expect("overlay frame");
+        let px = |x: u32, y: u32| {
+            let i = ((y * img.w + x) * 4) as usize;
+            [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]]
+        };
+        // Overlap pixel must be badge green, not app red.
+        let overlap = px(18, 18);
+        assert!(overlap[1] > 150 && overlap[0] < 100,
+                "badge covered by app icon on GPU path: {overlap:?}");
+        // App-only pixel stays red.
+        let app = px(8, 8);
+        assert!(app[0] > 150 && app[1] < 100, "app icon pixel {app:?}");
     }
 
     #[test]

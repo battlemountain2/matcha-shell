@@ -1757,9 +1757,98 @@ pub const BANNER_CARD_H: f32 = 84.0;
 pub const BANNER_ACTION_H: f32 = 36.0;
 pub const BANNER_GAP: f32 = 10.0;
 pub const BANNER_MAX: usize = 3;
+/// History panel card width (380 panel, 16px pads) and body wrap:
+/// banners show up to 2 body lines, history up to 3, card height
+/// grows from the wrapped line count instead of truncating at
+/// one line.
+pub const HISTORY_CARD_W: f32 = 348.0;
+pub const BANNER_BODY_LINES: usize = 2;
+pub const HISTORY_BODY_LINES: usize = 3;
+const BODY_LINE_H: f32 = 16.0;
+
+/// Word-wrap a notification body to `max_lines` at the card's text
+/// width (12.5px body, ~6px/char). Explicit newlines start a new
+/// line; overflow ends the last line with an ellipsis.
+pub fn wrap_notification_body(
+    body: &str,
+    text_w: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    let max_chars = ((text_w / 6.0).floor() as usize).max(8);
+    let mut lines: Vec<String> = Vec::new();
+    let mut truncated = false;
+    'outer: for para in body.split('\n') {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            // Hard-split words longer than a whole line.
+            let mut rest = word;
+            loop {
+                let room = max_chars.saturating_sub(
+                    line.chars().count() + usize::from(!line.is_empty()));
+                if line.is_empty() && rest.chars().count() > max_chars {
+                    let cut: String = rest.chars().take(max_chars).collect();
+                    rest = &rest[cut.len()..];
+                    lines.push(cut);
+                    if lines.len() >= max_lines {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    continue;
+                }
+                if rest.chars().count() <= room {
+                    if !line.is_empty() {
+                        line.push(' ');
+                    }
+                    line.push_str(rest);
+                    break;
+                }
+                if line.is_empty() {
+                    break;
+                }
+                lines.push(std::mem::take(&mut line));
+                if lines.len() >= max_lines {
+                    truncated = true;
+                    break 'outer;
+                }
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+            if lines.len() >= max_lines {
+                // More paragraphs may follow; mark truncated only
+                // if unconsumed text remains.
+                truncated = body.split('\n').count() > lines.len();
+                break;
+            }
+        }
+    }
+    if truncated {
+        if let Some(last) = lines.last_mut() {
+            let keep: String =
+                last.chars().take(max_chars.saturating_sub(1)).collect();
+            *last = format!("{}…", keep.trim_end());
+        }
+    }
+    lines.truncate(max_lines);
+    lines
+}
+
+fn notification_card_h(n: &RichNotification, card_w: f32, max_lines: usize) -> f32 {
+    let text_w = card_w - 64.0 - 48.0;
+    let lines = wrap_notification_body(&n.body, text_w, max_lines).len();
+    let content = if lines <= 1 {
+        BANNER_CARD_H
+    } else {
+        52.0 + lines as f32 * BODY_LINE_H + 14.0
+    };
+    if n.buttons().is_empty() { content } else { content + BANNER_ACTION_H }
+}
 
 pub fn banner_card_h(n: &RichNotification) -> f32 {
-    if n.buttons().is_empty() { BANNER_CARD_H } else { BANNER_CARD_H + BANNER_ACTION_H }
+    notification_card_h(n, BANNER_W, BANNER_BODY_LINES)
+}
+pub fn history_card_h(n: &RichNotification) -> f32 {
+    notification_card_h(n, HISTORY_CARD_W, HISTORY_BODY_LINES)
 }
 pub fn banner_stack_h(items: &[RichNotification]) -> f32 {
     let shown = items.iter().take(BANNER_MAX);
@@ -1782,13 +1871,24 @@ pub fn banner_card_rect(items: &[RichNotification], idx: usize) -> Option<Rect> 
     None
 }
 /// Action button rects inside a banner card (right-aligned pills).
+/// Total width is clamped to the card's inner width (16px pads):
+/// three long labels shrink proportionally instead of overflowing
+/// the left edge; labels truncate to the shrunk pill in draw.
 pub fn banner_button_rects(n: &RichNotification, card: Rect) -> Vec<(String, Rect)> {
     let buttons = n.buttons();
     let mut widths: Vec<f32> = buttons.iter()
         .map(|(_, label)| (label.chars().count() as f32 * 7.0 + 28.0).clamp(72.0, 150.0))
         .collect();
-    let total: f32 = widths.iter().sum::<f32>()
-        + (widths.len().saturating_sub(1) as f32) * 8.0;
+    let gaps = widths.len().saturating_sub(1) as f32 * 8.0;
+    let available = (card.w - 32.0 - gaps).max(0.0);
+    let sum: f32 = widths.iter().sum();
+    if sum > available && sum > 0.0 {
+        let scale = available / sum;
+        for w in &mut widths {
+            *w *= scale;
+        }
+    }
+    let total: f32 = widths.iter().sum::<f32>() + gaps;
     let mut x = card.right() - 16.0 - total;
     let y = card.bottom() - BANNER_ACTION_H + 2.0;
     buttons.iter().zip(widths.drain(..)).map(|((key, _), w)| {
@@ -1854,6 +1954,7 @@ fn draw_notification_card(
     card: Rect,
     solid: bool,
     selected: bool,
+    max_body_lines: usize,
 ) {
     // Glass 0.68 slab per card (Raycast calibration), rim, shadow-ish
     // contact quad below. Critical gets an accent edge, not a redraw.
@@ -1879,13 +1980,17 @@ fn draw_notification_card(
     let text_x = card.x + 64.0;
     let text_w = card.w - 64.0 - 48.0;
     s.texts.push(TextItem::new(text_x, card.y + 13.0, text_w,
-                               &trunc(&n.app, 34), 12.0, secondary()).weight(600));
+                               &trunc(&n.app, (text_w / 6.4) as usize),
+                               12.0, secondary()).weight(600));
     s.texts.push(TextItem::new(text_x, card.y + 31.0, text_w,
-                               &trunc(&n.title, 40), 14.0, primary()).weight(600));
-    if !n.body.is_empty() {
-        let body = n.body.replace('\n', " ");
-        s.texts.push(TextItem::new(text_x, card.y + 52.0, text_w,
-                                   &trunc(&body, 46), 12.5, secondary()));
+                               &trunc(&n.title, (text_w / 7.4) as usize),
+                               14.0, primary()).weight(600));
+    for (i, line) in wrap_notification_body(&n.body, text_w, max_body_lines)
+        .iter().enumerate()
+    {
+        s.texts.push(TextItem::new(
+            text_x, card.y + 52.0 + i as f32 * BODY_LINE_H, text_w,
+            line, 12.5, secondary()));
     }
     let close = Rect::new(card.right() - 36.0, card.y + 10.0, 24.0, 24.0);
     s.quads.push(Quad::new(close, 12.0, Color::hex(0xffffff, 0.08), QuadKind::Dot));
@@ -1893,7 +1998,9 @@ fn draw_notification_card(
                                14.0, secondary()).weight(600).center());
     for ((_, label), (_, r)) in n.buttons().iter().zip(banner_button_rects(n, card)) {
         matcha_render::scene::draw_footer_capsule(s, r, false);
-        s.texts.push(TextItem::new(r.x, r.y + 7.0, r.w, &trunc(label, 18),
+        let label_chars = (((r.w - 20.0) / 6.6).floor() as usize).max(3);
+        s.texts.push(TextItem::new(r.x, r.y + 7.0, r.w,
+                                   &trunc(label, label_chars),
                                    12.0, primary()).weight(600).center());
     }
 }
@@ -1913,7 +2020,7 @@ pub fn notification_banners(items: &[RichNotification], solid: bool) -> Surface 
             s.blur_regions.push(card);
         }
         s.input_regions.push(card);
-        draw_notification_card(&mut s, n, card, solid, false);
+        draw_notification_card(&mut s, n, card, solid, false, BANNER_BODY_LINES);
     }
     s
 }
@@ -1960,10 +2067,10 @@ pub fn notifications_rich(
             else { "New notifications land here" }, 12.5, secondary()));
     }
     for (i, n) in items.iter().enumerate() {
-        let card_h = banner_card_h(n);
+        let card_h = history_card_h(n);
         if y + card_h > h - 56.0 { break; }
         let card = Rect::new(16.0, y, w - 32.0, card_h);
-        draw_notification_card(&mut s, n, card, solid, i == selected);
+        draw_notification_card(&mut s, n, card, solid, i == selected, HISTORY_BODY_LINES);
         y += card_h + 10.0;
     }
     // Footer translucent pills: menu mark left, actions right.
@@ -2396,5 +2503,77 @@ mod page_scene_tests {
         assert_eq!(emoji_cell_rect(0).x, 24.0);
         assert!(emoji_cell_rect(47).bottom() < PAGE_FOOTER_Y - 40.0,
                 "grid clears preview strip");
+    }
+
+    fn rich(actions: Vec<(&str, &str)>, body: &str) -> RichNotification {
+        RichNotification {
+            id: 7, app: "Chat".into(), title: "Ada".into(),
+            body: body.into(), app_icon: String::new(),
+            urgency: "normal".into(), arrived_at: 0,
+            expires_after: Some(8),
+            actions: actions.into_iter()
+                .map(|(k, l)| (k.to_string(), l.to_string())).collect(),
+            category: String::new(),
+        }
+    }
+
+    #[test]
+    fn banner_three_long_buttons_stay_inside_card() {
+        let n = rich(vec![
+            ("a", "Open in application"),
+            ("b", "Reply with a message"),
+            ("c", "Mark as read now"),
+        ], "hi");
+        for card_w in [BANNER_W, HISTORY_CARD_W] {
+            let card = Rect::new(16.0, 0.0, card_w, banner_card_h(&n));
+            let rects = banner_button_rects(&n, card);
+            assert_eq!(rects.len(), 3);
+            for (_, r) in &rects {
+                assert!(r.x >= card.x + 16.0 - 0.01,
+                        "button overflows left pad: {r:?} card {card:?}");
+                assert!(r.right() <= card.right() - 16.0 + 0.01);
+            }
+            assert!((rects.last().unwrap().1.right()
+                     - (card.right() - 16.0)).abs() < 0.01,
+                    "right-aligned flush");
+            for pair in rects.windows(2) {
+                assert!(pair[0].1.right() <= pair[1].1.x, "no overlap");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_label_default_is_body_hit_not_button() {
+        let n = rich(vec![("default", "")], "hi");
+        assert!(n.has_default_action());
+        assert!(n.buttons().is_empty(), "default renders no button");
+        let items = vec![n];
+        assert_eq!(banner_hit(&items, 100.0, 40.0),
+                   Some(BannerHit::Body(7)));
+    }
+
+    #[test]
+    fn history_body_wraps_three_lines_and_card_grows() {
+        let body = "the quick brown fox jumps over the lazy dog                     and then keeps running through the whole valley                     until the sun goes down behind the mountains";
+        let n = rich(vec![], body);
+        let text_w = HISTORY_CARD_W - 64.0 - 48.0;
+        let lines = wrap_notification_body(body, text_w, HISTORY_BODY_LINES);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines.iter().all(|l| l.chars().count() <= 39), "{lines:?}");
+        assert!(lines[2].ends_with('…'), "overflow marked: {lines:?}");
+        assert!(history_card_h(&n) > BANNER_CARD_H,
+                "history card grows: {}", history_card_h(&n));
+        assert!(banner_card_h(&n) < history_card_h(&n),
+                "banner caps at 2 lines");
+        // Rendered history surface carries all three wrapped lines.
+        let s = notifications_rich(&[n], false, 0, false, None, None);
+        for line in &lines {
+            assert!(s.texts.iter().any(|t| &t.text == line),
+                    "missing wrapped line {line:?}");
+        }
+        // Short body keeps the original 84px card (proof geometry).
+        let short = rich(vec![], "the render looks clean, ship the proof");
+        assert_eq!(history_card_h(&short), BANNER_CARD_H);
+        assert_eq!(banner_card_h(&short), BANNER_CARD_H);
     }
 }

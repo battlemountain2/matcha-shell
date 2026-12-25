@@ -1028,6 +1028,11 @@ pub struct PageRow {
     pub score: i32,
 }
 impl PageRow {
+    /// Clipboard image row (icon carries the cache file for the
+    /// thumb/preview; copy must use the image, never the path).
+    pub fn is_clip_image(&self) -> bool {
+        self.id.starts_with("clip:") && self.icon.starts_with("image-file:")
+    }
     fn new(id: String, title: String, subtitle: String, kind: &str, icon: &str) -> Self {
         PageRow { id, title, subtitle, kind: kind.into(), icon: icon.into(),
                   alias: None, copy_text: None, pinned: false, controllable: false,
@@ -1130,7 +1135,10 @@ pub fn rows_for(page: PageId, query: &str, filter: &str,
                         if e.pinned { format!("Pinned · {mime} · {size}") }
                         else { format!("{mime} · {size}") },
                         "Clipboard", &format!("image-file:{path}"));
-                    row.copy_text = Some(path);
+                    // copy_text stays None: the file path is not the
+                    // copy payload. Copy routes through the image
+                    // entry (real MIME) in shell-ui; a generic text
+                    // copy of the path was the Mod+K bug.
                     row.pinned = e.pinned;
                     row.score = sc;
                     row.detail = vec![("Type".into(), kind.into()),
@@ -1502,7 +1510,9 @@ pub fn page_actions_with_usage(
                 out.push(Action::simple("primary", "Copy", Some("Enter")));
                 out.push(Action::simple(if r.pinned { "unpin" } else { "pin" },
                     if r.pinned { "Unpin" } else { "Pin" }, Some("Ctrl P")));
-                out.push(Action::simple("save-snippet", "Save as Snippet", None));
+                if !r.is_clip_image() {
+                    out.push(Action::simple("save-snippet", "Save as Snippet", None));
+                }
                 out.push(Action::simple("delete", "Delete", Some("Ctrl ⌫")).safety(Safety::Undo));
             }
             out.push(Action::simple("clear-history", "Clear History", None).sep().safety(Safety::Confirm));
@@ -1763,6 +1773,29 @@ mod page_model_tests {
         let rows = rows_for(PageId::Calculator, "2 x 2", "All", &store, &data, today());
         assert_eq!(rows[0].title, "4");
         assert_eq!(rows[0].copy_text.as_deref(), Some("4"));
+    }
+
+    #[test]
+    fn clip_image_row_never_copies_path_as_text() {
+        let store = PageStore::default();
+        let data = PageData {
+            clipboard: vec![ClipEntry {
+                id: "9".into(), text: String::new(), pinned: false,
+                image_path: Some("/home/u/.cache/matcha/clipboard/clip-x.jpg".into()),
+                image_mime: Some("image/jpeg".into()),
+                image_w: 800, image_h: 600, image_bytes: 12345,
+            }],
+            ..Default::default()
+        };
+        let rows = rows_for(PageId::Clipboard, "", "Images", &store, &data, today());
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_clip_image());
+        assert_eq!(rows[0].copy_text, None,
+                   "path must not leak as copy text");
+        let actions = page_actions(PageId::Clipboard, Some(&rows[0]), &store);
+        assert_eq!(actions[0].id, "primary", "Copy still offered");
+        assert!(!actions.iter().any(|a| a.id == "save-snippet"),
+                "image cannot become a text snippet");
     }
 
     #[test]

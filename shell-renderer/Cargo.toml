@@ -13,6 +13,9 @@ cosmic-text = { version = "0.19", default-features = false, features = ["std", "
 # Icon rasterization: real Breeze SVG + Matcha-owned SVG, PNG icons.
 resvg = { version = "0.51", default-features = false }
 png = "0.18"
+# Clipboard JPEG/WebP decode (thumb + detail preview); decode-only.
+zune-jpeg = "0.5"
+image-webp = "0.2"
 wgpu = { version = "30", optional = true }
 glyphon = { version = "0.12", optional = true }
 pollster = { version = "0.4", optional = true }

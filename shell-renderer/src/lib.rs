@@ -183,6 +183,22 @@ impl IconItem {
     }
 }
 
+/// Painter order for icons, shared by CPU and GPU paths (they must
+/// never disagree): `z` ascending first (tray overlay badge z=1
+/// draws over its app icon despite being smaller), then width
+/// ascending so the magnified dock icon wins overlaps. Stable, so
+/// equal z+width keeps scene order.
+pub fn icon_draw_order(icons: &[IconItem]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..icons.len()).collect();
+    order.sort_by(|&a, &b| {
+        icons[a].z.cmp(&icons[b].z).then_with(|| {
+            icons[a].rect.w.partial_cmp(&icons[b].rect.w)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    order
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Surface {
     pub logical_size: (f32, f32),
@@ -445,6 +461,20 @@ struct VsOut {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn icon_draw_order_z_beats_width() {
+        // Tray shape: 18px app icon z=0, 9px overlay badge z=1.
+        // Width-only sorting painted the badge first and the app
+        // icon covered it on the GPU path.
+        let icons = vec![
+            IconItem::new(Rect::new(0.0, 0.0, 18.0, 18.0), "app.svg"),
+            IconItem::new(Rect::new(10.0, 10.0, 9.0, 9.0), "badge.svg").z(1),
+            IconItem::new(Rect::new(30.0, 0.0, 48.0, 48.0), "dock.svg"),
+            IconItem::new(Rect::new(90.0, 0.0, 24.0, 24.0), "small.svg"),
+        ];
+        assert_eq!(icon_draw_order(&icons), vec![0, 3, 2, 1],
+                   "z=0 by width ascending, badge last");
+    }
     #[test]
     fn locked_tokens_flow_into_glass() {
         // Raycast calibration (polish round): #131417 at 0.62 panel glass, 0.82 Mod+K.

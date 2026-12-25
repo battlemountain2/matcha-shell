@@ -76,7 +76,10 @@ pub fn normalize_post(
     for pair in actions.chunks_exact(2).take(16) {
         let key = clamp(&pair[0], 128);
         let label = clamp(&pair[1], 128);
-        if !key.is_empty() && !label.is_empty() {
+        // The common sender shape is ["default", ""]: body click,
+        // no button, empty label. Keep it (banner body invokes
+        // "default"); only non-default buttons need a label.
+        if !key.is_empty() && (key == "default" || !label.is_empty()) {
             fd_actions.push(NotifAction { key, label });
         }
     }
@@ -285,5 +288,19 @@ mod tests {
         assert!(post.resident && !post.transient);
         assert_eq!(post.expire_timeout_ms, 5000);
         assert_eq!(strip_markup("<a href=\"x\">link</a>"), "link");
+    }
+
+    #[test]
+    fn empty_label_default_action_kept() {
+        // Freedesktop body-click shape: ["default", ""].
+        let actions = vec!["default".into(), "".into(),
+                           "reply".into(), "".into(),
+                           "".into(), "Ghost".into()];
+        let post = normalize_post(
+            "Chat", 0, "", "Ada", "hi", &actions, &HashMap::new(), -1,
+        );
+        assert_eq!(post.actions.len(), 1, "{:?}", post.actions);
+        assert_eq!(post.actions[0].key, "default");
+        assert_eq!(post.actions[0].label, "");
     }
 }

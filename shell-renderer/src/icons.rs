@@ -58,6 +58,22 @@ pub fn rasterize(path: &Path, px: u32) -> Result<RgbaImage, String> {
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             Ok(resize_contain(&img, px))
         }
+        // Clipboard history images: JPEG/WebP thumb + detail preview
+        // decode for real (copy-back keeps the original bytes/MIME).
+        "jpg" | "jpeg" => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let img = decode_jpeg_bytes(&bytes, MAX_CLIP_DIM, MAX_CLIP_DECODED_BYTES)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(resize_contain(&img, px))
+        }
+        "webp" => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let img = decode_webp_bytes(&bytes, MAX_CLIP_DIM, MAX_CLIP_DECODED_BYTES)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(resize_contain(&img, px))
+        }
         other => Err(format!("unsupported icon format .{other}: {}", path.display())),
     }
 }
@@ -102,6 +118,83 @@ pub const MAX_PNG_DECODED_BYTES: usize = 256 * 1024;
 pub const MAX_FILE_PNG_DIM: u32 = 2048;
 /// Maximum decoded buffer size (bytes) accepted for ordinary filesystem PNG icons before allocation.
 pub const MAX_FILE_PNG_DECODED_BYTES: usize = 16 * 1024 * 1024;
+/// Clipboard JPEG/WebP previews: photos/screenshots are legitimately
+/// larger than app icons, so the cap matches the daemon history cap
+/// (16384) with a decoded-byte ceiling checked before allocation.
+pub const MAX_CLIP_DIM: u32 = 16384;
+pub const MAX_CLIP_DECODED_BYTES: usize = 128 * 1024 * 1024;
+
+fn check_dims(w: u32, h: u32, max_dim: u32, max_bytes: usize, what: &str)
+    -> Result<usize, String>
+{
+    if w == 0 || h == 0 || w > max_dim || h > max_dim {
+        return Err(format!("{what} dimensions {w}x{h} exceed {max_dim}x{max_dim} limit"));
+    }
+    let rgba = (w as usize).checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| format!("{what} decoded size overflow"))?;
+    if rgba > max_bytes {
+        return Err(format!(
+            "{what} decoded RGBA size {rgba} exceeds {max_bytes} byte limit"));
+    }
+    Ok(rgba)
+}
+
+/// Decode a JPEG byte slice to straight-alpha RGBA8 (alpha = 255).
+/// Header dims are checked against the limits before decoding.
+pub fn decode_jpeg_bytes(
+    bytes: &[u8],
+    max_dim: u32,
+    max_decoded_bytes: usize,
+) -> Result<RgbaImage, String> {
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGBA)
+        .set_max_width(max_dim as usize)
+        .set_max_height(max_dim as usize);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(
+        std::io::Cursor::new(bytes), options);
+    decoder.decode_headers().map_err(|e| format!("jpeg: {e:?}"))?;
+    let info = decoder.info().ok_or("jpeg: no header info")?;
+    let (w, h) = (info.width as u32, info.height as u32);
+    let rgba_len = check_dims(w, h, max_dim, max_decoded_bytes, "jpeg")?;
+    let rgba = decoder.decode().map_err(|e| format!("jpeg: {e:?}"))?;
+    if rgba.len() != rgba_len {
+        return Err(format!(
+            "jpeg decoded {} bytes, expected {rgba_len}", rgba.len()));
+    }
+    Ok(RgbaImage { w, h, rgba })
+}
+
+/// Decode a WebP byte slice (lossy VP8, lossless VP8L, extended
+/// VP8X incl. alpha; animated = first frame) to straight RGBA8.
+/// Dimensions are checked before allocating the output buffer.
+pub fn decode_webp_bytes(
+    bytes: &[u8],
+    max_dim: u32,
+    max_decoded_bytes: usize,
+) -> Result<RgbaImage, String> {
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("webp: {e:?}"))?;
+    let (w, h) = decoder.dimensions();
+    let rgba_len = check_dims(w, h, max_dim, max_decoded_bytes, "webp")?;
+    decoder.set_memory_limit(max_decoded_bytes);
+    let out_len = decoder.output_buffer_size()
+        .ok_or("webp: output size overflow")?;
+    let mut buf = vec![0u8; out_len];
+    decoder.read_image(&mut buf).map_err(|e| format!("webp: {e:?}"))?;
+    let rgba = if decoder.has_alpha() {
+        if buf.len() != rgba_len {
+            return Err("webp: unexpected alpha output size".into());
+        }
+        buf
+    } else {
+        buf.chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255]).collect()
+    };
+    Ok(RgbaImage { w, h, rgba })
+}
 
 /// Decode an in-memory inline DBusMenu `icon-data` PNG byte slice into straight-alpha RGBA8.
 /// Enforces strict dimension, bit-depth, color-type, and decoded byte limits
@@ -111,17 +204,23 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
 }
 
 
-/// Sniff + decode a favicon/clipboard image byte slice (PNG or ICO).
-/// Used to validate fetched favicons before they enter the cache:
-/// HTML error pages and truncated bodies never become icons.
+/// Sniff + decode a favicon/clipboard image byte slice (PNG, ICO,
+/// JPEG, or WebP). Used to validate fetched favicons before they
+/// enter the cache: HTML error pages and truncated bodies never
+/// become icons.
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
     if bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         decode_png_bytes_limited(bytes, 1024, 4 * 1024 * 1024)
     } else if bytes.len() >= 4 && bytes[0] == 0 && bytes[1] == 0
         && (bytes[2] == 1 || bytes[2] == 2) && bytes[3] == 0 {
         decode_ico_bytes(bytes)
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        decode_jpeg_bytes(bytes, 1024, 4 * 1024 * 1024)
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF")
+        && &bytes[8..12] == b"WEBP" {
+        decode_webp_bytes(bytes, 1024, 4 * 1024 * 1024)
     } else {
-        Err("unrecognized image format (want PNG or ICO)".into())
+        Err("unrecognized image format (want PNG, ICO, JPEG, or WebP)".into())
     }
 }
 
@@ -636,6 +735,74 @@ mod tests {
         assert_eq!(img.rgba[15], 0, "bottom-right transparent");
         assert!(decode_image_bytes(b"<html>404</html>").is_err());
         assert!(decode_ico_bytes(&ico[..10]).is_err());
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    const JPEG_8X4: &str = concat!(
+        "ffd8ffe000104a46494600010100000100010000ffdb0043000201010101010201010102020202020403020202020504",
+        "040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb0043010202",
+        "02020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+        "0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080004000803012200021101031101ffc4001f0000010501010101010100",
+        "000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d010203000411051221",
+        "31410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a",
+        "434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a9293949596979899",
+        "9aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1",
+        "f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100",
+        "020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f015",
+        "6272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a63646566676869",
+        "6a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4",
+        "c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f9",
+        "8fc49ff2c7fe05fd28a28afec9fa3b7fc99ccb3fee37fea45523e937ff0027c336ff00b81ffa8d44ffd9");
+    const WEBP_LOSSY_8X4: &str = concat!(
+        "524946465c0000005745425056503820500000007003009d012a0800040000800825a80274ba01f801f8814a03f002bb",
+        "ff700013761c8fc000fefd9ebd16277ff6daf5ac85dff5d1247735da6bfff5d13ffdfc8183aabcfe2b7f503075579ffc",
+        "4e200000");
+    const WEBP_LOSSLESS_8X4: &str =
+        "5249464620000000574542505650384c140000002f07c000000f509433711f8576fea342e123fa1f";
+
+    #[test]
+    fn jpeg_and_webp_clipboard_images_decode_and_rasterize() {
+        // 8x4 fixture: left half red, right half blue.
+        let dir = std::env::temp_dir()
+            .join(format!("matcha-clip-decode-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, hex) in [
+            ("clip.jpg", JPEG_8X4),
+            ("clip.webp", WEBP_LOSSY_8X4),
+            ("clip-lossless.webp", WEBP_LOSSLESS_8X4),
+        ] {
+            let bytes = unhex(hex);
+            let img = decode_image_bytes(&bytes).unwrap();
+            assert_eq!((img.w, img.h), (8, 4), "{name}");
+            let left = &img.rgba[0..4];
+            let right = &img.rgba[(7 * 4)..(8 * 4)];
+            assert!(left[0] > 180 && left[2] < 90 && left[3] == 255,
+                    "{name} left {left:?}");
+            assert!(right[2] > 180 && right[0] < 90 && right[3] == 255,
+                    "{name} right {right:?}");
+            // Row thumb / detail preview path: rasterize by extension.
+            let path = dir.join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let thumb = rasterize(&path, 32).unwrap();
+            assert_eq!((thumb.w, thumb.h), (32, 32), "{name}");
+            assert!(thumb.coverage() > 0.3, "{name} coverage {}", thumb.coverage());
+        }
+        // Lossless alpha WebP keeps straight alpha.
+        let alpha = decode_webp_bytes(
+            &unhex("524946461e000000574542505650384c110000002f03c000100750e45214aa808188e87f0000"),
+            MAX_CLIP_DIM, MAX_CLIP_DECODED_BYTES).unwrap();
+        assert_eq!((alpha.w, alpha.h), (4, 4));
+        assert!((alpha.rgba[3] as i32 - 128).abs() <= 2, "{:?}", &alpha.rgba[0..4]);
+        // Limits bite before allocation; junk is an honest error.
+        assert!(decode_jpeg_bytes(&unhex(JPEG_8X4), 4, 1024).is_err());
+        assert!(decode_webp_bytes(&unhex(WEBP_LOSSY_8X4), 4, 1024).is_err());
+        assert!(decode_jpeg_bytes(b"junk", 1024, 1024).is_err());
+        assert!(decode_webp_bytes(b"junk", 1024, 1024).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

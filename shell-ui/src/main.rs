@@ -1728,12 +1728,22 @@ impl App {
             matcha_shell_ui::capture::focused_window_geometry()
         } else { None };
         let dir = matcha_shell_ui::capture::screenshots_dir();
-        let save = matcha_shell_ui::capture::save_path_now(&dir);
+        // Reserve (create) the save file only when saving; copy-only
+        // must not leave an empty placeholder in Pictures.
+        let save = if opts.destination.saves() {
+            matcha_shell_ui::capture::save_path_now(&dir)
+        } else {
+            dir.join("Screenshot-unused.png")
+        };
         let plan = match matcha_shell_ui::capture::plan(
-            &opts, self.shot_region, window, save)
+            &opts, self.shot_region, window, save.clone())
         {
             Ok(p) => p,
             Err(e) => {
+                // Drop the reserved empty placeholder (save only).
+                if opts.destination.saves() {
+                    let _ = std::fs::remove_file(&save);
+                }
                 self.shot_status = Some(e);
                 self.mark_dirty(Kind::Screenshot);
                 self.draw_dirty(qh);
@@ -1752,28 +1762,32 @@ impl App {
             match result {
                 Ok(out) => {
                     // Image joins clipboard history when copied/saved.
+                    // Copy-only stores the exact grim bytes, never a
+                    // clipboard re-read (stale or someone else's copy).
                     let img_path = out.saved.clone().or_else(|| {
-                        // Copy-only: re-read clipboard image into cache.
-                        matcha_shell_ui::capture::read_clipboard_image()
-                            .and_then(|(mime, bytes)| {
-                                matcha_shell_ui::capture::store_clipboard_image(&bytes, &mime)
-                                    .ok().map(|s| s.path)
-                            })
+                        matcha_shell_ui::capture::store_clipboard_image(
+                            &out.png, "image/png")
+                            .ok().map(|s| s.path)
                     });
                     if let Some(p) = &img_path {
                         let _ = matcha_daemon_ipc::client(&path, &[
                             "clipboard", "add-image",
                             &p.to_string_lossy(), "image/png",
                             &out.w.to_string(), &out.h.to_string(),
-                            &out.png_bytes.to_string()]);
+                            &out.png.len().to_string()]);
                     }
-                    let msg = match (&out.saved, out.copied) {
-                        (Some(p), true) => format!("Screenshot copied + saved to {}",
+                    let msg = match (&out.saved, out.copied, out.copy_failed) {
+                        (Some(p), true, _) => format!("Screenshot copied + saved to {}",
                             p.file_name().unwrap_or_default().to_string_lossy()),
-                        (Some(p), false) => format!("Screenshot saved to {}",
+                        (Some(p), false, true) => format!(
+                            "Screenshot saved to {} (copy failed)",
                             p.file_name().unwrap_or_default().to_string_lossy()),
-                        (None, true) => "Screenshot copied to clipboard".into(),
-                        (None, false) => "Screenshot captured".into(),
+                        (Some(p), false, false) => format!("Screenshot saved to {}",
+                            p.file_name().unwrap_or_default().to_string_lossy()),
+                        (None, true, _) => "Screenshot copied to clipboard".into(),
+                        // run() errors copy-only failure, so this is
+                        // unreachable; never claim a capture anyway.
+                        (None, false, _) => "Screenshot failed: not copied".into(),
                     };
                     let _ = matcha_daemon_ipc::client(&path,
                         &["notifications", "post", &msg]);
@@ -2963,11 +2977,12 @@ impl App {
         let mut synced_image = false;
         if let Some((mime, bytes)) = matcha_shell_ui::capture::read_clipboard_image() {
             if let Ok(stored) = matcha_shell_ui::capture::store_clipboard_image(&bytes, &mime) {
-                let _ = self.daemon(&["clipboard", "add-image",
+                // Only suppress text sync when the image actually
+                // landed in history (daemon ok reply).
+                synced_image = self.daemon(&["clipboard", "add-image",
                     &stored.path.to_string_lossy(), &stored.mime,
                     &stored.w.to_string(), &stored.h.to_string(),
-                    &stored.bytes.to_string()]);
-                synced_image = true;
+                    &stored.bytes.to_string()]).is_some();
             }
         }
         if !synced_image {
@@ -3813,23 +3828,33 @@ impl App {
                 }
             }
             "copy" => {
-                let text = target.and_then(|t| match t {
-                    ModkTarget::Row(r) => r.copy_text,
+                let row = target.and_then(|t| match t {
+                    ModkTarget::Row(r) => Some(r),
                     _ => None,
                 });
-                if let Some(t) = text {
-                    if self.copy_text(&t).delivered_to_clipboard() {
-                        self.hide_panel(qh);
+                if let Some(r) = &row {
+                    if let Some(delivered) = self.copy_clip_image_row(r) {
+                        if delivered {
+                            self.hide_panel(qh);
+                        }
+                    } else if let Some(t) = &r.copy_text {
+                        if self.copy_text(t).delivered_to_clipboard() {
+                            self.hide_panel(qh);
+                        }
                     }
                 }
             }
             "copy-keep-open" => {
-                let text = target.and_then(|t| match t {
-                    ModkTarget::Row(r) => r.copy_text,
+                let row = target.and_then(|t| match t {
+                    ModkTarget::Row(r) => Some(r),
                     _ => None,
                 });
-                if let Some(t) = text {
-                    let _ = self.copy_text(&t);
+                if let Some(r) = &row {
+                    if self.copy_clip_image_row(r).is_none() {
+                        if let Some(t) = &r.copy_text {
+                            let _ = self.copy_text(t);
+                        }
+                    }
                 }
                 self.mark_panel_dirty();
             }
@@ -4519,11 +4544,25 @@ impl App {
             }
         }
     }
+    /// If `row` is a clipboard image row, copy the image itself
+    /// (real MIME) and return Some(delivered). Generic copy paths
+    /// must use this instead of copy_text, which is None for
+    /// images so the cache path can never leak as text.
+    fn copy_clip_image_row(&mut self, row: &PageRow) -> Option<bool> {
+        if !row.is_clip_image() {
+            return None;
+        }
+        let clip_id = row.id.strip_prefix("clip:")?;
+        let entry = self.clipboard.iter()
+            .find(|e| e.id == clip_id && e.is_image()).cloned()?;
+        Some(self.copy_clip_image(&entry))
+    }
     fn expand_snippet_entry(&mut self, sn: &pg::SnippetEntry) -> String {
         if sn.body.contains("{clipboard}") {
             self.refresh_clipboard();
         }
-        let clip = self.clipboard.first().map(|c| c.text.clone()).unwrap_or_default();
+        let clip = self.clipboard.iter().find(|c| !c.is_image())
+            .map(|c| c.text.clone()).unwrap_or_default();
         let t = today();
         let date = format!("{:04}-{:02}-{:02}", t.year, t.month, t.day);
         pg::expand_snippet(&sn.body, &date, &clip)
@@ -5121,7 +5160,11 @@ impl App {
                         }
                         return;
                     }
-                    if let Some(text) = &r.copy_text {
+                    if let Some(delivered) = self.copy_clip_image_row(r) {
+                        if delivered {
+                            self.hide_panel(qh);
+                        }
+                    } else if let Some(text) = &r.copy_text {
                         if self.copy_text(text).delivered_to_clipboard() {
                             self.hide_panel(qh);
                         }
@@ -5136,8 +5179,10 @@ impl App {
                             let expanded = self.expand_snippet_entry(&sn);
                             let _ = self.copy_text(&expanded);
                         }
-                    } else if let Some(text) = &r.copy_text {
-                        let _ = self.copy_text(text);
+                    } else if self.copy_clip_image_row(r).is_none() {
+                        if let Some(text) = &r.copy_text {
+                            let _ = self.copy_text(text);
+                        }
                     }
                 }
                 self.mark_panel_dirty();
@@ -5217,6 +5262,8 @@ impl App {
                                     expires_at: Instant::now() + Duration::from_secs(15),
                                 });
                                 self.set_status("Deleted · Ctrl+Z to undo");
+                            } else {
+                                self.set_status("Deleted");
                             }
                             self.refresh_clipboard();
                         } else {
@@ -5847,16 +5894,29 @@ impl KeyboardHandler for App {
                     if let Some((mime, bytes)) =
                         matcha_shell_ui::capture::read_clipboard_image()
                     {
-                        if let Ok(stored) = matcha_shell_ui::capture::store_clipboard_image(
+                        match matcha_shell_ui::capture::store_clipboard_image(
                             &bytes, &mime)
                         {
-                            let _ = self.daemon(&["clipboard", "add-image",
-                                &stored.path.to_string_lossy(), &stored.mime,
-                                &stored.w.to_string(), &stored.h.to_string(),
-                                &stored.bytes.to_string()]);
-                            self.refresh_clipboard();
-                            self.enter_page(PageId::Clipboard);
-                            self.set_status("Image pasted into clipboard history");
+                            Ok(stored) => {
+                                // Claim success only on daemon ok;
+                                // a rejected add-image is a failure.
+                                if self.daemon(&["clipboard", "add-image",
+                                    &stored.path.to_string_lossy(), &stored.mime,
+                                    &stored.w.to_string(), &stored.h.to_string(),
+                                    &stored.bytes.to_string()]).is_some()
+                                {
+                                    self.refresh_clipboard();
+                                    self.enter_page(PageId::Clipboard);
+                                    self.set_status(
+                                        "Image pasted into clipboard history");
+                                } else {
+                                    self.set_status(
+                                        "Image paste failed (daemon rejected it)");
+                                }
+                            }
+                            Err(e) => {
+                                self.set_status(format!("Image paste failed: {e}"));
+                            }
                         }
                     } else if let Some(text) = read_clipboard_paste(8192) {
                         let clean: String = text.chars()
