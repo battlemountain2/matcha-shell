@@ -40,9 +40,10 @@ use matcha_settings_ui::lock::LockScreen;
 use matcha_settings_ui::model::SettingsWindow;
 use matcha_settings_ui::wallpaper::{self as wp_catalog, Picker};
 use matcha_shell_ui::live_data::{
-    battery_status, calendar_dir, fetch_weather, google_connect_instructions, google_state,
-    load_local_calendar, now_unix, probe_media, BatteryStatus, CalEvent, CalendarLoad,
-    MediaState, UsageStore, WeatherCache,
+    battery_status, calendar_dir, clear_private_ics_url, fetch_weather, load_all_calendar,
+    now_unix, private_ics_instructions, probe_media, save_private_ics_url, BatteryStatus,
+    CalEvent, CalendarLoad, MediaState, PrivateIcsError, PrivateIcsState, UsageStore,
+    WeatherCache, PRIVATE_ICS_MAX_URL_LEN, PRIVATE_ICS_SOURCE_LABEL,
 };
 use matcha_shell_ui::menubar::{
     adapt_bar_tray, axis_to_sni_delta, bar_glass_base_from_config, build_app_menu,
@@ -193,8 +194,13 @@ struct App {
     cal_events: Vec<CalEvent>,
     cal_files: usize,
     cal_invalid_files: usize,
+    cal_private_state: PrivateIcsState,
+    cal_private_has_source: bool,
+    cal_private_stale: bool,
+    cal_private_events: usize,
     cal_loaded: Instant,
-    cal_rx: Option<std::sync::mpsc::Receiver<CalendarLoad>>,
+    cal_gen: u64,
+    cal_rx: Option<std::sync::mpsc::Receiver<(u64, CalendarLoad)>>,
     weather: Option<WeatherCache>,
     weather_fetching: bool,
     last_weather_fetch: Instant,
@@ -1179,10 +1185,12 @@ impl App {
                     let prompt = self.capture_prompt();
                     let status = self.active_status_msg();
                     let (month_label, days, source_label) = self.calendar_month_view();
-                    panels::calendar_page(
+                    let empty = self.calendar_empty_state();
+                    panels::calendar_page_with_empty(
                         &rows, self.state.selected, &self.state.query,
                         self.filter_idx, solid, prompt, status,
-                        &month_label, &days, &source_label)
+                        &month_label, &days, &source_label,
+                        (&empty.0, &empty.1))
                 } else if self.page != PageId::Root {
                     let rows = self.page_rows();
                     let prompt = self.capture_prompt();
@@ -1230,8 +1238,14 @@ impl App {
                 panels::notifications_with_prompt(
                     &self.notifications, self.dnd, self.state.selected, solid, prompt, status)
             }
-            Panel::Settings => panels::settings(
-                &self.settings_win, self.state.selected, &self.settings_query, solid),
+            Panel::Settings => {
+                let priv_status = self.cal_private_state.label(now_unix());
+                let prompt = self.capture_prompt();
+                let status = self.active_status_msg();
+                panels::settings_with_state(
+                    &self.settings_win, self.state.selected, &self.settings_query, solid,
+                    Some(&priv_status), prompt, status)
+            }
             Panel::Wallpaper => panels::wallpaper(&self.picker, self.wallpaper_sel, solid),
             Panel::Lock => return panels::lock(&self.lock_screen, surf_w, surf_h),
             Panel::AppGrid => {
@@ -2270,14 +2284,29 @@ impl App {
             }
         }
         if let Some(rx) = &self.cal_rx {
-            if let Ok(load) = rx.try_recv() {
-                self.cal_rx = None;
-                self.cal_events = load.events;
-                self.cal_files = load.valid_files;
-                self.cal_invalid_files = load.invalid_files;
-                self.cal_loaded = Instant::now();
-                self.rows_cache = None;
-                self.mark_panel_dirty();
+            match rx.try_recv() {
+                Ok((gen, load)) => {
+                    self.cal_rx = None;
+                    if gen == self.cal_gen {
+                        self.cal_events = load.events;
+                        self.cal_files = load.valid_files;
+                        self.cal_invalid_files = load.invalid_files;
+                        self.cal_private_state = load.private_state;
+                        self.cal_private_has_source = load.private_has_source;
+                        self.cal_private_stale = load.private_stale;
+                        self.cal_private_events = load.private_event_count;
+                        self.cal_loaded = Instant::now();
+                        self.rows_cache = None;
+                        self.mark_panel_dirty();
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // Never leave a disconnected receiver wedged permanently.
+                    self.cal_rx = None;
+                    self.cal_loaded = Instant::now();
+                    self.mark_panel_dirty();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         // Battery for the menu bar status cluster (30s cadence).
@@ -2850,6 +2879,10 @@ impl App {
                         self.solid = self.settings_win.solid_background;
                         self.bar_glass = effective_bar_glass(self.bar_glass_base, self.solid);
                         for s in &mut self.surfaces { s.dirty = true; }
+                    } else if c.id == "launcher.calendar_private_url" {
+                        self.begin_private_ics_capture();
+                    } else if c.id == "launcher.calendar_private_url_clear" {
+                        self.prompt_clear_private_ics();
                     }
                 }
                 self.mark_panel_dirty();
@@ -3102,11 +3135,11 @@ impl App {
             return;
         }
         if id == "clear-notifications" {
-            self.capture = Some(Capture {
-                prompt: "Clear all notifications?".into(),
-                buffer: String::new(),
-                kind: CaptureKind::Confirm("clear-notifications"),
-            });
+            self.capture = Some(Capture::plain(
+                "Clear all notifications?",
+                "",
+                CaptureKind::Confirm("clear-notifications"),
+            ));
             self.mark_panel_dirty();
             return;
         }
@@ -3199,11 +3232,125 @@ enum CaptureKind {
     EditQuicklink(String),
     QuicklinkArg(String),
     SaveSnippet(String),
+    SetPrivateIcsUrl,
     Confirm(&'static str),
     ConfirmCloseWindow(String),
 }
-#[derive(Clone, Debug)]
-struct Capture { prompt: String, buffer: String, kind: CaptureKind }
+#[derive(Clone)]
+struct Capture { prompt: String, buffer: String, kind: CaptureKind, masked: String }
+impl std::fmt::Debug for Capture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let buf = if matches!(self.kind, CaptureKind::SetPrivateIcsUrl) {
+            "[redacted]"
+        } else {
+            self.buffer.as_str()
+        };
+        f.debug_struct("Capture")
+            .field("prompt", &self.prompt)
+            .field("buffer", &buf)
+            .field("kind", &self.kind)
+            .field("masked", &self.masked)
+            .finish()
+    }
+}
+impl Capture {
+    fn plain(prompt: impl Into<String>, buffer: impl Into<String>, kind: CaptureKind) -> Self {
+        Self { prompt: prompt.into(), buffer: buffer.into(), kind, masked: String::new() }
+    }
+    fn update_mask(&mut self) {
+        if matches!(self.kind, CaptureKind::SetPrivateIcsUrl) {
+            self.masked = mask_secret_input(&self.buffer);
+        }
+    }
+}
+
+/// Redacted on-screen placeholder for secret URL capture: never reveals
+/// host, path, query token, or exact length beyond a small cap.
+fn mask_secret_input(s: &str) -> String {
+    let n = s.chars().count().min(16);
+    "\u{2022}".repeat(n)
+}
+
+/// Bounded clipboard read for paste (never logs clipboard content).
+fn read_clipboard_paste(max_bytes: usize) -> Option<String> {
+    read_clipboard_paste_from("wl-paste", max_bytes, Duration::from_millis(500))
+}
+
+fn read_clipboard_paste_from(
+    program: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut cmd = Command::new(program);
+    cmd.arg("--no-newline")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let kill_child = |c: &mut std::process::Child| {
+        #[cfg(unix)]
+        {
+            let pgid = c.id() as libc::pid_t;
+            if pgid > 0 {
+                unsafe { libc::kill(-pgid, libc::SIGKILL); }
+            }
+        }
+        let _ = c.kill();
+        let _ = c.wait();
+    };
+    let deadline = Instant::now() + timeout;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.by_ref().take((max_bytes + 1) as u64).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let bytes = loop {
+        match rx.try_recv() {
+            Ok(b) => break Some(b),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => break None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if Instant::now() >= deadline {
+                    kill_child(&mut child);
+                    drop(rx);
+                    drop(reader);
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }?;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                kill_child(&mut child);
+                drop(rx);
+                drop(reader);
+                return None;
+            }
+        }
+    };
+    let _ = reader.join();
+    if !status.success() || bytes.len() > max_bytes {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    if text.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(text)
+}
 
 #[derive(Clone, Debug)]
 enum Undo {
@@ -3343,6 +3490,9 @@ impl App {
             CaptureKind::Confirm(_) | CaptureKind::ConfirmCloseWindow(_) => {
                 Some(HeaderPrompt::Confirm(&cap.prompt))
             }
+            CaptureKind::SetPrivateIcsUrl => {
+                Some(HeaderPrompt::Edit(&cap.prompt, &cap.masked))
+            }
             _ => Some(HeaderPrompt::Edit(&cap.prompt, &cap.buffer)),
         }
     }
@@ -3380,7 +3530,7 @@ impl App {
                 })
                 .collect(),
             calendar_sources: vec![
-                ("Google Calendar".into(), google_state().label()),
+                ("Private ICS URL".into(), self.cal_private_state.label(now_unix())),
                 ("Local ICS".into(), if self.cal_files > 0 {
                     let invalid = if self.cal_invalid_files > 0 {
                         format!(", {} invalid", self.cal_invalid_files)
@@ -3398,20 +3548,89 @@ impl App {
             ],
         }
     }
-    /// Calendar scan/parse on a worker thread; the UI keeps
-    /// rendering the previous snapshot until the load lands.
-    /// Bounded inside `load_local_calendar` (files/bytes/events).
+    fn begin_private_ics_capture(&mut self) {
+        self.capture = Some(Capture::plain(
+            "Paste Private ICS URL (https/webcal, Ctrl+V)",
+            "",
+            CaptureKind::SetPrivateIcsUrl,
+        ));
+        self.set_status(private_ics_instructions());
+        self.mark_panel_dirty();
+    }
+    fn purge_private_calendar_state(&mut self, next_state: PrivateIcsState) {
+        self.cal_gen = self.cal_gen.wrapping_add(1);
+        self.cal_rx = None;
+        self.cal_events.retain(|e| e.source != PRIVATE_ICS_SOURCE_LABEL);
+        self.cal_private_state = next_state;
+        self.cal_private_has_source = false;
+        self.cal_private_stale = false;
+        self.cal_private_events = 0;
+        self.rows_cache = None;
+    }
+    fn prompt_clear_private_ics(&mut self) {
+        self.capture = Some(Capture::plain(
+            "Remove Private ICS URL and cache? Enter to confirm, Esc to cancel",
+            "",
+            CaptureKind::Confirm("clear-private-ics"),
+        ));
+        self.mark_panel_dirty();
+    }
+    fn apply_private_ics_outcome(&mut self, out: PrivateIcsUiOutcome) {
+        if let Some(next_state) = out.purge_state {
+            self.purge_private_calendar_state(next_state);
+        }
+        self.set_status(&out.status);
+        if let Some(force) = out.refresh {
+            self.refresh_calendar_force(force);
+        }
+    }
+    fn clear_private_ics(&mut self) {
+        self.apply_private_ics_outcome(private_ics_clear_outcome(clear_private_ics_url()));
+        self.mark_panel_dirty();
+    }
+    /// Calendar scan/parse + private ICS TTL refresh on a worker thread;
+    /// the UI keeps rendering the previous snapshot until the load lands.
     fn refresh_calendar(&mut self) {
-        if self.cal_rx.is_some() {
+        self.refresh_calendar_force(false);
+    }
+    fn refresh_calendar_force(&mut self, force_refresh: bool) {
+        if !force_refresh && self.cal_rx.is_some() {
             return;
         }
+        self.cal_gen = self.cal_gen.wrapping_add(1);
+        let gen = self.cal_gen;
         self.cal_loaded = Instant::now();
         let (tx, rx) = std::sync::mpsc::channel();
         self.cal_rx = Some(rx);
-        let (td, off) = (today_days(), local_utc_offset_min());
+        let (td, off, now) = (today_days(), local_utc_offset_min(), now_unix());
         std::thread::spawn(move || {
-            let _ = tx.send(load_local_calendar(td, 62, off));
+            let load = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                load_all_calendar(td, 62, off, now, force_refresh)
+            }))
+            .unwrap_or_else(|_| CalendarLoad {
+                private_state: PrivateIcsState::Error {
+                    error: PrivateIcsError::InvalidCalendar,
+                    cached_fetched_unix: None,
+                },
+                ..Default::default()
+            });
+            let _ = tx.send((gen, load));
         });
+    }
+    fn calendar_empty_state(&self) -> (String, String) {
+        let filter = pg::spec(PageId::Calendar)
+            .filters
+            .get(self.filter_idx)
+            .copied()
+            .unwrap_or("Agenda");
+        let has_source = self.cal_files > 0 || self.cal_private_has_source;
+        calendar_empty_state_for(
+            has_source,
+            self.cal_invalid_files,
+            &self.cal_private_state,
+            filter,
+            &self.state.query,
+        )
     }
     fn calendar_month_view(&self) -> (String, Vec<panels::CalDay>, String) {
         use matcha_shell_ui::live_data::{civil_from_days, days_from_civil, weekday_of, MONTHS};
@@ -3432,20 +3651,30 @@ impl App {
                 has_event: event_days.contains(&d),
             }
         }).collect();
-        // Google stub is never a source; only valid local ICS is.
-        let source_label = if self.cal_files > 0 {
-            let invalid = if self.cal_invalid_files > 0 {
-                format!(" · {} invalid", self.cal_invalid_files)
-            } else {
-                String::new()
-            };
-            format!("Local ICS · {} file(s){invalid} · Google not connected",
-                    self.cal_files)
-        } else if self.cal_invalid_files > 0 {
-            format!("Calendar import failed · {} invalid .ics file(s)",
-                    self.cal_invalid_files)
-        } else {
-            "No calendar source · Sources tab to connect".to_string()
+        let priv_short = self.cal_private_state.short_label(now_unix());
+        let source_label = match (self.cal_files > 0, priv_short) {
+            (true, Some(ps)) => {
+                let invalid = if self.cal_invalid_files > 0 {
+                    format!(" \u{b7} {} invalid", self.cal_invalid_files)
+                } else {
+                    String::new()
+                };
+                format!("Local ICS ({}){invalid} \u{b7} {ps}", self.cal_files)
+            }
+            (true, None) => {
+                let invalid = if self.cal_invalid_files > 0 {
+                    format!(" \u{b7} {} invalid", self.cal_invalid_files)
+                } else {
+                    String::new()
+                };
+                format!("Local ICS \u{b7} {} file(s){invalid}", self.cal_files)
+            }
+            (false, Some(ps)) => ps,
+            (false, None) if self.cal_invalid_files > 0 => {
+                format!("Calendar import failed \u{b7} {} invalid .ics file(s)",
+                        self.cal_invalid_files)
+            }
+            (false, None) => "No calendar source \u{b7} Sources tab to connect".to_string(),
         };
         (format!("{} {}", MONTHS[(t.month - 1) as usize], t.year), days, source_label)
     }
@@ -3455,21 +3684,22 @@ impl App {
             .filter(|e| e.is_upcoming(td, minutes_now()))
             .take(2)
             .collect();
-        // A token file / malformed ICS never turns "no source" into
-        // "no events": only a valid ICS source can be empty.
-        let empty_label = if !upcoming.is_empty() {
-            String::new()
-        } else if self.cal_files > 0 {
-            "No events coming up".to_string()
-        } else if self.cal_invalid_files > 0 {
-            "Calendar import failed".to_string()
-        } else {
-            "No calendar source".to_string()
-        };
+        // Only a valid local ICS file or synced Private ICS cache counts
+        // as a calendar source.
+        let has_source = self.cal_files > 0 || self.cal_private_has_source;
+        let (date_label, empty_label) = calendar_widget_labels(
+            &self.cached_date,
+            !upcoming.is_empty(),
+            has_source,
+            self.cal_private_has_source,
+            self.cal_private_stale,
+            self.cal_invalid_files,
+            &self.cal_private_state,
+        );
         WidgetSnapshot {
             cpu: self.cached_cpu.map(|p| CpuWidget { percent: p }),
             calendar: Some(CalendarWidget {
-                date_label: self.cached_date.clone(),
+                date_label,
                 events: upcoming.iter().map(|e| {
                     // Short form fits the widget card without clipping.
                     let when = if e.start_days == td {
@@ -3654,11 +3884,11 @@ impl App {
                 self.hide_panel(qh);
             }
             "fn:clear-notifications" => {
-                self.capture = Some(Capture {
-                    prompt: "Clear all notifications? Enter confirms".into(),
-                    buffer: String::new(),
-                    kind: CaptureKind::Confirm("clear-notifications"),
-                });
+                self.capture = Some(Capture::plain(
+                    "Clear all notifications? Enter confirms",
+                    "",
+                    CaptureKind::Confirm("clear-notifications"),
+                ));
                 self.mark_panel_dirty();
             }
             _ => {
@@ -3715,16 +3945,16 @@ impl App {
         if self.page == PageId::Extensions && (id.starts_with("page:") || id.starts_with("tool:") || id.starts_with("fn:")) {
             let current = self.store.overlay(id)
                 .and_then(|o| o.alias.clone()).unwrap_or_default();
-            self.capture = Some(Capture {
-                prompt: format!("Alias for {}", row.title), buffer: current,
-                kind: CaptureKind::Alias(id.to_string()),
-            });
+            self.capture = Some(Capture::plain(
+                format!("Alias for {}", row.title),
+                current,
+                CaptureKind::Alias(id.to_string()),
+            ));
             self.mark_panel_dirty();
             return;
         }
-        if id == "cal:google" {
-            self.set_status(google_connect_instructions());
-            self.mark_panel_dirty();
+        if id == "cal:private" {
+            self.begin_private_ics_capture();
         } else if id == "cal:ics" {
             let dir = calendar_dir();
             let _ = std::fs::create_dir_all(&dir);
@@ -3776,10 +4006,11 @@ impl App {
         } else if let Some(qid) = id.strip_prefix("quicklink:") {
             if let Some(q) = self.store.quicklink(qid).cloned() {
                 if q.template.contains("{query}") {
-                    self.capture = Some(Capture {
-                        prompt: format!("Search {}", q.name), buffer: String::new(),
-                        kind: CaptureKind::QuicklinkArg(qid.to_string()),
-                    });
+                    self.capture = Some(Capture::plain(
+                        format!("Search {}", q.name),
+                        "",
+                        CaptureKind::QuicklinkArg(qid.to_string()),
+                    ));
                     self.mark_panel_dirty();
                 } else {
                     let _ = Command::new("xdg-open").arg(&q.template).spawn();
@@ -3827,20 +4058,20 @@ impl App {
             CaptureKind::Alias(target) => {
                 if !text.is_empty() {
                     if let Some(conflict) = self.store.alias_conflict(&target, &text) {
-                        self.capture = Some(Capture {
-                            prompt: format!("'{text}' used by {conflict} — choose another"),
-                            buffer: text,
-                            kind: CaptureKind::Alias(target),
-                        });
+                        self.capture = Some(Capture::plain(
+                            format!("'{text}' used by {conflict} — choose another"),
+                            text,
+                            CaptureKind::Alias(target),
+                        ));
                         self.mark_panel_dirty();
                         return;
                     }
                 } else if let Some((builtin, owner)) = self.store.alias_conflict_if_cleared(&target) {
-                    self.capture = Some(Capture {
-                        prompt: format!("'{builtin}' used by {owner} — choose another"),
-                        buffer: String::new(),
-                        kind: CaptureKind::Alias(target),
-                    });
+                    self.capture = Some(Capture::plain(
+                        format!("'{builtin}' used by {owner} — choose another"),
+                        "",
+                        CaptureKind::Alias(target),
+                    ));
                     self.mark_panel_dirty();
                     return;
                 }
@@ -3855,8 +4086,11 @@ impl App {
             }
             CaptureKind::CreateSnippetName => {
                 if !text.is_empty() {
-                    self.capture = Some(Capture { prompt: "Snippet text".into(),
-                        buffer: String::new(), kind: CaptureKind::CreateSnippetBody(text) });
+                    self.capture = Some(Capture::plain(
+                        "Snippet text",
+                        "",
+                        CaptureKind::CreateSnippetBody(text),
+                    ));
                 }
             }
             CaptureKind::CreateSnippetBody(name) => {
@@ -3893,9 +4127,11 @@ impl App {
             }
             CaptureKind::CreateQuicklinkName => {
                 if !text.is_empty() {
-                    self.capture = Some(Capture {
-                        prompt: "URL or path ({query} for search)".into(),
-                        buffer: String::new(), kind: CaptureKind::CreateQuicklinkTemplate(text) });
+                    self.capture = Some(Capture::plain(
+                        "URL or path ({query} for search)",
+                        "",
+                        CaptureKind::CreateQuicklinkTemplate(text),
+                    ));
                 }
             }
             CaptureKind::CreateQuicklinkTemplate(name) => {
@@ -3942,11 +4178,17 @@ impl App {
                     }
                 }
             }
+            CaptureKind::SetPrivateIcsUrl => {
+                self.apply_private_ics_outcome(private_ics_save_outcome(save_private_ics_url(&text)));
+            }
         }
         self.mark_panel_dirty();
     }
     fn run_confirmed(&mut self, id: &str, qh: &QueueHandle<Self>) {
         match id {
+            "clear-private-ics" => {
+                self.clear_private_ics();
+            }
             "clear-history" => {
                 if self.daemon(&["clipboard", "clear"]).is_some() {
                     self.refresh_clipboard();
@@ -4081,13 +4323,15 @@ impl App {
         let prev_id = row.as_ref().map(|r| r.id.clone());
         match id {
             "refresh-calendar" => {
-                self.refresh_calendar();
+                self.refresh_calendar_force(true);
                 self.set_status("Refreshing calendar…");
                 self.mark_panel_dirty();
             }
-            "connect-google" => {
-                self.set_status(google_connect_instructions());
-                self.mark_panel_dirty();
+            "set-private-ics" => {
+                self.begin_private_ics_capture();
+            }
+            "clear-private-ics" => {
+                self.prompt_clear_private_ics();
             }
             "open-ics-folder" => {
                 let dir = calendar_dir();
@@ -4254,8 +4498,11 @@ impl App {
             }
             "save-snippet" => {
                 if let Some(text) = row.as_ref().and_then(|r| r.copy_text.clone()) {
-                    self.capture = Some(Capture { prompt: "Snippet name".into(),
-                        buffer: String::new(), kind: CaptureKind::SaveSnippet(text) });
+                    self.capture = Some(Capture::plain(
+                        "Snippet name",
+                        "",
+                        CaptureKind::SaveSnippet(text),
+                    ));
                 }
                 self.mark_panel_dirty();
             }
@@ -4264,11 +4511,14 @@ impl App {
                     "clear-history" => "Clear clipboard history?",
                     _ => "Clear calculator history?",
                 };
-                self.capture = Some(Capture { prompt: label.into(), buffer: String::new(),
-                    kind: CaptureKind::Confirm(match id {
+                self.capture = Some(Capture::plain(
+                    label,
+                    "",
+                    CaptureKind::Confirm(match id {
                         "clear-history" => "clear-history",
                         _ => "clear-calc",
-                    }) });
+                    }),
+                ));
                 self.mark_panel_dirty();
             }
             "close-window" => {
@@ -4280,11 +4530,11 @@ impl App {
                     if self.resolve_wlr_handle(&gen_id).is_none() {
                         self.set_status("Window no longer available");
                     } else {
-                        self.capture = Some(Capture {
-                            prompt: format!("Close {title}?"),
-                            buffer: String::new(),
-                            kind: CaptureKind::ConfirmCloseWindow(gen_id),
-                        });
+                        self.capture = Some(Capture::plain(
+                            format!("Close {title}?"),
+                            "",
+                            CaptureKind::ConfirmCloseWindow(gen_id),
+                        ));
                     }
                 } else {
                     self.set_status("Window controls unavailable");
@@ -4293,11 +4543,9 @@ impl App {
             }
             "create" => {
                 self.capture = Some(if self.page == PageId::Quicklinks {
-                    Capture { prompt: "Quicklink name".into(), buffer: String::new(),
-                              kind: CaptureKind::CreateQuicklinkName }
+                    Capture::plain("Quicklink name", "", CaptureKind::CreateQuicklinkName)
                 } else {
-                    Capture { prompt: "Snippet name".into(), buffer: String::new(),
-                              kind: CaptureKind::CreateSnippetName }
+                    Capture::plain("Snippet name", "", CaptureKind::CreateSnippetName)
                 });
                 self.mark_panel_dirty();
             }
@@ -4305,13 +4553,19 @@ impl App {
                 if let Some(r) = &row {
                     if let Some(sid) = r.id.strip_prefix("snippet:") {
                         if let Some(sn) = self.store.snippet(sid) {
-                            self.capture = Some(Capture { prompt: "Snippet text".into(),
-                                buffer: sn.body.clone(), kind: CaptureKind::EditSnippet(sid.to_string()) });
+                            self.capture = Some(Capture::plain(
+                                "Snippet text",
+                                sn.body.clone(),
+                                CaptureKind::EditSnippet(sid.to_string()),
+                            ));
                         }
                     } else if let Some(qid) = r.id.strip_prefix("quicklink:") {
                         if let Some(q) = self.store.quicklink(qid) {
-                            self.capture = Some(Capture { prompt: "URL or path".into(),
-                                buffer: q.template.clone(), kind: CaptureKind::EditQuicklink(qid.to_string()) });
+                            self.capture = Some(Capture::plain(
+                                "URL or path",
+                                q.template.clone(),
+                                CaptureKind::EditQuicklink(qid.to_string()),
+                            ));
                         }
                     }
                 }
@@ -4370,9 +4624,11 @@ impl App {
                 if let Some(r) = &row {
                     let current = self.store.overlay(&r.id)
                         .and_then(|o| o.alias.clone()).unwrap_or_default();
-                    self.capture = Some(Capture {
-                        prompt: format!("Alias for {}", r.title), buffer: current,
-                        kind: CaptureKind::Alias(r.id.clone()) });
+                    self.capture = Some(Capture::plain(
+                        format!("Alias for {}", r.title),
+                        current,
+                        CaptureKind::Alias(r.id.clone()),
+                    ));
                 }
                 self.mark_panel_dirty();
             }
@@ -4663,7 +4919,26 @@ impl KeyboardHandler for App {
                     return;
                 }
                 Keysym::BackSpace if !is_confirm => {
-                    if let Some(cap) = &mut self.capture { cap.buffer.pop(); }
+                    if let Some(cap) = &mut self.capture {
+                        cap.buffer.pop();
+                        cap.update_mask();
+                    }
+                }
+                Keysym::v if !is_confirm && self.mods.ctrl && !self.mods.alt && !self.mods.logo => {
+                    if let Some(pasted) = read_clipboard_paste(PRIVATE_ICS_MAX_URL_LEN + 64) {
+                        if let Some(cap) = &mut self.capture {
+                            let is_secret = matches!(cap.kind, CaptureKind::SetPrivateIcsUrl);
+                            let limit = PRIVATE_ICS_MAX_URL_LEN + 64;
+                            if is_secret && cap.buffer.len().saturating_add(pasted.len()) > limit {
+                                self.set_status("URL exceeds maximum length");
+                            } else {
+                                cap.buffer.push_str(&pasted);
+                                cap.update_mask();
+                            }
+                        }
+                    } else if matches!(self.capture.as_ref().map(|c| &c.kind), Some(CaptureKind::SetPrivateIcsUrl)) {
+                        self.set_status("Clipboard paste unavailable or invalid");
+                    }
                 }
                 _ if !is_confirm => {
                     if let Some(text) = event.utf8.as_ref()
@@ -4671,7 +4946,12 @@ impl KeyboardHandler for App {
                         .filter(|t| t.chars().all(|c| !c.is_control()))
                     {
                         if let Some(cap) = &mut self.capture {
-                            cap.buffer.push_str(text);
+                            let is_secret = matches!(cap.kind, CaptureKind::SetPrivateIcsUrl);
+                            let limit = PRIVATE_ICS_MAX_URL_LEN + 64;
+                            if !is_secret || cap.buffer.len().saturating_add(text.len()) <= limit {
+                                cap.buffer.push_str(text);
+                                cap.update_mask();
+                            }
                         }
                     }
                 }
@@ -4887,8 +5167,14 @@ impl KeyboardHandler for App {
             Panel::Settings => {
                 let controls = matcha_settings_ui::registry::controls_on(self.settings_win.page);
                 match event.keysym {
-                    Keysym::Down => self.state.move_selection(1, controls.len()),
-                    Keysym::Up => self.state.move_selection(-1, controls.len()),
+                    Keysym::Down => {
+                        self.settings_win.highlight = None;
+                        self.state.move_selection(1, controls.len());
+                    }
+                    Keysym::Up => {
+                        self.settings_win.highlight = None;
+                        self.state.move_selection(-1, controls.len());
+                    }
                     Keysym::Right | Keysym::Left => {
                         let pages = matcha_settings_ui::registry::PAGES;
                         let cur = pages.iter().position(|p| p.id == self.settings_win.page)
@@ -4899,19 +5185,25 @@ impl KeyboardHandler for App {
                             (cur + pages.len() - 1) % pages.len()
                         };
                         self.settings_win.page = pages[next].id;
+                        self.settings_win.highlight = None;
                         self.state.selected = 0;
                     }
                     Keysym::Return | Keysym::KP_Enter => { self.activate_selected(qh); return; }
                     Keysym::BackSpace => {
                         self.settings_query.pop();
-                        if !self.settings_query.is_empty() {
-                            self.settings_win.search_and_land(&self.settings_query.clone());
-                        }
+                        settings_apply_search(
+                            &mut self.settings_win,
+                            &self.settings_query,
+                            &mut self.state.selected,
+                        );
                     }
                     _ => if let Some(text) = typed {
                         self.settings_query.push_str(&text);
-                        self.settings_win.search_and_land(&self.settings_query.clone());
-                        self.state.selected = 0;
+                        settings_apply_search(
+                            &mut self.settings_win,
+                            &self.settings_query,
+                            &mut self.state.selected,
+                        );
                     },
                 }
             }
@@ -5524,19 +5816,27 @@ impl App {
                 }
             }
             Panel::Settings => {
-                if lx < 248.0 && ly >= 64.0 {
-                    let idx = ((ly - 64.0) / 46.0) as usize;
-                    if let Some(page) = matcha_settings_ui::registry::PAGES.get(idx) {
-                        self.settings_win.page = page.id;
-                        self.state.selected = 0;
-                    }
-                } else if ly >= 120.0 {
-                    let idx = ((ly - 120.0) / 56.0) as usize;
-                    let controls = matcha_settings_ui::registry::controls_on(self.settings_win.page);
-                    if idx < controls.len() {
-                        self.state.selected = idx;
-                        self.activate_selected(qh);
-                        return;
+                if self.capture.is_some() {
+                    return;
+                }
+                let page_count = matcha_settings_ui::registry::PAGES.len();
+                let control_count =
+                    matcha_settings_ui::registry::controls_on(self.settings_win.page).len();
+                if let Some(hit) = panels::settings_hit_test(lx, ly, page_count, control_count) {
+                    match hit {
+                        panels::SettingsHit::Sidebar(idx) => {
+                            if let Some(page) = matcha_settings_ui::registry::PAGES.get(idx) {
+                                self.settings_win.page = page.id;
+                                self.settings_win.highlight = None;
+                                self.state.selected = 0;
+                            }
+                        }
+                        panels::SettingsHit::Control(idx) => {
+                            self.settings_win.highlight = None;
+                            self.state.selected = idx;
+                            self.activate_selected(qh);
+                            return;
+                        }
                     }
                 }
                 self.mark_panel_dirty();
@@ -5828,7 +6128,12 @@ fn main() {
         cal_events: Vec::new(),
         cal_files: 0,
         cal_invalid_files: 0,
+        cal_private_state: PrivateIcsState::NotConfigured,
+        cal_private_has_source: false,
+        cal_private_stale: false,
+        cal_private_events: 0,
         cal_loaded: Instant::now() - Duration::from_secs(3600),
+        cal_gen: 0,
         cal_rx: None,
         weather: WeatherCache::load(),
         weather_fetching: false,
@@ -6099,7 +6404,7 @@ fn proof(dir: &std::path::Path) {
                 location: "ABQ".into(), days_from_today: 3 },
         ],
         calendar_sources: vec![
-            ("Google Calendar".into(), "Not connected".into()),
+            ("Private ICS URL".into(), "Not configured".into()),
             ("Local ICS".into(), "2 file(s) in ~/.config/matcha/calendar".into()),
         ],
     };
@@ -6217,7 +6522,7 @@ fn proof(dir: &std::path::Path) {
             }).collect();
             panels::calendar_page(&rows, 0, "", 0, false, None, None,
                 &format!("{} {}", matcha_shell_ui::live_data::MONTHS[(t.month - 1) as usize], t.year),
-                &days, "Local ICS · Google not connected")
+                &days, "Local ICS · Private ICS not configured")
         } else {
             panels::launcher_page(sp.id, &rows, 0, "", 0, false, None)
         };
@@ -6613,6 +6918,167 @@ mod dock_filter_tests {
     }
 }
 
+/// Sync `settings_win.highlight` and keyboard `selected` index to the
+/// matching search hit so Enter always activates the highlighted control.
+fn settings_apply_search(win: &mut SettingsWindow, query: &str, selected: &mut usize) {
+    if query.is_empty() {
+        win.highlight = None;
+        *selected = 0;
+        return;
+    }
+    if let Some(landing) = win.search_and_land(query) {
+        let controls = matcha_settings_ui::registry::controls_on(landing.opened_page);
+        if let Some(idx) = controls.iter().position(|c| c.id == landing.focus_id) {
+            *selected = idx;
+        }
+    }
+}
+
+/// Honest empty state for the Calendar page, distinguishing search/filter
+/// empties, connected empty calendars, awaiting/error private sync, invalid
+/// local files, and truly unconfigured state.
+#[derive(Clone, Debug, PartialEq)]
+struct PrivateIcsUiOutcome {
+    purge_state: Option<PrivateIcsState>,
+    status: String,
+    refresh: Option<bool>,
+}
+
+fn private_ics_clear_outcome(res: Result<(), PrivateIcsError>) -> PrivateIcsUiOutcome {
+    match res {
+        Ok(()) => PrivateIcsUiOutcome {
+            purge_state: Some(PrivateIcsState::NotConfigured),
+            status: "Private ICS URL removed".into(),
+            refresh: Some(false),
+        },
+        Err(err) => PrivateIcsUiOutcome {
+            // Partial or full storage failure still purges private events from the UI.
+            purge_state: Some(PrivateIcsState::Error {
+                error: err,
+                cached_fetched_unix: None,
+            }),
+            status: err.redacted_label().into(),
+            refresh: None,
+        },
+    }
+}
+
+fn private_ics_save_outcome<T>(res: Result<T, PrivateIcsError>) -> PrivateIcsUiOutcome {
+    match res {
+        Ok(_) => PrivateIcsUiOutcome {
+            purge_state: Some(PrivateIcsState::ConfiguredNotSynced),
+            status: "Private ICS URL saved (0600) \u{b7} Refreshing\u{2026}".into(),
+            refresh: Some(true),
+        },
+        Err(err) => {
+            // Storage failure may have partially altered URL/cache; purge UI regardless.
+            let purge_state = matches!(
+                err,
+                PrivateIcsError::StorageFailed | PrivateIcsError::InsecurePermissions
+            )
+            .then_some(PrivateIcsState::Error {
+                error: err,
+                cached_fetched_unix: None,
+            });
+            PrivateIcsUiOutcome {
+                purge_state,
+                status: err.redacted_label().into(),
+                refresh: None,
+            }
+        }
+    }
+}
+
+fn calendar_empty_state_for(
+    has_source: bool,
+    invalid_files: usize,
+    private_state: &PrivateIcsState,
+    filter: &str,
+    query: &str,
+) -> (String, String) {
+    let sp = pg::spec(PageId::Calendar);
+    if !query.trim().is_empty() {
+        return if filter == "Sources" {
+            ("No matching sources".into(), "Try a different search query".into())
+        } else {
+            ("No matching events".into(), "Try a different search query".into())
+        };
+    }
+    if filter == "Sources" {
+        return ("No matching sources".into(), "Check calendar source settings".into());
+    }
+    if has_source {
+        return match filter {
+            "Today" => (
+                "Nothing scheduled today".into(),
+                "Switch to Agenda or Week to see more events".into(),
+            ),
+            "Week" => (
+                "No events this week".into(),
+                "Switch to Agenda to see later events".into(),
+            ),
+            _ => (
+                "No upcoming events".into(),
+                "Your connected calendars have no upcoming events".into(),
+            ),
+        };
+    }
+    match private_state {
+        PrivateIcsState::Error { error, cached_fetched_unix: None } => (
+            "Private ICS unavailable".into(),
+            error.redacted_label().into(),
+        ),
+        PrivateIcsState::ConfiguredNotSynced => (
+            "Private ICS awaiting refresh".into(),
+            "Run Refresh or wait for the next sync".into(),
+        ),
+        _ if invalid_files > 0 => (
+            "Calendar import failed".into(),
+            "Check your local .ics files".into(),
+        ),
+        _ => (sp.empty_title.into(), sp.empty_subtitle.into()),
+    }
+}
+
+/// Honest root calendar widget labels: warns when displaying stale events
+/// and distinguishes awaiting/error private sync from unconfigured state.
+fn calendar_widget_labels(
+    cached_date: &str,
+    has_upcoming: bool,
+    has_source: bool,
+    private_has_source: bool,
+    private_stale: bool,
+    invalid_files: usize,
+    private_state: &PrivateIcsState,
+) -> (String, String) {
+    let date_label = if has_upcoming && private_has_source && private_stale {
+        format!("{cached_date} \u{b7} stale")
+    } else {
+        cached_date.to_string()
+    };
+    let empty_label = if has_upcoming {
+        String::new()
+    } else if has_source {
+        if private_has_source && private_stale {
+            "No events coming up \u{b7} stale".to_string()
+        } else {
+            "No events coming up".to_string()
+        }
+    } else {
+        match private_state {
+            PrivateIcsState::ConfiguredNotSynced => {
+                "Private ICS \u{b7} awaiting refresh".to_string()
+            }
+            PrivateIcsState::Error { error, cached_fetched_unix: None } => {
+                format!("Private ICS \u{b7} {}", error.redacted_label())
+            }
+            _ if invalid_files > 0 => "Calendar import failed".to_string(),
+            _ => "No calendar source".to_string(),
+        }
+    };
+    (date_label, empty_label)
+}
+
 #[cfg(test)]
 mod interaction_regression_tests {
     use super::*;
@@ -6855,7 +7321,7 @@ mod interaction_regression_tests {
             "maximize", "minimize", "fullscreen", "close-window",
             "favorite", "unfavorite", "app-grid", "settings", "swap", "copy-path",
             "copy-notification", "dismiss-notification", "clear-notifications",
-            "refresh-calendar", "connect-google", "open-ics-folder", "clear-usage",
+            "refresh-calendar", "set-private-ics", "clear-private-ics", "open-ics-folder", "clear-usage",
             "toggle-usage",
         ];
         let mut store = PageStore::default();
@@ -7116,5 +7582,189 @@ mod interaction_regression_tests {
         );
         assert_eq!(sel_after_close, 0);
         assert_eq!(after_close_ids[sel_after_close], "2");
+    }
+
+    #[test]
+    fn private_ics_ui_masking_and_settings_redaction() {
+        let secret = "https://calendar.example.org/private/ULTRA_SECRET_999/basic.ics";
+        let masked = mask_secret_input(secret);
+        assert!(!masked.contains("calendar") && !masked.contains("ULTRA_SECRET_999"));
+        assert!(masked.chars().all(|c| c == '\u{2022}'));
+        assert!(masked.chars().count() <= 16);
+
+        let mut cap = Capture::plain("Paste Private ICS URL", secret, CaptureKind::SetPrivateIcsUrl);
+        cap.update_mask();
+        assert_eq!(cap.masked, masked);
+
+        // Settings panel renders redacted status subtitle and masked prompt, never URL.
+        let win = SettingsWindow { page: "launcher", ..Default::default() };
+        let surf = panels::settings_with_state(
+            &win, 5, "", false,
+            Some("Connected (redacted) \u{b7} Stale \u{b7} 2h old"),
+            Some(HeaderPrompt::Edit(&cap.prompt, &cap.masked)),
+            Some("Private ICS URL saved (0600)"),
+        );
+        let texts: String = surf.texts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(texts.contains("Private ICS URL"), "control title rendered");
+        assert!(texts.contains("Connected (redacted)"), "redacted status rendered");
+        assert!(!texts.contains("ULTRA_SECRET_999"), "secret never rendered");
+        assert!(!texts.contains("calendar.example.org"), "host never rendered");
+    }
+
+    #[test]
+    fn private_ics_events_appear_in_calendar_page_and_root_search() {
+        let store = PageStore::default();
+        let data = PageData {
+            calendar: vec![pg::CalendarEntry {
+                id: "priv1".into(),
+                title: "Private Board Review".into(),
+                when_label: "Today 3:00 PM".into(),
+                source: "Private ICS".into(),
+                location: "Remote".into(),
+                days_from_today: 0,
+            }],
+            calendar_sources: vec![
+                ("Private ICS URL".into(), "Connected (redacted) \u{b7} Updated 2m ago".into()),
+                ("Local ICS".into(), "No .ics files".into()),
+            ],
+            ..Default::default()
+        };
+        let agenda = pg::rows_for(PageId::Calendar, "", "Agenda", &store, &data, tday());
+        assert_eq!(agenda.len(), 1);
+        assert_eq!(agenda[0].id, "event:priv1");
+        let sources = pg::rows_for(PageId::Calendar, "", "Sources", &store, &data, tday());
+        assert_eq!(sources[0].id, "cal:private");
+        assert!(sources[0].subtitle.contains("redacted"));
+        let (_, root) = build_root_entries(&[], &store, &data, &HashMap::new(), "board", tday(),
+                                           &UsageStore::default(), now_unix());
+        assert!(root.iter().any(|e| e.row.title == "Private Board Review"));
+    }
+
+    #[test]
+    fn capture_debug_redacts_private_ics_url() {
+        let secret = "https://secret.example.org/ical/DO_NOT_LOG_TOKEN/basic.ics";
+        let mut cap = Capture::plain("Paste Private ICS URL", secret, CaptureKind::SetPrivateIcsUrl);
+        cap.update_mask();
+        let dbg = format!("{cap:?}");
+        assert!(dbg.contains("[redacted]"), "debug must mark buffer redacted: {dbg}");
+        assert!(!dbg.contains("DO_NOT_LOG_TOKEN"), "secret leaked in Debug: {dbg}");
+        assert!(!dbg.contains("secret.example.org"), "host leaked in Debug: {dbg}");
+        // Non-secret captures still debug normally.
+        let alias = Capture::plain("Alias", "myalias", CaptureKind::Alias("x".into()));
+        assert!(format!("{alias:?}").contains("myalias"));
+    }
+
+    #[test]
+    fn settings_hit_test_matches_render_and_search_syncs_selected() {
+        let page_count = matcha_settings_ui::registry::PAGES.len();
+        let launcher_controls = matcha_settings_ui::registry::controls_on("launcher");
+        let set_idx = launcher_controls.iter().position(|c| c.id == "launcher.calendar_private_url").unwrap();
+        let clear_idx = launcher_controls.iter().position(|c| c.id == "launcher.calendar_private_url_clear").unwrap();
+        // Clicking the top of the Private ICS URL row must hit set_idx, never clear_idx.
+        let set_top_y = panels::SETTINGS_CONTROLS_TOP + set_idx as f32 * panels::SETTINGS_CONTROLS_STEP;
+        let hit = panels::settings_hit_test(panels::SETTINGS_CX + 10.0, set_top_y + 1.0, page_count, launcher_controls.len());
+        assert_eq!(hit, Some(panels::SettingsHit::Control(set_idx)));
+        assert_ne!(hit, Some(panels::SettingsHit::Control(clear_idx)));
+        // Clicking above controls (header/search area) hits nothing.
+        assert_eq!(panels::settings_hit_test(panels::SETTINGS_CX + 10.0, 150.0, page_count, launcher_controls.len()), None);
+        // Sidebar hit starts at SETTINGS_SIDEBAR_TOP (156), not 64.
+        assert_eq!(panels::settings_hit_test(40.0, 100.0, page_count, launcher_controls.len()), None);
+        assert_eq!(
+            panels::settings_hit_test(40.0, panels::SETTINGS_SIDEBAR_TOP + 5.0, page_count, launcher_controls.len()),
+            Some(panels::SettingsHit::Sidebar(0)),
+        );
+        // Search lands and syncs `selected` to the exact highlighted control index.
+        let mut win = SettingsWindow::default();
+        let mut selected = 0usize;
+        settings_apply_search(&mut win, "Private ICS URL", &mut selected);
+        assert_eq!(win.page, "launcher");
+        assert_eq!(win.highlight, Some("launcher.calendar_private_url"));
+        assert_eq!(selected, set_idx);
+        assert_eq!(launcher_controls[selected].id, "launcher.calendar_private_url");
+    }
+
+    #[test]
+    fn calendar_empty_state_and_widget_labels_are_honest() {
+        // Connected with no events today -> not "No calendar source".
+        let (t, sub) = calendar_empty_state_for(
+            true, 0, &PrivateIcsState::Synced { fetched_unix: 100, stale: false }, "Today", "",
+        );
+        assert_eq!(t, "Nothing scheduled today");
+        assert!(!sub.contains("No calendar source"));
+        // Connected with empty search -> "No matching events".
+        let (t, _) = calendar_empty_state_for(
+            true, 0, &PrivateIcsState::Synced { fetched_unix: 100, stale: false }, "Agenda", "zzz",
+        );
+        assert_eq!(t, "No matching events");
+        // Failed initial sync -> shows redacted error, not "No calendar source".
+        let err_state = PrivateIcsState::Error { error: PrivateIcsError::Timeout, cached_fetched_unix: None };
+        let (t, sub) = calendar_empty_state_for(false, 0, &err_state, "Agenda", "");
+        assert_eq!(t, "Private ICS unavailable");
+        assert!(sub.contains("timed out"));
+        // Widget: stale events include stale indicator in date_label.
+        let (dl, el) = calendar_widget_labels("24 Dec", true, true, true, true, 0, &PrivateIcsState::Synced { fetched_unix: 100, stale: true });
+        assert!(dl.contains("stale"), "{dl}");
+        assert!(el.is_empty());
+        // Widget: failed initial sync does not say "No calendar source".
+        let (_, el) = calendar_widget_labels("24 Dec", false, false, false, false, 0, &err_state);
+        assert!(el.contains("Private ICS") && el.contains("timed out"), "{el}");
+        assert!(!el.contains("No calendar source"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_paste_wait_is_bounded_by_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("matcha-paste-deadline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("wl-paste");
+        // Closes stdout immediately, then sleeps 30s before exiting.
+        std::fs::write(&fake, "#!/bin/sh\nexec 1>&-\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t0 = Instant::now();
+        assert_eq!(read_clipboard_paste_from(fake.to_str().unwrap(), 2048, Duration::from_millis(200)), None);
+        assert!(t0.elapsed() < Duration::from_secs(5), "paste wait hung: {:?}", t0.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_ics_partial_storage_failure_purges_ui_regardless() {
+        let clear_ok = private_ics_clear_outcome(Ok(()));
+        assert_eq!(clear_ok.purge_state, Some(PrivateIcsState::NotConfigured));
+        assert_eq!(clear_ok.refresh, Some(false));
+
+        let clear_err = private_ics_clear_outcome(Err(PrivateIcsError::StorageFailed));
+        assert_eq!(
+            clear_err.purge_state,
+            Some(PrivateIcsState::Error {
+                error: PrivateIcsError::StorageFailed,
+                cached_fetched_unix: None,
+            })
+        );
+        assert_eq!(clear_err.refresh, None);
+        assert_eq!(clear_err.status, PrivateIcsError::StorageFailed.redacted_label());
+
+        let save_ok = private_ics_save_outcome(Ok(()));
+        assert_eq!(save_ok.purge_state, Some(PrivateIcsState::ConfiguredNotSynced));
+        assert_eq!(save_ok.refresh, Some(true));
+
+        for err in [PrivateIcsError::StorageFailed, PrivateIcsError::InsecurePermissions] {
+            let out = private_ics_save_outcome::<()>(Err(err));
+            assert_eq!(
+                out.purge_state,
+                Some(PrivateIcsState::Error {
+                    error: err,
+                    cached_fetched_unix: None,
+                }),
+                "storage error {err:?} must purge UI"
+            );
+            assert_eq!(out.refresh, None);
+        }
+
+        // Validation error does not touch storage and must not purge existing UI state.
+        let save_bad = private_ics_save_outcome::<()>(Err(PrivateIcsError::InsecureScheme));
+        assert_eq!(save_bad.purge_state, None);
+        assert_eq!(save_bad.refresh, None);
     }
 }

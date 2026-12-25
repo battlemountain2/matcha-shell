@@ -78,8 +78,8 @@ pub const PAGES: &[PageSpec] = &[
         detail: DetailKind::Metadata, root_cap: 3 },
     PageSpec { id: PageId::Calendar, title: "Calendar", placeholder: "Search events",
         primary_action: "Copy Event", filters: &["Agenda", "Today", "Week", "Sources"],
-        actions: &["Copy Event", "Refresh", "Connect Google Calendar", "Open ICS Folder"],
-        empty_title: "No calendar source", empty_subtitle: "Add .ics files or connect Google Calendar",
+        actions: &["Copy Event", "Refresh", "Set Private ICS URL", "Clear Private ICS URL", "Open ICS Folder"],
+        empty_title: "No calendar source", empty_subtitle: "Add .ics files or set a Private ICS URL in Settings",
         detail: DetailKind::Preview, root_cap: 3 },
     PageSpec { id: PageId::Extensions, title: "Extensions", placeholder: "Search commands",
         primary_action: "Set Alias", filters: &["All", "Enabled", "Disabled"],
@@ -320,7 +320,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: "page:snippets", title: "Snippets", subtitle: "Text you type often", alias: "snip", keywords: "text expansion signature", icon: "launcher-snippet.svg", opens: Some(PageId::Snippets), group: "Pages" },
     Command { id: "page:quicklinks", title: "Quicklinks", subtitle: "Saved links and searches", alias: "links", keywords: "url bookmark search", icon: "launcher-quicklink.svg", opens: Some(PageId::Quicklinks), group: "Pages" },
     Command { id: "page:windows", title: "Switch Windows", subtitle: "Focus an open window", alias: "win", keywords: "window switch focus", icon: "launcher-window.svg", opens: Some(PageId::Windows), group: "Pages" },
-    Command { id: "page:calendar", title: "Calendar", subtitle: "Agenda, month, Google sign-in", alias: "cal", keywords: "events schedule agenda google ics month", icon: "launcher-calendar.svg", opens: Some(PageId::Calendar), group: "Pages" },
+    Command { id: "page:calendar", title: "Calendar", subtitle: "Agenda, month, private ICS URL", alias: "cal", keywords: "events schedule agenda ics webcal calendar month private", icon: "launcher-calendar.svg", opens: Some(PageId::Calendar), group: "Pages" },
     Command { id: "page:extensions", title: "Extensions", subtitle: "Aliases and enabled commands", alias: "ext", keywords: "configure alias disable", icon: "launcher-command.svg", opens: Some(PageId::Extensions), group: "Pages" },
     Command { id: "page:tools", title: "Tools", subtitle: "Built-in tools", alias: "tools", keywords: "utilities", icon: "launcher-grid.svg", opens: Some(PageId::Tools), group: "Pages" },
     Command { id: "page:functions", title: "Functions", subtitle: "Shell functions", alias: "fn", keywords: "actions system", icon: "launcher-command.svg", opens: Some(PageId::Functions), group: "Pages" },
@@ -786,7 +786,7 @@ pub struct WindowEntry {
     pub minimized: bool, pub activated: bool, pub fullscreen: bool,
 }
 /// One upcoming calendar event for the Calendar page / root search.
-/// Shell owns ICS parsing + Google sync; this is display truth only.
+/// Shell owns ICS parsing + private ICS URL sync; this is display truth only.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalendarEntry {
     pub id: String,
@@ -804,7 +804,7 @@ pub struct PageData {
     pub clipboard: Vec<ClipEntry>,
     pub windows: Vec<WindowEntry>,
     pub calendar: Vec<CalendarEntry>,
-    /// (source label, honest status) e.g. ("Google Calendar", "Not connected").
+    /// (source label, honest redacted status) e.g. ("Private ICS URL", "Not configured").
     pub calendar_sources: Vec<(String, String)>,
 }
 
@@ -1103,12 +1103,12 @@ pub fn rows_for(page: PageId, query: &str, filter: &str,
                 let mut sources = data.calendar_sources.clone();
                 if sources.is_empty() {
                     sources = vec![
-                        ("Google Calendar".into(), "Not connected".into()),
+                        ("Private ICS URL".into(), "Not configured".into()),
                         ("Local ICS".into(), "No .ics files found".into()),
                     ];
                 }
                 for (name, status) in sources {
-                    let id = if name.starts_with("Google") { "cal:google" } else { "cal:ics" };
+                    let id = if name.starts_with("Private ICS") { "cal:private" } else { "cal:ics" };
                     let Some(sc) = score(query, &name, &status) else { continue };
                     let mut row = PageRow::new(id.into(), name.clone(), status.clone(),
                         "Source", "launcher-calendar.svg");
@@ -1297,18 +1297,29 @@ pub fn page_actions_with_usage(
             }
         }
         PageId::Calendar => {
+            let row_id = row.map(|r| r.id.as_str());
+            let is_private_row = row_id == Some("cal:private");
+            let is_local_row = row_id == Some("cal:ics");
             if let Some(r) = row {
                 if r.id.starts_with("event:") {
                     out.push(Action::simple("primary", "Copy Event", Some("Enter")));
-                } else if r.id == "cal:google" {
-                    out.push(Action::simple("primary", "Connect Google Calendar", Some("Enter")));
+                } else if r.id == "cal:private" {
+                    out.push(Action::simple("primary", "Set Private ICS URL", Some("Enter")));
+                    out.push(Action::simple("clear-private-ics", "Clear Private ICS URL", None)
+                        .safety(Safety::Confirm));
                 } else if r.id == "cal:ics" {
                     out.push(Action::simple("primary", "Open ICS Folder", Some("Enter")));
                 }
             }
             out.push(Action::simple("refresh-calendar", "Refresh", None).sep());
-            out.push(Action::simple("connect-google", "Connect Google Calendar", None));
-            out.push(Action::simple("open-ics-folder", "Open ICS Folder", None));
+            if !is_private_row {
+                out.push(Action::simple("set-private-ics", "Set Private ICS URL", None));
+                out.push(Action::simple("clear-private-ics", "Clear Private ICS URL", None)
+                    .safety(Safety::Confirm));
+            }
+            if !is_local_row {
+                out.push(Action::simple("open-ics-folder", "Open ICS Folder", None));
+            }
         }
         PageId::Extensions | PageId::Tools | PageId::Functions => {
             if let Some(r) = row {
@@ -1742,17 +1753,29 @@ mod page_model_tests {
         let store = PageStore::default();
         let today = crate::rows::Today { year: 2026, month: 12, day: 24 };
         let mut data = PageData::default();
-        // No source: Agenda empty, Sources honest not-connected.
+        // No source: Agenda empty, Sources honest not-configured.
         assert!(rows_for(PageId::Calendar, "", "Agenda", &store, &data, today).is_empty());
         let src = rows_for(PageId::Calendar, "", "Sources", &store, &data, today);
         assert_eq!(src.len(), 2);
-        assert!(src[0].subtitle.contains("Not connected"));
+        assert_eq!(src[0].id, "cal:private");
+        assert!(src[0].subtitle.contains("Not configured"));
+        // Actions on cal:private and cal:ics must never duplicate Set/Clear/Open,
+        // and Clear Private ICS URL must require confirmation.
+        let priv_acts = page_actions_with_usage(PageId::Calendar, Some(&src[0]), &store, true);
+        let priv_labels: Vec<&str> = priv_acts.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(priv_labels.iter().filter(|l| **l == "Set Private ICS URL").count(), 1, "{priv_labels:?}");
+        assert_eq!(priv_labels.iter().filter(|l| **l == "Clear Private ICS URL").count(), 1, "{priv_labels:?}");
+        let clear_act = priv_acts.iter().find(|a| a.id == "clear-private-ics").unwrap();
+        assert_eq!(clear_act.safety, crate::modk::Safety::Confirm);
+        let ics_acts = page_actions_with_usage(PageId::Calendar, Some(&src[1]), &store, true);
+        let ics_labels: Vec<&str> = ics_acts.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(ics_labels.iter().filter(|l| **l == "Open ICS Folder").count(), 1, "{ics_labels:?}");
         data.calendar = vec![
             CalendarEntry { id: "a".into(), title: "Dentist".into(),
                 when_label: "Today 2:00 PM".into(), source: "Local ICS".into(),
                 location: String::new(), days_from_today: 0 },
             CalendarEntry { id: "b".into(), title: "Flight".into(),
-                when_label: "Sun Dec 27".into(), source: "Google Calendar".into(),
+                when_label: "Sun Dec 27".into(), source: "Private ICS".into(),
                 location: "ABQ".into(), days_from_today: 3 },
         ];
         assert_eq!(rows_for(PageId::Calendar, "", "Agenda", &store, &data, today).len(), 2);

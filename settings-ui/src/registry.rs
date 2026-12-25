@@ -1,4 +1,4 @@
-//! Control registry for the Settings window: 28 controls on 4 pages.
+//! Control registry for the Settings window: 37 controls on 4 pages.
 //!
 //! IDs, titles, and keywords intentionally match `settings/src/registry.rs`
 //! (the config core) so search landings and saved state mean the same thing
@@ -176,6 +176,14 @@ pub const CONTROLS: &[Control] = &[
     c("launcher.widgets", "launcher", "Layout", "Show widgets",
       "CPU, calendar, weather, and media cards on the root screen",
       &["widgets", "cpu", "weather", "calendar", "media"], Kind::Toggle),
+    c("launcher.calendar_private_url", "launcher", "Calendar", "Private ICS URL",
+      "Paste a secret https:// or webcal:// calendar URL (stored 0600, redacted)",
+      &["calendar", "ics", "ical", "webcal", "url", "private", "feed", "subscribe", "paste"],
+      Kind::Action),
+    c("launcher.calendar_private_url_clear", "launcher", "Calendar", "Remove Private ICS URL",
+      "Delete the stored private calendar URL and its local cache",
+      &["calendar", "ics", "remove", "clear", "disconnect", "delete"],
+      Kind::Action),
     c("launcher.include_files", "launcher", "Customize Search", "Include Files in Root Search",
       "Files appear beside apps and commands",
       &["files", "search", "root"], Kind::Toggle),
@@ -269,10 +277,10 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn exactly_35_controls_unique_ids() {
-        assert_eq!(CONTROLS.len(), 35);
+    fn exactly_37_controls_unique_ids() {
+        assert_eq!(CONTROLS.len(), 37);
         let ids: HashSet<_> = CONTROLS.iter().map(|c| c.id).collect();
-        assert_eq!(ids.len(), 35);
+        assert_eq!(ids.len(), 37);
     }
 
     #[test]

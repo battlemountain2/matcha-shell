@@ -301,11 +301,83 @@ pub fn notifications_with_prompt(
     s
 }
 
+/// Shared Settings window geometry so rendering and pointer hit-testing
+/// never drift.
+pub const SETTINGS_W: f32 = 1060.0;
+pub const SETTINGS_H: f32 = 700.0;
+pub const SETTINGS_SIDEBAR_W: f32 = 248.0;
+pub const SETTINGS_SIDEBAR_X: f32 = 12.0;
+pub const SETTINGS_SIDEBAR_TOP: f32 = 156.0;
+pub const SETTINGS_SIDEBAR_STEP: f32 = 46.0;
+pub const SETTINGS_SIDEBAR_ROW_H: f32 = 40.0;
+pub const SETTINGS_CX: f32 = SETTINGS_SIDEBAR_W + 36.0;
+pub const SETTINGS_CW: f32 = SETTINGS_W - SETTINGS_CX - 36.0;
+pub const SETTINGS_CONTROLS_TOP: f32 = 206.0;
+pub const SETTINGS_CONTROLS_STEP: f32 = 56.0;
+pub const SETTINGS_CONTROLS_ROW_H: f32 = 54.0;
+pub const SETTINGS_CONTROLS_BOTTOM: f32 = SETTINGS_H - 28.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsHit {
+    Sidebar(usize),
+    Control(usize),
+}
+
+/// Hit-test a pointer click in Settings logical coordinates against the
+/// exact same row geometry used by `settings_with_state`.
+pub fn settings_hit_test(
+    lx: f32,
+    ly: f32,
+    page_count: usize,
+    control_count: usize,
+) -> Option<SettingsHit> {
+    if lx >= SETTINGS_SIDEBAR_X
+        && lx < SETTINGS_SIDEBAR_W - SETTINGS_SIDEBAR_X
+        && ly >= SETTINGS_SIDEBAR_TOP
+    {
+        let rel = ly - SETTINGS_SIDEBAR_TOP;
+        let idx = (rel / SETTINGS_SIDEBAR_STEP) as usize;
+        let in_row = rel - idx as f32 * SETTINGS_SIDEBAR_STEP;
+        if idx < page_count && in_row < SETTINGS_SIDEBAR_ROW_H {
+            return Some(SettingsHit::Sidebar(idx));
+        }
+    }
+    if lx >= SETTINGS_CX - 12.0
+        && lx < SETTINGS_CX + SETTINGS_CW + 12.0
+        && ly >= SETTINGS_CONTROLS_TOP
+        && ly < SETTINGS_CONTROLS_BOTTOM
+    {
+        let rel = ly - SETTINGS_CONTROLS_TOP;
+        let idx = (rel / SETTINGS_CONTROLS_STEP) as usize;
+        let in_row = rel - idx as f32 * SETTINGS_CONTROLS_STEP;
+        let row_y = SETTINGS_CONTROLS_TOP + idx as f32 * SETTINGS_CONTROLS_STEP;
+        if idx < control_count
+            && in_row < SETTINGS_CONTROLS_ROW_H
+            && row_y + SETTINGS_CONTROLS_ROW_H <= SETTINGS_CONTROLS_BOTTOM
+        {
+            return Some(SettingsHit::Control(idx));
+        }
+    }
+    None
+}
+
 /// Settings 1060x700: frosted sidebar (0.62 dark) + solid content.
 pub fn settings(win: &SettingsWindow, selected: usize, query: &str, solid: bool) -> Surface {
-    let (w, h) = (1060.0, 700.0);
+    settings_with_state(win, selected, query, solid, None, None, None)
+}
+
+pub fn settings_with_state(
+    win: &SettingsWindow,
+    selected: usize,
+    query: &str,
+    solid: bool,
+    private_ics_status: Option<&str>,
+    prompt: Option<HeaderPrompt<'_>>,
+    status: Option<&str>,
+) -> Surface {
+    let (w, h) = (SETTINGS_W, SETTINGS_H);
     let mut s = panel_surface(w, h, solid, 16.0);
-    let sidebar_w = 248.0;
+    let sidebar_w = SETTINGS_SIDEBAR_W;
     // Sidebar frost over the panel glass: opacity from the model.
     let mut side = glass_color(solid);
     side.3 = win.sidebar_opacity();
@@ -320,9 +392,9 @@ pub fn settings(win: &SettingsWindow, selected: usize, query: &str, solid: bool)
     s.texts.push(TextItem::new(20.0, 106.0, 40.0, "B", 16.0, Color::hex(0x1c2018, 1.0)).weight(600).center());
     s.texts.push(TextItem::new(72.0, 98.0, 160.0, "Brayan", 14.5, primary()).weight(600));
     s.texts.push(TextItem::new(72.0, 118.0, 160.0, "Matcha Shell", 12.0, secondary()));
-    let mut y = 156.0;
+    let mut y = SETTINGS_SIDEBAR_TOP;
     for page in registry::PAGES {
-        let row = Rect::new(12.0, y, sidebar_w - 24.0, 40.0);
+        let row = Rect::new(SETTINGS_SIDEBAR_X, y, sidebar_w - SETTINGS_SIDEBAR_X * 2.0, SETTINGS_SIDEBAR_ROW_H);
         if page.id == win.page {
             s.quads.push(Quad::new(row, 10.0, Color::hex(0xffffff, 0.10), QuadKind::Selection));
         }
@@ -337,35 +409,51 @@ pub fn settings(win: &SettingsWindow, selected: usize, query: &str, solid: bool)
             .headroom(1.4));
         s.texts.push(TextItem::new(row.x + 48.0, row.y + 11.0, 160.0, page.title, 14.0,
                                    primary()).weight(500));
-        y += 46.0;
+        y += SETTINGS_SIDEBAR_STEP;
     }
-    let cx = sidebar_w + 36.0;
-    let cw = w - cx - 36.0;
+    let cx = SETTINGS_CX;
+    let cw = SETTINGS_CW;
     let page_title = registry::page(win.page).map(|p| p.title).unwrap_or("Settings");
     s.quads.push(Quad::new(Rect::new(cx - 12.0, 20.0, cw + 24.0, 118.0), 18.0, Color::hex(0xffffff, 0.045), QuadKind::Solid));
     s.icons.push(IconItem::new(Rect::new(cx + cw / 2.0 - 24.0, 32.0, 48.0, 48.0), owned_icon(match win.page { "appearance" => "settings-appearance.svg", "wallpaper" => "settings-displays.svg", "launcher" => "launcher.svg", _ => "settings.svg" })).headroom(2.0));
     s.texts.push(TextItem::new(cx, 86.0, cw, page_title, 22.0, primary()).weight(600).center());
     s.texts.push(TextItem::new(cx, 112.0, cw, "Matcha Shell settings, searchable and grouped", 12.5, secondary()).center());
-    // Search field: typing lands on the exact control (model::search).
+    // Search field: typing lands on the exact control (model::search);
+    // modal capture (e.g. masked Private ICS URL entry) borrows this box.
     s.quads.push(Quad::new(Rect::new(cx, 150.0, cw, 40.0), 12.0,
                            Color::hex(0xffffff, 0.06), QuadKind::Solid));
-    if query.is_empty() {
-        s.texts.push(TextItem::new(cx + 16.0, 161.0, cw - 32.0, "Search settings", 14.0,
-                                   secondary().with_alpha(0.85)));
-    } else {
-        s.texts.push(TextItem::new(cx + 16.0, 161.0, cw - 32.0, query, 14.0, primary()));
+    match prompt {
+        Some(HeaderPrompt::Edit(label_prompt, buffer)) => {
+            let label = format!("{label_prompt}: {buffer}");
+            s.texts.push(TextItem::new(cx + 16.0, 161.0, cw - 32.0, &label, 14.0, primary()));
+        }
+        Some(HeaderPrompt::Confirm(msg)) => {
+            s.texts.push(TextItem::new(cx + 16.0, 161.0, cw - 32.0, msg, 14.0, primary()));
+        }
+        None if query.is_empty() => {
+            s.texts.push(TextItem::new(cx + 16.0, 161.0, cw - 32.0, "Search settings", 14.0,
+                                       secondary().with_alpha(0.85)));
+        }
+        None => {
+            s.texts.push(TextItem::new(cx + 16.0, 161.0, cw - 32.0, query, 14.0, primary()));
+        }
     }
     let controls = registry::controls_on(win.page);
-    let mut y = 206.0;
+    let mut y = SETTINGS_CONTROLS_TOP;
     for (i, c) in controls.iter().enumerate() {
-        if y + 54.0 > h - 24.0 { break; }
-        let row = Rect::new(cx - 12.0, y, cw + 24.0, 54.0);
+        if y + SETTINGS_CONTROLS_ROW_H > SETTINGS_CONTROLS_BOTTOM { break; }
+        let row = Rect::new(cx - 12.0, y, cw + 24.0, SETTINGS_CONTROLS_ROW_H);
         if i == selected || win.highlight == Some(c.id) {
             s.quads.push(Quad::new(row, 12.0, Color::hex(0xffffff, 0.09), QuadKind::Selection));
         }
         s.texts.push(TextItem::new(cx, y + 7.0, cw - 90.0, c.title, 14.5, primary())
             .weight(500));
-        s.texts.push(TextItem::new(cx, y + 28.0, cw - 90.0, &trunc(c.subtitle, 72),
+        let subtitle = if c.id == "launcher.calendar_private_url" {
+            private_ics_status.unwrap_or(c.subtitle)
+        } else {
+            c.subtitle
+        };
+        s.texts.push(TextItem::new(cx, y + 28.0, cw - 90.0, &trunc(subtitle, 72),
                                    12.0, secondary()));
         if c.kind == Kind::Toggle {
             let on = c.id == "appearance.solid_background" && win.solid_background;
@@ -377,7 +465,10 @@ pub fn settings(win: &SettingsWindow, selected: usize, query: &str, solid: bool)
             s.quads.push(Quad::new(Rect::new(knob_x, pill.y + 3.0, 22.0, 22.0), 11.0,
                                    Color::hex(0xf2f0e8, 1.0), QuadKind::Solid));
         }
-        y += 56.0;
+        y += SETTINGS_CONTROLS_STEP;
+    }
+    if let Some(msg) = status.filter(|m| !m.is_empty()) {
+        s.texts.push(TextItem::new(cx, h - 24.0, cw, &trunc(msg, 88), 11.5, secondary()));
     }
     s
 }
@@ -1250,6 +1341,27 @@ pub fn calendar_page(
     source_label: &str,
 ) -> Surface {
     let sp = spec(PageId::Calendar);
+    calendar_page_with_empty(
+        rows, selected, query, filter_idx, solid, prompt, status,
+        month_label, days, source_label, (sp.empty_title, sp.empty_subtitle),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn calendar_page_with_empty(
+    rows: &[PageRow],
+    selected: usize,
+    query: &str,
+    filter_idx: usize,
+    solid: bool,
+    prompt: Option<HeaderPrompt<'_>>,
+    status: Option<&str>,
+    month_label: &str,
+    days: &[CalDay],
+    source_label: &str,
+    empty: (&str, &str),
+) -> Surface {
+    let sp = spec(PageId::Calendar);
     let panel = Rect::new(0.0, 0.0, PAGE_W, PAGE_H);
     let mut s = Surface { logical_size: (PAGE_W, PAGE_H), exclusive_zone: -1,
         input_regions: vec![panel], ..Default::default() };
@@ -1327,9 +1439,9 @@ pub fn calendar_page(
     // Agenda rows.
     if rows.is_empty() {
         let cy = PAGE_LIST_TOP + 120.0;
-        s.texts.push(TextItem::new(CAL_AGENDA_X, cy, CAL_AGENDA_W, sp.empty_title, 15.0,
+        s.texts.push(TextItem::new(CAL_AGENDA_X, cy, CAL_AGENDA_W, empty.0, 15.0,
                                    primary()).weight(600).center());
-        s.texts.push(TextItem::new(CAL_AGENDA_X, cy + 26.0, CAL_AGENDA_W, sp.empty_subtitle, 13.0,
+        s.texts.push(TextItem::new(CAL_AGENDA_X, cy + 26.0, CAL_AGENDA_W, empty.1, 13.0,
                                    secondary()).center());
     } else {
         let visible = 7usize;
