@@ -3,7 +3,7 @@
 //! Pure renderer-side view model: no `matcha-tray` dependency. `shell-ui`
 //! adapts `MenuNode` trees and app/window fallback menus into `MenuView`.
 //!
-//! Glass recipe: locked panel glass (`matcha_theme::GLASS_OPACITY` = 0.76;
+//! Glass recipe: locked panel glass (`matcha_theme::GLASS_OPACITY` = 0.62;
 //! `solid = true` renders opaque 1.0 with no blur region).
 //!
 //! Outer margin contract:
@@ -105,7 +105,7 @@ pub const MENU_TITLE_SIZE: f32 = 13.0;
 pub const MENU_SUBTITLE_SIZE: f32 = 12.0;
 pub const MENU_DISABLED_ALPHA: f32 = 0.45;
 pub const MENU_HOVER_ALPHA: f32 = 0.12;
-pub const MENU_RIM_ALPHA: f32 = 0.10;
+pub const MENU_RIM_ALPHA: f32 = matcha_theme::PANEL_RIM_ALPHA;
 pub const MENU_SHADOW_Y: f32 = 6.0;
 pub const MENU_SHADOW_ALPHA: f32 = 0.28;
 pub const MENU_RIM: f32 = 1.0;
@@ -230,33 +230,19 @@ fn measure_panel_width(view: &MenuView, entries: &[MenuEntry], has_icons: bool) 
 }
 
 fn push_panel_chrome(s: &mut Surface, panel: Rect, solid: bool) {
-    // Drop shadow behind panel (never inside blur region). Starts at
-    // `panel.y` and extends `MENU_SHADOW_Y` below the bottom edge so the
-    // 0.76 translucent glass never shows a lighter horizontal band at the
-    // top 6px where a shifted shadow would otherwise be absent.
-    s.quads.push(Quad::new(
-        Rect::new(panel.x, panel.y, panel.w, panel.h + MENU_SHADOW_Y),
-        MENU_RADIUS,
-        Color::hex(0x000000, MENU_SHADOW_ALPHA),
-        QuadKind::Solid,
-    ));
-    // 1px rim ring around rounded panel (expanded rounded quad behind glass
-    // produces a uniform rounded hairline on CPU and GPU without shader edits).
-    s.quads.push(Quad::new(
-        Rect::new(
-            panel.x - MENU_RIM,
-            panel.y - MENU_RIM,
-            panel.w + 2.0 * MENU_RIM,
-            panel.h + 2.0 * MENU_RIM,
-        ),
-        MENU_RADIUS + MENU_RIM,
-        Color::hex(0xffffff, MENU_RIM_ALPHA),
-        QuadKind::Solid,
-    ));
-    // Translucent glass panel (locked 0.76) or opaque 1.0 when solid.
+    // Translucent glass panel (calibrated 0.62) or opaque 1.0 when solid.
+    // No solid black/white full-interior quads underneath glass — those
+    // stacked alpha to ~0.83 and made menus look muddy/opaque.
     s.quads.push(Quad::new(panel, MENU_RADIUS, glass_color(solid), QuadKind::Glass));
+    // Crisp hollow 1px specular rim ring (zero interior fill).
+    s.quads.push(Quad::rim(
+        panel,
+        MENU_RADIUS,
+        MENU_RIM,
+        Color::hex(0xffffff, MENU_RIM_ALPHA),
+    ));
     if !solid {
-        s.blur_regions.push(panel.inset(1.0));
+        s.blur_regions.push(panel);
     }
     s.input_regions.push(panel);
 }
@@ -641,27 +627,17 @@ pub fn tooltip_pill(title: &str, body: Option<&str>, solid: bool) -> Surface {
         input_regions: Vec::new(), // click-through
         ..Default::default()
     };
-    // Full-height shadow starting at panel.y to avoid top translucent band.
-    s.quads.push(Quad::new(
-        Rect::new(panel.x, panel.y, panel.w, panel.h + TOOLTIP_SHADOW_Y),
-        TOOLTIP_RADIUS,
-        Color::hex(0x000000, MENU_SHADOW_ALPHA),
-        QuadKind::Solid,
-    ));
-    s.quads.push(Quad::new(
-        Rect::new(
-            panel.x - MENU_RIM,
-            panel.y - MENU_RIM,
-            panel.w + 2.0 * MENU_RIM,
-            panel.h + 2.0 * MENU_RIM,
-        ),
-        TOOLTIP_RADIUS + MENU_RIM,
-        Color::hex(0xffffff, MENU_RIM_ALPHA),
-        QuadKind::Solid,
-    ));
+    // Translucent glass panel (calibrated 0.62) + hollow 1px rim ring.
+    // No stacked solid shadow/rim quads under the glass interior.
     s.quads.push(Quad::new(panel, TOOLTIP_RADIUS, glass_color(solid), QuadKind::Glass));
+    s.quads.push(Quad::rim(
+        panel,
+        TOOLTIP_RADIUS,
+        MENU_RIM,
+        Color::hex(0xffffff, MENU_RIM_ALPHA),
+    ));
     if !solid {
-        s.blur_regions.push(panel.inset(1.0));
+        s.blur_regions.push(panel);
     }
 
     let text_w = (pill_w - 2.0 * TOOLTIP_PAD_X).max(0.0);
@@ -731,12 +707,13 @@ mod tests {
         };
         let (s, hits, pw) = menu_panel(&view, false);
         assert!(pw >= MENU_MIN_W && pw <= MENU_MAX_W);
-        // Calibrated glass alpha (Brayan 2026-12-24: 0.88 too opaque vs Raycast), radius 12, blur region set, shadow behind.
+        // Calibrated glass alpha (0.62), radius 12, full blur region, hollow 1px rim (no stacked interior shadow).
         let glass = s.quads.iter().find(|q| q.kind == QuadKind::Glass).unwrap();
         assert!((glass.color.3 - matcha_theme::GLASS_OPACITY).abs() < 1e-6);
         assert_eq!(glass.radius, MENU_RADIUS);
-        assert_eq!(s.blur_regions.len(), 1);
-        assert!(s.quads.iter().any(|q| q.kind == QuadKind::Solid && q.color.3 == MENU_SHADOW_ALPHA && q.rect.bottom() > glass.rect.bottom()));
+        assert_eq!(s.blur_regions, vec![glass.rect]);
+        assert!(s.quads.iter().any(|q| q.kind == QuadKind::Rim && q.rect == glass.rect && q.color.3 == MENU_RIM_ALPHA));
+        assert!(!s.quads.iter().any(|q| q.kind == QuadKind::Solid && q.color.3 == MENU_SHADOW_ALPHA && q.rect.x == glass.rect.x && q.rect.y == glass.rect.y));
         // Hover pill: white 0.12, radius 6 (concentric), inset x 6.
         let sel = s.quads.iter().find(|q| q.kind == QuadKind::Selection).unwrap();
         assert!((sel.color.3 - MENU_HOVER_ALPHA).abs() < 1e-6);

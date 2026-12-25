@@ -37,6 +37,7 @@ struct SpriteKey {
     color: [u32; 4],
     align: u8,
     scale_bits: u32,
+    highlight: Option<String>,
 }
 struct Sprite {
     w: u32,
@@ -96,6 +97,40 @@ impl TextEngine {
         buf.set_size(Some(item.w * scale), Some(size * 1.6));
         buf.set_wrap(Wrap::None); // single-line labels never wrap onto the next line
         let attrs = self.attrs(item);
+        if let Some(q) = item.highlight.as_deref().filter(|s| !s.is_empty()) {
+            let mask = fuzzy_match_mask(q, &item.text);
+            if mask.iter().any(|&m| m) {
+                let hi_color = cosmic_text::Color::rgba(0xB4, 0xD2, 0xB0, (item.color.3 * 255.0) as u8);
+                let base_color = cosmic_text::Color::rgba(
+                    (item.color.0 * 255.0) as u8,
+                    (item.color.1 * 255.0) as u8,
+                    (item.color.2 * 255.0) as u8,
+                    (item.color.3 * 0.72 * 255.0) as u8,
+                );
+                let hi_attrs = attrs.clone().color(hi_color).weight(Weight::BOLD);
+                let lo_attrs = attrs.clone().color(base_color);
+                let mut spans: Vec<(&str, Attrs<'_>)> = Vec::new();
+                let mut chars = item.text.char_indices().peekable();
+                let mut ci = 0usize;
+                let mut run_start = 0usize;
+                let mut run_hi = mask.first().copied().unwrap_or(false);
+                while let Some((bi, _)) = chars.next() {
+                    let is_hi = mask.get(ci).copied().unwrap_or(false);
+                    if is_hi != run_hi {
+                        spans.push((&item.text[run_start..bi], if run_hi { hi_attrs.clone() } else { lo_attrs.clone() }));
+                        run_start = bi;
+                        run_hi = is_hi;
+                    }
+                    ci += 1;
+                }
+                if run_start < item.text.len() {
+                    spans.push((&item.text[run_start..], if run_hi { hi_attrs } else { lo_attrs.clone() }));
+                }
+                buf.set_rich_text(spans, &lo_attrs, Shaping::Advanced, None);
+                buf.shape_until_scroll(&mut self.font_system, false);
+                return buf;
+            }
+        }
         buf.set_text(&item.text, &attrs, Shaping::Advanced, None);
         buf.shape_until_scroll(&mut self.font_system, false);
         buf
@@ -166,6 +201,7 @@ impl TextEngine {
                     item.color.2.to_bits(), item.color.3.to_bits()],
             align: if item.align_right { 2 } else if item.align_center { 1 } else { 0 },
             scale_bits: scale.to_bits(),
+            highlight: item.highlight.clone(),
         };
         let sprite = match self.sprites.get(&key) {
             Some(s) => { self.sprite_hits += 1; s.clone() }
@@ -272,7 +308,10 @@ impl TextEngine {
                 if iw <= 0 || ih <= 0 { continue; }
                 let gx = phys.x + image.placement.left;
                 let gy = phys.y - image.placement.top;
-                let color = item.color;
+                let color = glyph.color_opt
+                    .map(|c| Color(c.r() as f32 / 255.0, c.g() as f32 / 255.0,
+                                   c.b() as f32 / 255.0, c.a() as f32 / 255.0))
+                    .unwrap_or(item.color);
                 match image.content {
                     cosmic_text::SwashContent::Mask => {
                         for row in 0..ih {
@@ -328,6 +367,44 @@ impl FontReport {
             "Geist present={} (matched: {}), Maple Mono present={} (matched: {})",
             self.geist_present, self.ui_matched, self.maple_present, self.mono_matched
         )
+    }
+}
+
+/// Compute a per-character match mask preferring contiguous substring matches,
+/// falling back to case-insensitive ordered subsequence matching.
+pub fn fuzzy_match_mask(query: &str, text: &str) -> Vec<bool> {
+    let tchars: Vec<char> = text.chars().collect();
+    let mut mask = vec![false; tchars.len()];
+    let q: Vec<char> = query.trim().chars().flat_map(|c| c.to_lowercase()).collect();
+    if q.is_empty() || tchars.is_empty() {
+        return mask;
+    }
+    let tl: Vec<char> = tchars.iter().flat_map(|c| c.to_lowercase()).collect();
+    // Prefer exact contiguous substring match (matches Raycast visual highlight).
+    if tl.len() == tchars.len() && q.len() <= tl.len() {
+        for start in 0..=tl.len() - q.len() {
+            if tl[start..start + q.len()] == q[..] {
+                for m in &mut mask[start..start + q.len()] {
+                    *m = true;
+                }
+                return mask;
+            }
+        }
+    }
+    // Ordered subsequence fallback.
+    let mut qi = 0usize;
+    for (ti, ch) in tchars.iter().enumerate() {
+        if qi >= q.len() { break; }
+        let lc: Vec<char> = ch.to_lowercase().collect();
+        if lc.len() == 1 && lc[0] == q[qi] {
+            mask[ti] = true;
+            qi += 1;
+        }
+    }
+    if qi == q.len() {
+        mask
+    } else {
+        vec![false; tchars.len()]
     }
 }
 

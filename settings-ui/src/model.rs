@@ -303,7 +303,7 @@ mod tests {
         let w = SettingsWindow::default();
         assert_eq!(w.mode, Mode::Dark);
         assert!(!w.solid_background);
-        assert_eq!(w.surface_opacity(), 0.76);
+        assert_eq!(w.surface_opacity(), 0.68);
         assert_eq!(w.sidebar_opacity(), 0.62);
         assert_eq!(w.density, Density::Airy);
         assert!(w.menu_bar_clear);
@@ -315,7 +315,7 @@ mod tests {
         assert_eq!(w.sidebar_opacity(), 0.62);
         w.mode = Mode::Light;
         assert_eq!(w.sidebar_opacity(), 0.55);
-        assert_eq!(w.surface_opacity(), 0.76);
+        assert_eq!(w.surface_opacity(), 0.68);
         w.solid_background = true;
         assert_eq!(w.sidebar_opacity(), 1.0);
         assert_eq!(w.surface_opacity(), 1.0);

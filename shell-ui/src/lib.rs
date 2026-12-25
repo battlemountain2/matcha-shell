@@ -8,6 +8,7 @@
 //! catcher so outside-click dismisses; the visible panel rect inside
 //! is the only blur region.
 
+pub mod animation;
 pub mod live_data;
 pub mod menubar;
 

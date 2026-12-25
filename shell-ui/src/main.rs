@@ -39,6 +39,9 @@ use matcha_launcher_extras::pages::{self as pg, ClipEntry, PageData, PageId, Pag
 use matcha_settings_ui::lock::LockScreen;
 use matcha_settings_ui::model::SettingsWindow;
 use matcha_settings_ui::wallpaper::{self as wp_catalog, Picker};
+use matcha_shell_ui::animation::{
+    apply_modk_transform, apply_panel_transform, apply_selection_glide, LauncherMotion,
+};
 use matcha_shell_ui::live_data::{
     battery_status, calendar_dir, clear_private_ics_url, fetch_weather, load_all_calendar,
     now_unix, private_ics_instructions, probe_media, save_private_ics_url, BatteryStatus,
@@ -48,7 +51,7 @@ use matcha_shell_ui::live_data::{
 use matcha_shell_ui::menubar::{
     adapt_bar_tray, axis_to_sni_delta, bar_glass_base_from_config, build_app_menu,
     build_bar_content, build_overflow_menu, build_window_menu, default_icon_roots,
-    status_cluster, tray_status_category,
+    status_cluster, should_hide_tray_for_bar,
     effective_bar_glass, hit_test, menu_max_rows_for_output, menu_subtitle_for_item,
     overflow_items, route_bar_click, route_menu_press, scroll_menu_view_with_limit,
     should_send_input_region, tooltip_for_item, union_damage_rect, BarAction, BarWidthCache,
@@ -62,6 +65,7 @@ use smithay_client_toolkit::foreign_toplevel_list::{
     ForeignToplevelList, ForeignToplevelListHandler,
 };
 use surfaces_core::control_center::{ControlCenter, KeyboardState, NetworkState, Tile};
+use surfaces_core::slider_writer::{AsyncSliderHandle, SliderEvent};
 use wayland_client::backend::ObjectId;
 use wayland_client::Dispatch;
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
@@ -221,6 +225,11 @@ struct App {
     gpu_failed: bool,
     // Panel models (daemon mirrors tiles/dnd/wallpaper/notifications).
     cc: ControlCenter,
+    cc_drag: Option<bool>, // Some(true) = dragging Display, Some(false) = dragging Sound
+    cc_edit_open: bool,
+    cc_status: Option<(String, Instant)>,
+    brightness_writer: AsyncSliderHandle,
+    volume_writer: AsyncSliderHandle,
     notifications: Vec<(u64, String, String)>,
     dnd: bool,
     settings_win: SettingsWindow,
@@ -230,6 +239,7 @@ struct App {
     lock_screen: LockScreen,
     grid: AppGrid,
     modk: Option<ActionsMenu>,
+    motion: LauncherMotion,
     hint: HintState,
     // Daemon subscribe (revision events, no status polling).
     subscribe: Option<UnixStream>,
@@ -1082,6 +1092,71 @@ fn build_root_entries(
         .then(b.1.cmp(&a.1))
         .then(a.2.row.title.cmp(&b.2.row.title))
         .then(a.2.row.action.cmp(&b.2.row.action)));
+    let has_real_hit = scored.iter().any(|(_, _, e)| !matches!(e.action, RootAction::Extra(false)));
+    if !has_real_hit && !query.is_empty() {
+        let fallbacks = [
+            (
+                format!("fallback:web:{query}"),
+                format!("Search Web for \"{query}\""),
+                "Open in browser".to_string(),
+                "Web Search",
+                "launcher-browser.svg",
+                "Search Web",
+            ),
+            (
+                format!("fallback:translate:{query}"),
+                format!("Translate \"{query}\""),
+                "Spanish / English offline".to_string(),
+                "Translate",
+                "launcher-translate.svg",
+                "Translate",
+            ),
+            (
+                format!("fallback:snippet:{query}"),
+                format!("Create Snippet \"{query}\""),
+                "Save reusable text".to_string(),
+                "Fallback",
+                "launcher-snippet.svg",
+                "Create",
+            ),
+            (
+                format!("fallback:quicklink:{query}"),
+                format!("Create Quicklink \"{query}\""),
+                "Save URL or search template".to_string(),
+                "Fallback",
+                "launcher-quicklink.svg",
+                "Create",
+            ),
+        ];
+        for (id, title, subtitle, kind, icon, footer) in fallbacks {
+            let allowed = if id.starts_with("fallback:translate:") {
+                store.is_enabled("tool:translate")
+            } else if id.starts_with("fallback:snippet:") {
+                store.is_enabled("page:snippets")
+            } else if id.starts_with("fallback:quicklink:") {
+                store.is_enabled("page:quicklinks")
+            } else { true };
+            if !allowed { continue; }
+            let pr = PageRow {
+                id: id.clone(),
+                title: title.clone(),
+                subtitle: subtitle.clone(),
+                kind: kind.to_string(),
+                icon: icon.to_string(),
+                alias: None,
+                copy_text: Some(query.to_string()),
+                pinned: false,
+                controllable: true,
+                match_tier: 0,
+                detail: Vec::new(),
+                score: 0,
+            };
+            let mut lr = LauncherRow::new(title, subtitle, owned_icon(icon));
+            lr.action = id;
+            lr.kind = kind.into();
+            scored.push((0, 0, RootEntry { row: lr, action: RootAction::Row(pr), footer }));
+        }
+    }
     scored.truncate(7);
     (Vec::new(), scored.into_iter().map(|(_, _, e)| e).collect())
 }
@@ -1093,21 +1168,67 @@ enum DaemonControl {
     Indeterminate,
 }
 
+/// Spawn a dedicated background slider writer (brightness or volume) that
+/// coalesces drag events to latest-wins and never blocks the UI thread.
+fn spawn_slider_writer(is_brightness: bool, initial: f32) -> AsyncSliderHandle {
+    let (name, verb, debounce) = if is_brightness {
+        ("matcha-brightness-writer", "brightness", Duration::from_millis(45))
+    } else {
+        ("matcha-volume-writer", "volume", Duration::from_millis(30))
+    };
+    AsyncSliderHandle::spawn(name, debounce, initial, move |v| {
+        let clamped = if is_brightness { v.clamp(0.05, 1.0) } else { v.clamp(0.0, 1.0) };
+        let pct = (clamped * 100.0).round() as i32;
+        let pct_str = pct.to_string();
+        let path = match matcha_daemon_ipc::socket_path(None) {
+            Ok(p) => p,
+            Err(_) => {
+                let mut controls = surfaces_core::system_controls::Controls::from_env();
+                let res = if is_brightness {
+                    controls.set_brightness(clamped)
+                } else {
+                    controls.set_volume(clamped)
+                };
+                return res.map(|_| ()).map_err(|e| e.to_string());
+            }
+        };
+        match matcha_daemon_ipc::client_checked(&path, &["control-center", verb, &pct_str]) {
+            Ok(_) => Ok(()),
+            Err(matcha_daemon_ipc::ClientError::Connect(_)) => {
+                let mut controls = surfaces_core::system_controls::Controls::from_env();
+                let res = if is_brightness {
+                    controls.set_brightness(clamped)
+                } else {
+                    controls.set_volume(clamped)
+                };
+                res.map(|_| ()).map_err(|e| e.to_string())
+            }
+            Err(matcha_daemon_ipc::ClientError::Protocol { code, message }) => {
+                Err(format!("{code} {message}"))
+            }
+            Err(matcha_daemon_ipc::ClientError::Indeterminate(e)) => {
+                Err(format!("indeterminate: {e}"))
+            }
+        }
+    })
+}
+
 impl App {
     fn scene_for(&mut self, kind: Kind, width: u32, height: u32) -> Surface {
         match kind {
             Kind::Bar => {
                 // Owned status cluster from real probe truth; tray
-                // applets duplicating a covered category are hidden
-                // (real SNI icons for everything else stay real).
+                // applets owned by status cluster OR Control Center
+                // (mic, volume, network, bluetooth, battery, display,
+                // keyboard backlight) are hidden while real third-party
+                // app icons stay untouched.
                 let status = status_cluster(&self.cc, self.battery);
                 let covered: std::collections::HashSet<&str> =
                     status.iter().map(|i| i.glyph.key()).collect();
                 let tray: Vec<BarTrayItem> = self.bar_tray.iter()
                     .filter(|bt| {
                         self.tray_items.iter().find(|it| it.key == bt.key)
-                            .and_then(|it| tray_status_category(it))
-                            .map(|c| !covered.contains(c))
+                            .map(|it| !should_hide_tray_for_bar(it, &covered, &self.cc))
                             .unwrap_or(true)
                     })
                     .cloned()
@@ -1165,6 +1286,7 @@ impl App {
                 blur_regions: pill.blur_regions,
                 input_regions: Vec::new(), // click-through tooltip
                 exclusive_zone: -1,
+                overlays: pill.overlays,
             };
         }
         Surface {
@@ -1231,7 +1353,27 @@ impl App {
                     PageId::Clipboard, &rows, self.state.selected,
                     &self.state.query, self.filter_idx, solid, prompt, status)
             }
-            Panel::ControlCenter => panels::control_center(&self.cc, solid),
+            Panel::ControlCenter => {
+                let media_view = match &self.media {
+                    MediaState::Playing { artist, title } => Some(panels::CcMediaView {
+                        title: title.as_str(),
+                        artist: artist.as_str(),
+                        playing: true,
+                        paused: false,
+                    }),
+                    MediaState::Paused { artist, title } => Some(panels::CcMediaView {
+                        title: title.as_str(),
+                        artist: artist.as_str(),
+                        playing: false,
+                        paused: true,
+                    }),
+                    MediaState::NotPlaying => None,
+                };
+                let status = self.cc_status.as_ref()
+                    .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
+                    .map(|(m, _)| m.as_str());
+                panels::control_center_with_state(&self.cc, solid, media_view, self.cc_edit_open, status)
+            }
             Panel::Notifications => {
                 let prompt = self.capture_prompt();
                 let status = self.active_status_msg();
@@ -1264,12 +1406,20 @@ impl App {
                 self.state.selected, solid),
             Panel::None => Surface::default(),
         };
-        let (pw, ph) = panel.size();
+        let (pw, ph) = scene.logical_size;
+        let now = Instant::now();
+        if matches!(panel, Panel::Launcher | Panel::Clipboard) {
+            apply_selection_glide(&mut self.motion, &mut scene, now);
+        }
         if let Some(menu) = &self.modk {
             let heading = self.modk_heading();
-            let overlay = panels::modk_menu_titled(
+            let mut overlay = panels::modk_menu_titled(
                 &menu.actions, menu.selected, pw, ph, solid, heading.as_deref());
+            apply_modk_transform(&mut overlay, self.motion.modk_transform(now));
             panels::composite_overlay(&mut scene, overlay);
+        }
+        if matches!(panel, Panel::Launcher | Panel::Clipboard) {
+            apply_panel_transform(&mut scene, self.motion.panel_transform(now));
         }
         let (x, y, _, _) = panel.rect_in(surf_w, surf_h);
         scene.offset(x, y);
@@ -1873,10 +2023,25 @@ impl App {
 
     /// Refresh panel data once on show, never per frame.
     fn on_panel_show(&mut self, panel: Panel) {
+        if matches!(panel, Panel::Launcher | Panel::Clipboard) {
+            self.motion.trigger_open(Instant::now());
+        }
         match panel {
             Panel::Clipboard => self.enter_page(PageId::Clipboard),
             Panel::Notifications => self.refresh_notifications(),
             Panel::ControlCenter => {
+                self.cc_edit_open = false;
+                self.cc_drag = None;
+                self.cc_status = None;
+                // Trigger fresh async media probe so CC media card stays live.
+                if self.media_rx.is_none()
+                    && self.last_media_probe.elapsed() >= Duration::from_secs(2)
+                {
+                    self.last_media_probe = Instant::now();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.media_rx = Some(rx);
+                    std::thread::spawn(move || { let _ = tx.send(probe_media()); });
+                }
                 // Real system state on show: daemon snapshot first.
                 // Never repeat an indeterminate daemon snapshot locally.
                 match self.daemon_control(&["control-center", "snapshot"]) {
@@ -1887,9 +2052,15 @@ impl App {
                         let snap = controls.snapshot();
                         self.cc.controls_live = Some(controls.is_live());
                         self.cc.brightness_known = snap.brightness.is_some();
-                        if let Some(b) = snap.brightness { self.cc.brightness = b; }
+                        if let Some(b) = snap.brightness {
+                            self.cc.brightness = b;
+                            self.brightness_writer.sync_confirmed(b);
+                        }
                         self.cc.volume_known = snap.volume.is_some();
-                        if let Some(v) = snap.volume { self.cc.volume = v; }
+                        if let Some(v) = snap.volume {
+                            self.cc.volume = v;
+                            self.volume_writer.sync_confirmed(v);
+                        }
                         self.cc.muted_known = snap.muted.is_some();
                         if let Some(m) = snap.muted { self.cc.muted = m; }
                         self.cc.wifi_known = snap.wifi.is_some();
@@ -2050,12 +2221,20 @@ impl App {
         if let Some(v) = get("localsend_known=") { self.cc.localsend_known = v == "1"; }
         if let Some(v) = get("brightness=").and_then(|v| v.parse::<f32>().ok()) {
             if self.cc.brightness_known || get("brightness_known=").is_none() {
-                self.cc.brightness = (v / 100.0).clamp(0.0, 1.0);
+                let norm = (v / 100.0).clamp(0.0, 1.0);
+                if self.cc_drag != Some(true) {
+                    self.cc.brightness = norm;
+                }
+                self.brightness_writer.sync_confirmed(norm);
             }
         }
         if let Some(v) = get("volume=").and_then(|v| v.parse::<f32>().ok()) {
             if self.cc.volume_known || get("volume_known=").is_none() {
-                self.cc.volume = (v / 100.0).clamp(0.0, 1.0);
+                let norm = (v / 100.0).clamp(0.0, 1.0);
+                if self.cc_drag != Some(false) {
+                    self.cc.volume = norm;
+                }
+                self.volume_writer.sync_confirmed(norm);
             }
         }
         if let Some(v) = get("muted=") {
@@ -2105,50 +2284,55 @@ impl App {
         }
     }
 
-    /// Slider set: model first for responsiveness, then the real
-    /// system via daemon verb (local controls if daemon is down).
-    /// A failed live command reverts to the previous value and
-    /// best-effort re-syncs from the daemon snapshot.
-    fn apply_slider(&mut self, is_brightness: bool, v: f32) {
-        let (prev_b, prev_v, prev_m) =
-            (self.cc.brightness, self.cc.volume, self.cc.muted);
-        if is_brightness { self.cc.set_brightness(v); }
-        else { self.cc.set_volume(v); }
-        let pct = ((if is_brightness { self.cc.brightness } else { self.cc.volume })
-                   * 100.0).round() as i32;
-        let verb = if is_brightness { "brightness" } else { "volume" };
-        match self.daemon_control(&["control-center", verb, &pct.to_string()]) {
-            DaemonControl::Ok(fields) => self.apply_cc_fields(&fields),
-            DaemonControl::NotConnected => {
-                let mut controls =
-                    surfaces_core::system_controls::Controls::from_env();
-                let res = if is_brightness {
-                    controls.set_brightness(self.cc.brightness)
-                } else {
-                    controls.set_volume(self.cc.volume)
-                };
-                if res.is_err() {
-                    self.cc.brightness = prev_b;
-                    self.cc.volume = prev_v;
-                    self.cc.muted = prev_m;
-                }
-            }
-            DaemonControl::Refused => {
-                // Tool refused: revert immediately, then refresh truth.
-                self.cc.brightness = prev_b;
-                self.cc.volume = prev_v;
-                self.cc.muted = prev_m;
-                self.reconcile_controls();
-            }
-            DaemonControl::Indeterminate => {
-                // Post-delivery timeout/drop: never retry locally.
-                self.cc.brightness = prev_b;
-                self.cc.volume = prev_v;
-                self.cc.muted = prev_m;
-                self.reconcile_controls();
-            }
+    fn set_cc_status(&mut self, msg: impl Into<String>) {
+        self.cc_status = Some((msg.into(), Instant::now()));
+        self.mark_panel_dirty();
+    }
+
+    /// Slider set: instant optimistic UI update + debounced, coalesced,
+    /// latest-wins async write off the UI thread. `commit = true` on
+    /// pointer release / discrete key step bypasses debounce so the
+    /// final value is always applied; errors roll back honestly when
+    /// drained in `poll_live_workers`.
+    fn apply_slider(&mut self, is_brightness: bool, v: f32, commit: bool) {
+        let clamped = if is_brightness {
+            self.cc.set_brightness(v);
+            self.cc.brightness
+        } else {
+            self.cc.set_volume(v);
+            self.cc.volume
+        };
+        let writer = if is_brightness { &self.brightness_writer } else { &self.volume_writer };
+        if commit {
+            writer.commit(clamped);
+        } else {
+            writer.submit(clamped);
         }
         self.mark_panel_dirty();
+    }
+
+    fn run_media_action(&mut self, verb: &'static str) {
+        if !surfaces_core::system_controls::is_live_env_value(
+            std::env::var(surfaces_core::system_controls::LIVE_ENV).ok().as_deref()
+        ) {
+            self.set_cc_status(format!("Dry-run: playerctl {verb}"));
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("matcha-media-ctl".into())
+            .spawn(move || {
+                let _ = Command::new("playerctl")
+                    .arg(verb)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            });
+        if spawned.is_ok() {
+            self.last_media_probe = Instant::now() - Duration::from_secs(10);
+        } else {
+            self.set_cc_status("Media control failed");
+        }
     }
 
     fn toggle_mute(&mut self) {
@@ -2272,6 +2456,45 @@ impl App {
             if changed {
                 self.mark_panel_dirty();
             }
+        }
+        // Drain async slider workers (never block UI; roll back honestly on failure).
+        for ev in self.brightness_writer.poll_events() {
+            match ev {
+                SliderEvent::Applied { value, latest: true } => {
+                    if self.cc_drag != Some(true) {
+                        self.cc.brightness = value;
+                    }
+                    self.cc.brightness_known = true;
+                    self.mark_panel_dirty();
+                }
+                SliderEvent::Failed { rollback, error } => {
+                    self.cc.brightness = rollback;
+                    eprintln!("matcha-shell-ui: brightness write failed: {error}");
+                    self.set_cc_status("Brightness failed");
+                }
+                SliderEvent::Applied { .. } => {}
+            }
+        }
+        for ev in self.volume_writer.poll_events() {
+            match ev {
+                SliderEvent::Applied { value, latest: true } => {
+                    if self.cc_drag != Some(false) {
+                        self.cc.volume = value;
+                    }
+                    self.cc.volume_known = true;
+                    self.mark_panel_dirty();
+                }
+                SliderEvent::Failed { rollback, error } => {
+                    self.cc.volume = rollback;
+                    eprintln!("matcha-shell-ui: volume write failed: {error}");
+                    self.set_cc_status("Volume failed");
+                }
+                SliderEvent::Applied { .. } => {}
+            }
+        }
+        if self.cc_status.as_ref().is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(4)) {
+            self.cc_status = None;
+            self.mark_panel_dirty();
         }
         // Collect finished media/calendar workers; never block.
         if let Some(rx) = &self.media_rx {
@@ -2607,7 +2830,12 @@ impl App {
     /// dirty and coalesces. 100ms fallback if no frame arrives
     /// (occluded surface). Idle = zero redraws.
     fn draw_dirty(&mut self, qh: &QueueHandle<Self>) {
+        let now = Instant::now();
+        let animating = self.motion.settle(now);
         for i in 0..self.surfaces.len() {
+            if animating && self.surfaces[i].kind.panel().is_some() {
+                self.surfaces[i].dirty = true;
+            }
             let s = &self.surfaces[i];
             // Dirty-only, frame-callback paced: zero idle redraws,
             // hover magnification capped at display refresh. 100ms
@@ -2703,7 +2931,14 @@ impl App {
         // confirmed pre-delivery connect failure and shares the backend
         // airplane transition and fresh toggle read rules.
         match self.daemon_control(&["control-center", "tile", name, "toggle"]) {
-            DaemonControl::Ok(_) | DaemonControl::Refused => {}
+            DaemonControl::Ok(fields) => {
+                self.apply_cc_fields(&fields);
+                self.reconcile_controls();
+            }
+            DaemonControl::Refused => {
+                self.reconcile_controls();
+                self.set_cc_status(format!("{name} failed"));
+            }
             DaemonControl::Indeterminate => self.reconcile_controls(),
             DaemonControl::NotConnected => {
                 let mut controls = surfaces_core::system_controls::Controls::from_env();
@@ -2860,7 +3095,9 @@ impl App {
                 }
             }
             Panel::ControlCenter => {
-                if let Some(tile) = Tile::ALL.get(self.state.selected) {
+                if self.cc_edit_open {
+                    self.toggle_tile(Tile::Airplane);
+                } else if let Some(tile) = Tile::DEFAULT.get(self.state.selected) {
                     self.toggle_tile(*tile);
                 }
             }
@@ -3093,6 +3330,7 @@ impl App {
         self.modk_target = self.capture_modk_target();
         self.state.modk_used = true;
         self.modk = Some(ActionsMenu::open_actions(actions, &mut self.hint));
+        self.motion.trigger_modk_open(Instant::now());
         self.mark_panel_dirty();
     }
 
@@ -3780,11 +4018,14 @@ impl App {
         }
     }
     fn enter_page(&mut self, page: PageId) {
+        let forward = page != PageId::Root;
+        self.motion.trigger_page(forward, Instant::now());
         self.page = page;
         self.filter_idx = 0;
         self.capture = None;
         self.undo = None;
         self.modk = None;
+        self.motion.trigger_modk_close();
         self.modk_target = None;
         self.state.query.clear();
         self.state.selected = 0;
@@ -4021,6 +4262,34 @@ impl App {
             if self.activate_window_by_handle(handle_id) {
                 self.hide_panel(qh);
             }
+        } else if let Some(q) = id.strip_prefix("fallback:web:") {
+            let encoded: String = q.bytes().flat_map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => vec![b as char],
+                b' ' => vec!['+'],
+                _ => format!("%{b:02X}").chars().collect(),
+            }).collect();
+            let url = format!("https://duckduckgo.com/?q={encoded}");
+            let _ = Command::new("xdg-open").arg(url).spawn();
+            self.hide_panel(qh);
+        } else if let Some(q) = id.strip_prefix("fallback:translate:") {
+            self.enter_page(PageId::Root);
+            self.state.query = format!("translate {q}");
+            self.rows_cache = None;
+            self.mark_panel_dirty();
+        } else if let Some(q) = id.strip_prefix("fallback:snippet:") {
+            self.capture = Some(Capture::plain(
+                format!("Snippet body for {q}"),
+                "",
+                CaptureKind::CreateSnippetBody(q.to_string()),
+            ));
+            self.mark_panel_dirty();
+        } else if let Some(q) = id.strip_prefix("fallback:quicklink:") {
+            self.capture = Some(Capture::plain(
+                "URL or path ({query} for search)",
+                "",
+                CaptureKind::CreateQuicklinkTemplate(q.to_string()),
+            ));
+            self.mark_panel_dirty();
         } else if id.starts_with("window-ro:") {
             self.set_status("Window controls unavailable on ext-toplevel");
         }
@@ -5123,21 +5392,21 @@ impl KeyboardHandler for App {
                 }
             }
             Panel::ControlCenter => match event.keysym {
-                Keysym::Down | Keysym::Right => self.state.move_selection(1, Tile::ALL.len()),
-                Keysym::Up | Keysym::Left => self.state.move_selection(-1, Tile::ALL.len()),
+                Keysym::Down | Keysym::Right => self.state.move_selection(1, Tile::DEFAULT.len()),
+                Keysym::Up | Keysym::Left => self.state.move_selection(-1, Tile::DEFAULT.len()),
                 Keysym::Return | Keysym::KP_Enter | Keysym::space => {
                     self.activate_selected(qh); return;
                 }
                 Keysym::plus | Keysym::equal => {
                     if self.cc.volume_known {
                         let v = self.cc.volume + 0.05;
-                        self.apply_slider(false, v);
+                        self.apply_slider(false, v, true);
                     }
                 }
                 Keysym::minus => {
                     if self.cc.volume_known {
                         let v = self.cc.volume - 0.05;
-                        self.apply_slider(false, v);
+                        self.apply_slider(false, v, true);
                     }
                 }
                 Keysym::m => self.toggle_mute(),
@@ -5320,6 +5589,13 @@ impl PointerHandler for App {
                             self.resize_dock();
                         }
                         self.mark_dirty(Kind::Dock);
+                    } else if let Some(is_brightness) = self.cc_drag.filter(|_| kind == Kind::Panel(Panel::ControlCenter)) {
+                        let (rx, _, _, _) = Panel::ControlCenter.rect_in(surf_w, surf_h);
+                        let lx = px - rx;
+                        let layout = surfaces_core::control_center::layout();
+                        let card = if is_brightness { layout.brightness_card } else { layout.volume_card };
+                        let v = ((lx - card.x - 16.0) / (card.w - 32.0)).clamp(0.0, 1.0);
+                        self.apply_slider(is_brightness, v, false);
                     } else if kind == Kind::Bar {
                         let hit = hit_test(&self.bar_hits, px, py).map(|(r, h)| (r, h.clone()));
                         let new_hover = hit.as_ref().map(|(_, h)| h.clone());
@@ -5407,6 +5683,12 @@ impl PointerHandler for App {
                         if changed {
                             self.mark_dirty(Kind::Menu);
                         }
+                    }
+                }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    if let Some(is_brightness) = self.cc_drag.take() {
+                        let final_v = if is_brightness { self.cc.brightness } else { self.cc.volume };
+                        self.apply_slider(is_brightness, final_v, true);
                     }
                 }
                 PointerEventKind::Leave { .. } => {
@@ -5596,7 +5878,18 @@ impl App {
             // Capture/confirm consumes pointer input without mutating selection/filters/rows.
             return;
         }
-        if let Some((pw, ph)) = self.modk.as_ref().map(|_| panel.size()) {
+        let root_panel_h = if panel == Panel::Launcher && self.page == PageId::Root {
+            let (favs, entries) = self.root_entries();
+            let qe = self.state.query.trim().is_empty();
+            let lay = self.root_layout_info();
+            let has_extra = entries.first().is_some_and(|e| e.row.action == "matcha-extra-row")
+                && self.state.selected == lay.fav_shown;
+            let _ = (favs, qe);
+            matcha_render::scene::root_panel_height(&lay, has_extra)
+        } else {
+            panel.size().1
+        };
+        if let Some((pw, ph)) = self.modk.as_ref().map(|_| (panel.size().0, root_panel_h)) {
             let hit = self.modk.as_ref().map(|menu| {
                 let lay = panels::modk_layout(&menu.actions, menu.selected, pw, ph);
                 if !panels::rect_contains(lay.rect, lx, ly) {
@@ -5650,14 +5943,16 @@ impl App {
                             return;
                         }
                     }
-                    if panels::rect_contains(FOOTER_MENU_RECT, lx, ly)
-                        || panels::rect_contains(FOOTER_ACTIONS_RECT, lx, ly)
+                    let (menu_btn, primary_btn, actions_btn) =
+                        footer_rects(panels::PAGE_H, pg::spec(self.page).primary_action);
+                    if panels::rect_contains(menu_btn, lx, ly)
+                        || panels::rect_contains(actions_btn, lx, ly)
                     {
                         self.open_modk();
                         self.draw_dirty(qh);
                         return;
                     }
-                    if panels::rect_contains(FOOTER_PRIMARY_RECT, lx, ly) {
+                    if panels::rect_contains(primary_btn, lx, ly) {
                         let can_act = if self.page == PageId::Root && panel == Panel::Launcher {
                             self.root_entries().1.get(self.state.selected)
                                 .map(|e| !e.footer.is_empty()).unwrap_or(false)
@@ -5684,14 +5979,18 @@ impl App {
                         return;
                     }
                 } else {
-                    if panels::rect_contains(FOOTER_MENU_RECT, lx, ly)
-                        || panels::rect_contains(FOOTER_ACTIONS_RECT, lx, ly)
+                    let footer_label = self.root_entries().1.get(self.state.selected)
+                        .map(|e| e.footer).unwrap_or("");
+                    let (menu_btn, primary_btn, actions_btn) =
+                        footer_rects(root_panel_h, footer_label);
+                    if panels::rect_contains(menu_btn, lx, ly)
+                        || panels::rect_contains(actions_btn, lx, ly)
                     {
                         self.open_modk();
                         self.draw_dirty(qh);
                         return;
                     }
-                    if panels::rect_contains(FOOTER_PRIMARY_RECT, lx, ly) {
+                    if panels::rect_contains(primary_btn, lx, ly) {
                         let can_act = self.root_entries().1.get(self.state.selected)
                             .map(|e| !e.footer.is_empty()).unwrap_or(false);
                         if can_act {
@@ -5710,6 +6009,34 @@ impl App {
             }
             Panel::ControlCenter => {
                 let layout = surfaces_core::control_center::layout();
+                let e = layout.edit_pill;
+                let in_edit = lx >= e.x && lx < e.x + e.w && ly >= e.y && ly < e.y + e.h;
+                if self.cc_edit_open {
+                    if in_edit {
+                        self.cc_edit_open = false;
+                        self.mark_panel_dirty();
+                        return;
+                    }
+                    let air = panels::cc_edit_airplane_rect();
+                    if panels::rect_contains(air, lx, ly) {
+                        self.toggle_tile(Tile::Airplane);
+                        return;
+                    }
+                    return;
+                }
+                if in_edit {
+                    self.cc_edit_open = true;
+                    self.mark_panel_dirty();
+                    return;
+                }
+                // Media transport buttons (Prev / Play-Pause / Next).
+                let btns = panels::cc_media_buttons(layout.media_card);
+                for (i, verb) in ["previous", "play-pause", "next"].iter().enumerate() {
+                    if panels::rect_contains(btns[i], lx, ly) {
+                        self.run_media_action(verb);
+                        return;
+                    }
+                }
                 for (i, (tile, r)) in layout.tiles.iter().enumerate() {
                     if lx >= r.x && lx < r.x + r.w && ly >= r.y && ly < r.y + r.h {
                         self.state.selected = i;
@@ -5717,8 +6044,8 @@ impl App {
                         return;
                     }
                 }
-                // Slider cards: ignore unavailable controls; otherwise click
-                // sets value and applies it to the real display/sink.
+                // Slider cards: ignore unavailable controls; otherwise press
+                // starts optimistic drag and queues coalesced async write.
                 for (card, is_brightness) in
                     [(layout.brightness_card, true), (layout.volume_card, false)] {
                     if lx >= card.x && lx < card.x + card.w
@@ -5730,7 +6057,8 @@ impl App {
                         };
                         if !known { return; }
                         let v = ((lx - card.x - 16.0) / (card.w - 32.0)).clamp(0.0, 1.0); // capsule track
-                        self.apply_slider(is_brightness, v);
+                        self.cc_drag = Some(is_brightness);
+                        self.apply_slider(is_brightness, v, false);
                         return;
                     }
                 }
@@ -6041,6 +6369,12 @@ fn main() {
         proof(&dir);
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--polish-proofs") {
+        let dir = args.get(i + 1).map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        polish_proofs(&dir);
+        return;
+    }
     if args.iter().any(|a| a == "--bench") {
         bench();
         return;
@@ -6112,11 +6446,16 @@ fn main() {
         display_ptr: conn.display().id().as_ptr() as usize,
         gpu: None, gpu_failed: false,
         cc: ControlCenter::default(),
+        cc_drag: None,
+        cc_edit_open: false,
+        cc_status: None,
+        brightness_writer: spawn_slider_writer(true, ControlCenter::default().brightness),
+        volume_writer: spawn_slider_writer(false, ControlCenter::default().volume),
         notifications: Vec::new(), dnd: false,
         settings_win: SettingsWindow { solid_background: solid, ..Default::default() },
         settings_query: String::new(),
         picker: Picker::default(), wallpaper_sel: 0,
-        lock_screen, grid, modk: None, hint: HintState::default(),
+        lock_screen, grid, modk: None, motion: LauncherMotion::default(), hint: HintState::default(),
         page: PageId::Root, filter_idx: 0, store,
         capture: None, undo: None, store_readonly,
         status_msg: None, modk_target: None,
@@ -6845,6 +7184,259 @@ fn bench() {
     }));
 }
 
+/// Render transparent full-size foreground layers for the polish-round
+/// proofs so the compositor script can place them over a busy wallpaper
+/// with an accurate sigma=16 / saturate=1.2 blur estimate.
+fn polish_proofs(dir: &std::path::Path) {
+    use matcha_shell_ui::live_data::BatteryState;
+    use matcha_shell_ui::menubar::dedup_tray_for_bar;
+    use matcha_tray::model::Tooltip;
+    use matcha_tray::{Pixmap, Status};
+    use std::sync::Arc;
+    std::fs::create_dir_all(dir).expect("create polish proof dir");
+    let mut text = TextEngine::new();
+    let mut icons = IconCache::default();
+    let mut tracker = TrayIconTracker::default();
+    let roots = default_icon_roots();
+    let write = |name: &str, scene: &Surface, scale: f32, icons: &mut IconCache, text: &mut TextEngine| {
+        for e in cpu::prewarm_surface(scene, scale, icons) {
+            eprintln!("polish icon warn: {e}");
+        }
+        let img = cpu::render_transparent(scene, scale, icons, text);
+        let path = dir.join(name);
+        img.write_png(&path).expect("write polish proof");
+        println!("polish {} {}x{}", path.display(), img.w, img.h);
+    };
+    let mk_argb = |w: u32, h: u32, draw: &dyn Fn(u32, u32) -> (u8, u8, u8, u8)| -> Pixmap {
+        let mut argb = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let (r, g, b, a) = draw(x, y);
+                argb.extend_from_slice(&[a, r, g, b]);
+            }
+        }
+        Pixmap { width: w, height: h, argb: Arc::from(argb) }
+    };
+    let mk_item = |bus: &str, id: &str, title: &str, icon_name: &str, px: Pixmap, status: Status| TrayItem {
+        key: format!("{bus}/StatusNotifierItem"),
+        bus_name: bus.into(), path: "/StatusNotifierItem".into(),
+        id: id.into(), title: title.into(), category: "ApplicationStatus".into(),
+        status, icon_name: icon_name.into(), icon_theme_path: String::new(),
+        icon_pixmaps: vec![px], attention_icon_name: String::new(),
+        attention_pixmaps: Vec::new(), overlay_icon_name: String::new(),
+        overlay_pixmaps: Vec::new(),
+        tooltip: Tooltip { icon_name: String::new(), title: title.into(), text: String::new() },
+        menu_path: None, item_is_menu: false, window_id: 0,
+    };
+    // 1. Blue microphone (deduped by CC)
+    let mic_px = mk_argb(24, 24, &|x, y| {
+        let (dx, dy) = (x as f32 - 12.0, y as f32 - 10.0);
+        if (dx.abs() < 3.5 && dy.abs() < 5.5) || (dx.abs() < 6.0 && dy > 2.0 && dy < 7.0 && (dx * dx + (dy - 2.0) * (dy - 2.0)).sqrt() > 4.2) || (dx.abs() < 1.3 && y >= 15 && y <= 20) {
+            (86, 156, 255, 255)
+        } else { (0, 0, 0, 0) }
+    });
+    // 2. White sliders/equalizer (EasyEffects/mixer — deduped)
+    let sliders_px = mk_argb(24, 24, &|x, y| {
+        let bar = (x == 6 || x == 7 || x == 12 || x == 13 || x == 18 || x == 19) && y >= 4 && y <= 20;
+        let k1 = x >= 4 && x <= 9 && y >= 7 && y <= 10;
+        let k2 = x >= 10 && x <= 15 && y >= 13 && y <= 16;
+        let k3 = x >= 16 && x <= 21 && y >= 9 && y <= 12;
+        if bar || k1 || k2 || k3 { (245, 245, 245, 255) } else { (0, 0, 0, 0) }
+    });
+    // 3. Teal shield VPN (Surfshark — keep)
+    let vpn_px = mk_argb(24, 24, &|x, y| {
+        let (fx, fy) = (x as f32 - 12.0, y as f32 - 12.0);
+        let in_shape = fy > -9.0 && fy < 9.5 && fx.abs() < (8.0 - (fy + 2.0).max(0.0) * 0.65);
+        let stripe = (fx + fy * 0.6).abs() < 1.8 && fy > -4.0 && fy < 4.5;
+        if in_shape && !stripe { (32, 190, 200, 255) } else if in_shape { (12, 72, 82, 255) } else { (0, 0, 0, 0) }
+    });
+    // 4. Pixel-art green/yellow robot (non-square 28x22 to prove aspect-preserving fit!)
+    let robot_px = mk_argb(28, 22, &|x, y| {
+        if x >= 3 && x <= 24 && y >= 3 && y <= 19 {
+            if y <= 5 || y >= 17 || x <= 5 || x >= 22 { (232, 212, 92, 255) }
+            else if y >= 8 && y <= 11 && ((x >= 8 && x <= 12) || (x >= 15 && x <= 19)) { (28, 30, 34, 255) }
+            else if y == 14 && x >= 10 && x <= 17 { (22, 42, 36, 255) }
+            else { (74, 196, 168, 255) }
+        } else { (0, 0, 0, 0) }
+    });
+    // 5. Pink/white "Vc" (keep)
+    let vc_px = mk_argb(24, 24, &|x, y| {
+        let v = y >= 5 && y <= 13 && ((x as i32 - (5 + (y - 5) as i32 / 2)).abs() <= 1 || (x as i32 - (12 - (y - 5) as i32 / 2)).abs() <= 1);
+        let c = {
+            let (dx, dy) = (x as f32 - 16.5, y as f32 - 15.0);
+            let d = (dx * dx + dy * dy).sqrt();
+            d >= 2.2 && d <= 4.3 && dx < 2.2
+        };
+        if v { (248, 246, 244, 255) } else if c { (238, 78, 128, 255) } else { (0, 0, 0, 0) }
+    });
+    // 6. Antigravity ring mark (keep)
+    let ag_px = mk_argb(24, 24, &|x, y| {
+        let (dx, dy) = (x as f32 - 12.0, y as f32 - 12.0);
+        let d = (dx * dx + dy * dy).sqrt();
+        if (d >= 6.8 && d <= 8.8) || (dx.abs() < 1.1 && dy > -4.8 && dy < 2.2) || (dx.abs() < 1.3 && dy >= 3.2 && dy <= 5.2) {
+            (238, 238, 242, 255)
+        } else { (0, 0, 0, 0) }
+    });
+    // 7. Steam-like crisp monochrome logo (keep)
+    let steam_px = mk_argb(24, 24, &|x, y| {
+        let (dx, dy) = (x as f32 - 12.0, y as f32 - 12.0);
+        let d = (dx * dx + dy * dy).sqrt();
+        let hole = ((x as f32 - 14.5).powi(2) + (y as f32 - 9.5).powi(2)).sqrt() < 2.1;
+        let arm = ((x as f32 - 9.0).powi(2) + (y as f32 - 15.0).powi(2)).sqrt() < 2.4;
+        if d <= 8.5 && !hole && !arm { (232, 234, 238, 255) } else { (0, 0, 0, 0) }
+    });
+
+    let mut cc = ControlCenter::default();
+    cc.wifi = true;
+    cc.wifi_known = true;
+    cc.network_state = NetworkState::WifiConnected;
+    cc.bluetooth = true;
+    cc.bluetooth_known = true;
+    cc.focus = false;
+    cc.dark = true;
+    cc.dark_known = true;
+    cc.brightness = 0.68;
+    cc.brightness_known = true;
+    cc.volume = 0.54;
+    cc.volume_known = true;
+    cc.muted = false;
+    cc.muted_known = true;
+    cc.keyboard_backlight = Some(0.5);
+    cc.keyboard_state = KeyboardState::Known;
+    cc.localsend_available = true;
+    cc.localsend_known = true;
+    cc.controls_live = Some(true);
+    let batt = Some(BatteryStatus { percent: 82, state: BatteryState::Discharging });
+    let status = status_cluster(&cc, batt);
+
+    let full_mix = vec![
+        mk_item(":1.2", "mic-indicator", "Microphone", "audio-input-microphone", mic_px, Status::Active),
+        mk_item(":1.3", "easyeffects", "Easy Effects", "sliders", sliders_px, Status::Active),
+        mk_item(":1.4", "surfshark", "Surfshark", "surfshark", vpn_px, Status::Active),
+        mk_item(":1.5", "bot-helper", "CoolBot", "coolbot", robot_px, Status::Active),
+        mk_item(":1.6", "vc-app", "Vc", "vc", vc_px, Status::Active),
+        mk_item(":1.7", "antigravity", "Antigravity", "antigravity", ag_px, Status::Active),
+        mk_item(":1.8", "steam", "Steam", "steam", steam_px, Status::Active),
+    ];
+    let kept_items: Vec<TrayItem> = dedup_tray_for_bar(&full_mix, &status, &cc).into_iter().cloned().collect();
+    let kept_bar = adapt_bar_tray(&kept_items, &roots, &mut icons, &mut tracker, 2.0);
+    let mut bar_widths = BarWidthCache::default();
+    let bar_content = build_bar_content("Matcha", "Thu Dec 24  6:51 PM", kept_bar, status.clone(), &mut text, &mut bar_widths, 2.0);
+    let hover_state = BarState {
+        hover: Some(BarHit::Tray(":1.7/StatusNotifierItem".into())),
+        open: None,
+    };
+    let (bar_surf, _) = menu_bar_layout(760.0, BarGlass::Scrim, &bar_content, &hover_state);
+    write("raw-menubar-closeup.png", &bar_surf, 2.0, &mut icons, &mut text);
+
+    let mut overflow_items = kept_items.clone();
+    for (i, name) in ["Discord", "Obsidian", "Slack", "Tailscale"].iter().enumerate() {
+        let hue_px = mk_argb(24, 24, &|x, y| {
+            let (dx, dy) = (x as f32 - 12.0, y as f32 - 12.0);
+            if dx * dx + dy * dy <= 64.0 { (120 + (i as u8 * 30), 170, 210, 255) } else { (0, 0, 0, 0) }
+        });
+        overflow_items.push(mk_item(&format!(":1.2{i}"), name, name, "", hue_px, Status::Active));
+    }
+    let ov_bar = adapt_bar_tray(&overflow_items, &roots, &mut icons, &mut tracker, 2.0);
+    let ov_content = build_bar_content("Matcha", "Thu Dec 24  6:51 PM", ov_bar, status, &mut text, &mut bar_widths, 2.0);
+    let (ov_surf, _) = menu_bar_layout(760.0, BarGlass::Scrim, &ov_content, &BarState::default());
+    write("raw-menubar-overflow.png", &ov_surf, 2.0, &mut icons, &mut text);
+
+    let mv = panels::CcMediaView {
+        title: "Midnight Tea",
+        artist: "Nujabes",
+        playing: true,
+        paused: false,
+    };
+    write("raw-cc.png", &panels::control_center_with_state(&cc, false, Some(mv), false, None), 1.0, &mut icons, &mut text);
+    write("raw-cc-edit.png", &panels::control_center_with_state(&cc, false, None, true, None), 1.0, &mut icons, &mut text);
+    let mut cc_un = ControlCenter::default();
+    cc_un.keyboard_state = KeyboardState::Absent;
+    cc_un.localsend_known = true;
+    cc_un.localsend_available = false;
+    cc_un.controls_live = Some(false);
+    write("raw-cc-unavailable.png", &panels::control_center_with_state(&cc_un, false, None, false, None), 1.0, &mut icons, &mut text);
+
+    let widgets = WidgetSnapshot::proof_fixtures();
+    let l_scene = launcher_live_full(
+        &proof_launcher_rows(), 0, &proof_favorites(), true, false, "", true,
+        "Open", Some("Mod+K"), Some(&widgets), None,
+    );
+    write("raw-launcher.png", &l_scene, 1.0, &mut icons, &mut text);
+
+    let search_rows = vec![
+        LauncherRow::new("Files", "Home folder", launcher_icon("files")).kind("Application"),
+        LauncherRow::new("Firefox", "Web browser", launcher_icon("browser")).alias("ff").kind("Application"),
+        LauncherRow::new("Find in Clipboard", "Clipboard History", launcher_icon("clipboard")).alias("clip").kind("Command"),
+        LauncherRow::new("Filter Notifications", "Recent alerts", launcher_icon("command")).kind("Command"),
+        LauncherRow::new("42 * 1.15", "= 48.3", launcher_icon("calc")).kind("Calculator"),
+    ];
+    let s_scene = launcher_live_full(
+        &search_rows, 0, &[], false, false, "fi", false,
+        "Open", Some("Actions Mod+K"), None, None,
+    );
+    write("raw-launcher-search.png", &s_scene, 1.0, &mut icons, &mut text);
+
+    let preview_store = PageStore::default();
+    let preview_data = PageData {
+        clipboard: vec![
+            pg::ClipEntry {
+                id: "1".into(),
+                text: "matcha-shell msg launcher toggle\n# Opens Raycast-inspired shell with Umbriel 52px glass blur and frame-paced spring motion.".into(),
+                pinned: true,
+            },
+            pg::ClipEntry {
+                id: "2".into(),
+                text: "https://github.com/matcha-shell/matcha-design-overhaul".into(),
+                pinned: false,
+            },
+            pg::ClipEntry {
+                id: "3".into(),
+                text: "cargo test --manifest-path shell-ui/Cargo.toml".into(),
+                pinned: false,
+            },
+        ],
+        ..Default::default()
+    };
+    let preview_rows = pg::rows_for(PageId::Clipboard, "", "All Types", &preview_store, &preview_data, Today { year: 2026, month: 12, day: 25 });
+    let p_scene = panels::launcher_page_with_prompt(
+        PageId::Clipboard, &preview_rows, 0, "", 0, false, None, None,
+    );
+    write("raw-launcher-preview.png", &p_scene, 1.0, &mut icons, &mut text);
+
+    let ctx = ActionContext { item_title: Some("Files".into()), is_app: true, ..Default::default() };
+    let mut hint = HintState::default();
+    let menu = ActionsMenu::open(ModkPage::Launcher, &ctx, &mut hint);
+    let mut mk_scene = launcher_live_full(
+        &proof_launcher_rows(), 0, &proof_favorites(), true, false, "", true,
+        "Open", Some("Mod+K"), Some(&widgets), None,
+    );
+    let (mk_w, mk_h) = mk_scene.logical_size;
+    let overlay = panels::modk_menu_titled(&menu.actions, 0, mk_w, mk_h, false, Some("Files"));
+    if let Some(r) = overlay.input_regions.first().copied() {
+        let mut ov_only = Surface {
+            logical_size: (mk_w, mk_h),
+            quads: overlay.quads.clone(),
+            texts: overlay.texts.clone(),
+            icons: overlay.icons.clone(),
+            blur_regions: overlay.blur_regions.clone(),
+            input_regions: overlay.input_regions.clone(),
+            exclusive_zone: -1,
+            overlays: Vec::new(),
+        };
+        let _ = (r, &mut ov_only);
+        write("raw-modk-overlay.png", &ov_only, 1.0, &mut icons, &mut text);
+    }
+    panels::composite_overlay(&mut mk_scene, overlay);
+    write("raw-modk.png", &mk_scene, 1.0, &mut icons, &mut text);
+
+    let solid_scene = launcher_live_full(
+        &proof_launcher_rows(), 0, &proof_favorites(), true, true, "", true,
+        "Open", Some("Mod+K"), Some(&widgets), None,
+    );
+    write("raw-glass-solid.png", &solid_scene, 1.0, &mut icons, &mut text);
+}
+
 #[cfg(test)]
 mod dock_filter_tests {
     use super::*;
@@ -7137,7 +7729,8 @@ mod interaction_regression_tests {
         store.overlay_mut("page:quicklinks").enabled = false;
         let (_, calc) = build_root_entries(&apps, &store, &PageData::default(),
                                            &HashMap::new(), "2 x 2", tday(), &UsageStore::default(), now_unix());
-        assert!(calc.is_empty(), "disabled calc must not claim root");
+        assert!(calc.iter().all(|e| e.row.kind != "Calculator"), "disabled calc must not claim root");
+        assert!(calc.iter().all(|e| !e.row.action.starts_with("fallback:snippet:") && !e.row.action.starts_with("fallback:quicklink:")), "disabled pages must not claim fallbacks");
         let (_, snip) = build_root_entries(&apps, &store, &PageData::default(),
                                            &HashMap::new(), "alpha", tday(), &UsageStore::default(), now_unix());
         assert!(snip.iter().all(|e| !e.row.action.starts_with("snippet:")));

@@ -355,8 +355,8 @@ pub fn layout() -> ControlCenterLayout {
     // No duplicate circles row (edit/personal/dark/localsend repeated
     // pills above); extras live behind Edit Controls.
     let circles: Vec<Rect> = Vec::new();
-    let edit_pill = Rect::new(width / 2.0 - 72.0, 460.0, 144.0, 34.0);
-    let track = |card: Rect| Rect::new(card.x + 16.0, card.y + 30.0, card.w - 32.0, 26.0); // capsule
+    let edit_pill = Rect::new(width / 2.0 - 68.0, 462.0, 136.0, 32.0);
+    let track = |card: Rect| Rect::new(card.x + 16.0, card.y + 34.0, card.w - 32.0, 18.0); // slim macOS capsule
     ControlCenterLayout {
         panel: Rect::new(0.0, 0.0, width, 510.0),
         tiles, tile_icons,
@@ -409,7 +409,7 @@ mod tests {
         assert!(l.volume_track.center_y() > l.volume_card.center_y());
         assert_eq!(l.brightness_track.x - l.brightness_card.x, 16.0);
         assert_eq!(l.brightness_card.right() - l.brightness_track.right(), 16.0);
-        assert_eq!(l.brightness_track.h, 26.0);
+        assert_eq!(l.brightness_track.h, 18.0);
         assert_eq!(slider_fill(l.volume_track, 0.5).w, l.volume_track.w / 2.0);
         assert_eq!(slider_fill(l.volume_track, 2.0).w, l.volume_track.w);
     }

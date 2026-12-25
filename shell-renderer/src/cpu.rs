@@ -70,7 +70,7 @@ fn sd_ring(lx: f32, ly: f32, hw: f32, hh: f32, thickness: f32, progress: f32, is
 
 /// Deterministic wallpaper stand-in: diagonal gradient + soft bands.
 /// Sharp on purpose: blur 52 is Umbriel's, never faked here, so the proof
-/// shows exactly how much the calibrated 0.76 glass lets through unblurred.
+/// shows exactly how much the calibrated 0.62 glass lets through unblurred.
 fn wallpaper(x: u32, y: u32, w: u32, h: u32) -> [u8; 4] {
     let (u, v) = (x as f32 / w.max(1) as f32, y as f32 / h.max(1) as f32);
     let band = ((u * 3.0 + v * 2.0) * std::f32::consts::PI).sin() * 0.5 + 0.5;
@@ -134,6 +134,25 @@ fn render_inner(
             img.rgba[i..i + 4].copy_from_slice(&wallpaper(x, y, w, h));
         }}
     }
+    // 1..3 Base surface pass, then each layered overlay in its own
+    // painter's-order pass so translucent glass reveals underlying layers.
+    paint_surface_pass(img, surface, scale, w, h, cache, text);
+    for ov in &surface.overlays {
+        paint_surface_pass(img, ov, scale, w, h, cache, text);
+    }
+    // Reuse path returns a cheap empty image; caller uses its buffer.
+    Image { w, h, rgba: if reused { Vec::new() } else { std::mem::take(&mut img.rgba) } }
+}
+
+fn paint_surface_pass(
+    img: &mut Image,
+    surface: &Surface,
+    scale: f32,
+    w: u32,
+    h: u32,
+    cache: &mut IconCache,
+    text: &mut TextEngine,
+) {
     // 1. SDF quads
     for q in &surface.quads {
         if q.color.3 <= 0.0 { continue; }
@@ -149,11 +168,25 @@ fn render_inner(
         let (ix1, iy1) = (cx + hw - r, cy + hh - r);
         let is_ring = matches!(q.kind, QuadKind::RingTrack | QuadKind::RingArc);
         let is_arc = q.kind == QuadKind::RingArc;
+        let is_rim = q.kind == QuadKind::Rim;
         let thick = q.thickness * scale;
+        let half_t = thick * 0.5;
+        // Interior fast path: skip pixels strictly inside a hollow rim.
+        let (rim_ix0, rim_iy0) = (cx - hw + r.max(half_t) + 1.0, cy - hh + r.max(half_t) + 1.0);
+        let (rim_ix1, rim_iy1) = (cx + hw - r.max(half_t) - 1.0, cy + hh - r.max(half_t) - 1.0);
         for y in y0..y1 { for x in x0..x1 {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
             let cover = if is_ring {
                 (0.5 - sd_ring(px - cx, py - cy, hw, hh, thick, q.progress, is_arc)).clamp(0.0, 1.0)
+            } else if is_rim {
+                if px > rim_ix0 && px < rim_ix1 && py > rim_iy0 && py < rim_iy1
+                    && px > cx - hw + thick + 1.0 && px < cx + hw - thick - 1.0
+                    && py > cy - hh + thick + 1.0 && py < cy + hh - thick - 1.0
+                {
+                    continue;
+                }
+                let inner_d = sd_round_box(px, py, cx, cy, (hw - half_t).max(0.0), (hh - half_t).max(0.0), (r - half_t).max(0.0));
+                (0.5 - (inner_d.abs() - half_t)).clamp(0.0, 1.0)
             } else if px >= ix0 && px <= ix1 && py >= iy0 && py <= iy1 {
                 1.0
             } else {
@@ -187,8 +220,6 @@ fn render_inner(
     for item in &surface.texts {
         text.draw_cpu(item, scale, w, h, &mut img.rgba);
     }
-    // Reuse path returns a cheap empty image; caller uses its buffer.
-    Image { w, h, rgba: if reused { Vec::new() } else { std::mem::take(&mut img.rgba) } }
 }
 
 fn draw_icon(img: &mut Image, item: &IconItem, icon: &crate::icons::RgbaImage, scale: f32) {
@@ -272,8 +303,11 @@ fn blend(img: &mut Image, x: u32, y: u32, r: f32, g: f32, b: f32, a: f32) {
 
 /// Prewarm every icon a surface needs at `scale` (no pop-in first frame).
 pub fn prewarm_surface(surface: &Surface, scale: f32, cache: &mut IconCache) -> Vec<String> {
-    let keys: Vec<IconKey> = surface.icons.iter()
+    let mut keys: Vec<IconKey> = surface.icons.iter()
         .map(|i| IconKey::new(i.path.clone(), i.raster_px(scale))).collect();
+    for ov in &surface.overlays {
+        keys.extend(ov.icons.iter().map(|i| IconKey::new(i.path.clone(), i.raster_px(scale))));
+    }
     cache.prewarm(&keys)
 }
 
@@ -293,19 +327,21 @@ mod tests {
         let (x, y) = (440, 520);
         let p = img.pixel(x, y);
         let bg = wallpaper(x, y, img.w, img.h);
-        let glass = [0x23u8, 0x25, 0x29];
+        let g = matcha_theme::dark::GLASS_PANEL;
+        let glass = [g.0, g.1, g.2];
         let blend_ch = |g: u8, b: u8, a: f32| -> i32 {
             (g as f32 * a + b as f32 * (1.0 - a)).round() as i32
         };
+        let mut max_old_diff = 0i32;
         for ch in 0..3 {
-            let expected_76 = blend_ch(glass[ch], bg[ch], matcha_theme::GLASS_OPACITY);
-            let old_88 = blend_ch(glass[ch], bg[ch], 0.88);
-            assert!((p[ch] as i32 - expected_76).abs() <= 1,
-                    "ch {ch}: got {}, expected {expected_76} (bg={}, pixel={p:?})",
+            let expected = blend_ch(glass[ch], bg[ch], matcha_theme::GLASS_OPACITY);
+            let old_76 = blend_ch(0x23, bg[ch], 0.76);
+            assert!((p[ch] as i32 - expected).abs() <= 1,
+                    "ch {ch}: got {}, expected {expected} (bg={}, pixel={p:?})",
                     p[ch], bg[ch]);
-            assert!((p[ch] as i32 - old_88).abs() >= 3,
-                    "ch {ch}: pixel {p:?} must be distinct from old 0.88 ({old_88})");
+            max_old_diff = max_old_diff.max((p[ch] as i32 - old_76).abs());
         }
+        assert!(max_old_diff >= 4, "pixel {p:?} must be distinct from old 0.76/#232529 (max diff {max_old_diff})");
         let c = img.pixel(2, 2);
         assert!(c[2] > 90, "corner should show wallpaper {c:?}");
     }
@@ -315,7 +351,8 @@ mod tests {
         let (mut cache, mut text) = engines();
         prewarm_surface(&s, 1.0, &mut cache);
         let img = render(&s, 1.0, &mut cache, &mut text);
-        assert_eq!(img.pixel(440, 520), [0x23, 0x25, 0x29, 255]);
+        let g = matcha_theme::dark::GLASS_PANEL;
+        assert_eq!(img.pixel(440, img.h - 20), [g.0, g.1, g.2, 255]);
     }
     #[test]
     fn real_text_and_icons_draw_pixels() {

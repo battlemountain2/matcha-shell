@@ -6,7 +6,7 @@
 //! and the CPU rasterizer mirrors the WGSL SDF math for pixel proofs on
 //! machines with no adapter (this VM has no /dev/dri).
 //!
-//! Locked decisions honored: frosted glass calibrated 0.76 (solid 1.0 toggle),
+//! Locked decisions honored: frosted glass calibrated 0.62 (solid 1.0 toggle),
 //! blur 52 is Umbriel's job (we publish blur regions, never blur in wgpu),
 //! dock magnification peak 1.4, clear menu bar default, Raycast launcher
 //! with subtle Mod+K on first screen only, existing apps keep real/Breeze
@@ -18,7 +18,7 @@
 //! installed (this VM) cosmic-text falls back to system sans/mono and
 //! `text::TextEngine::font_report` says exactly what matched.
 
-use matcha_theme::{dock_scale, DARK, GLASS_OPACITY};
+use matcha_theme::{dock_scale, DARK, GLASS_OPACITY, MODK_GLASS_OPACITY};
 #[cfg(test)]
 use matcha_theme::GLASS_ALPHA;
 
@@ -58,7 +58,7 @@ impl Color {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QuadKind { Glass, Solid, Icon, Dot, Selection, Hairline, TextBar, RingTrack, RingArc }
+pub enum QuadKind { Glass, Solid, Icon, Dot, Selection, Hairline, TextBar, RingTrack, RingArc, Rim }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quad {
@@ -84,6 +84,12 @@ impl Quad {
         Self { rect, radius: 0.0, color, kind: QuadKind::RingArc,
                thickness: thickness.max(1.0), progress: progress.clamp(0.0, 1.0) }
     }
+    /// Hollow rounded-rect hairline rim (zero interior fill, so it never
+    /// stacks opacity over translucent glass).
+    pub fn rim(rect: Rect, radius: f32, thickness: f32, color: Color) -> Self {
+        Self { rect, radius: radius.min(rect.w / 2.0).min(rect.h / 2.0), color,
+               kind: QuadKind::Rim, thickness: thickness.max(0.5), progress: 0.0 }
+    }
 }
 
 /// A surface's full render contract for Umbriel: draw list + blur region +
@@ -105,11 +111,14 @@ pub struct TextItem {
     pub align_center: bool,
     /// Optional logical-px clip rect honored on both CPU and GPU backends.
     pub clip: Option<Rect>,
+    /// Optional search query whose fuzzy-matched characters render highlighted.
+    pub highlight: Option<String>,
 }
 impl TextItem {
     pub fn new(x: f32, y: f32, w: f32, text: &str, size: f32, color: Color) -> Self {
         Self { x, y, w, text: text.to_string(), size, weight: 400, mono: false,
-               emoji: false, color, align_right: false, align_center: false, clip: None }
+               emoji: false, color, align_right: false, align_center: false,
+               clip: None, highlight: None }
     }
     pub fn weight(mut self, w: u16) -> Self { self.weight = w; self }
     pub fn mono(mut self) -> Self { self.mono = true; self }
@@ -117,6 +126,11 @@ impl TextItem {
     pub fn right(mut self) -> Self { self.align_right = true; self }
     pub fn center(mut self) -> Self { self.align_center = true; self }
     pub fn clip(mut self, r: Rect) -> Self { self.clip = Some(r); self }
+    pub fn highlight(mut self, q: &str) -> Self {
+        let q = q.trim();
+        if !q.is_empty() { self.highlight = Some(q.to_string()); }
+        self
+    }
 }
 
 /// One icon texture quad. `path` is the real icon file (Breeze SVG for
@@ -162,6 +176,10 @@ pub struct Surface {
     pub blur_regions: Vec<Rect>,
     pub input_regions: Vec<Rect>,
     pub exclusive_zone: i32,
+    /// Layered overlay surfaces (e.g. Mod+K floating glass panel) rendered
+    /// in their own painter's-order pass (quads -> icons -> texts) ON TOP of
+    /// the base surface so translucent glass reveals underlying rows/icons.
+    pub overlays: Vec<Surface>,
 }
 
 impl Surface {
@@ -181,6 +199,50 @@ impl Surface {
         for i in &mut self.icons { i.rect.x += dx; i.rect.y += dy; }
         for r in self.blur_regions.iter_mut().chain(self.input_regions.iter_mut()) {
             r.x += dx; r.y += dy;
+        }
+        for ov in &mut self.overlays {
+            ov.offset(dx, dy);
+        }
+    }
+    /// Multiplies opacity across every quad, icon, text, and overlay on this
+    /// surface (used for smooth open/close/transition fades).
+    pub fn scale_alpha(&mut self, factor: f32) {
+        let f = factor.clamp(0.0, 1.0);
+        if (f - 1.0).abs() < 1e-4 { return; }
+        for q in &mut self.quads { q.color.3 *= f; }
+        for t in &mut self.texts { t.color.3 *= f; }
+        for i in &mut self.icons { i.opacity *= f; }
+        for ov in &mut self.overlays { ov.scale_alpha(f); }
+    }
+    /// Uniformly scales geometry around `(cx, cy)` (used for spring open/close).
+    pub fn scale_about(&mut self, cx: f32, cy: f32, s: f32) {
+        if (s - 1.0).abs() < 1e-4 { return; }
+        let sr = |r: &mut Rect| {
+            r.x = cx + (r.x - cx) * s;
+            r.y = cy + (r.y - cy) * s;
+            r.w *= s;
+            r.h *= s;
+        };
+        for q in &mut self.quads {
+            sr(&mut q.rect);
+            q.radius *= s;
+            q.thickness *= s;
+        }
+        for i in &mut self.icons {
+            sr(&mut i.rect);
+        }
+        for t in &mut self.texts {
+            t.x = cx + (t.x - cx) * s;
+            t.y = cy + (t.y - cy) * s;
+            t.w *= s;
+            t.size *= s;
+            if let Some(c) = &mut t.clip { sr(c); }
+        }
+        for r in self.blur_regions.iter_mut().chain(self.input_regions.iter_mut()) {
+            sr(r);
+        }
+        for ov in &mut self.overlays {
+            ov.scale_about(cx, cy, s);
         }
     }
     pub fn buffer_size(&self, scale: f32) -> (u32, u32) {
@@ -223,6 +285,11 @@ impl FrameScheduler {
 pub fn glass_color(solid: bool) -> Color {
     let c = Color::from_rgba(DARK.glass_panel);
     if solid { c.with_alpha(1.0) } else { c.with_alpha(GLASS_OPACITY) }
+}
+pub fn modk_glass_color(solid: bool) -> Color {
+    let m = matcha_theme::dark::GLASS_MODK;
+    let c = Color(m.0 as f32 / 255.0, m.1 as f32 / 255.0, m.2 as f32 / 255.0, 1.0);
+    if solid { c.with_alpha(1.0) } else { c.with_alpha(MODK_GLASS_OPACITY) }
 }
 pub fn edge_color() -> Color { Color::from_rgba(DARK.glass_edge).with_alpha(0.55) }
 
@@ -287,10 +354,17 @@ fn sd_ring(p: vec2<f32>, half: vec2<f32>, thickness: f32, progress: f32, is_arc:
   let cap1 = vec2(sin(sweep) * r, -cos(sweep) * r);
   return min(length(p - cap0), length(p - cap1)) - half_t;
 }
+fn sd_box_rim(p: vec2<f32>, half: vec2<f32>, radius: f32, thickness: f32) -> f32 {
+  let half_t = thickness * 0.5;
+  let d = sd_round_box(p, half - vec2(half_t), max(radius - half_t, 0.0));
+  return abs(d) - half_t;
+}
 @fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   var d: f32;
   if (in.params.x < 0.5) {
     d = sd_round_box(in.local, in.half, in.radius);
+  } else if (in.params.x > 2.5) {
+    d = sd_box_rim(in.local, in.half, in.radius, in.params.y);
   } else {
     d = sd_ring(in.local, in.half, in.params.y, in.params.z, in.params.x > 1.5);
   }
@@ -357,11 +431,13 @@ mod tests {
     use super::*;
     #[test]
     fn locked_tokens_flow_into_glass() {
-        // Brayan 2026-12-24: 0.88 too opaque vs Raycast; calibrated to 0.76.
-        assert_eq!(GLASS_OPACITY, 0.76);
-        assert_eq!(GLASS_ALPHA, 194);
+        // Raycast calibration (polish round): #131417 at 0.62 panel glass, 0.82 Mod+K.
+        assert_eq!(GLASS_OPACITY, 0.68);
+        assert_eq!(GLASS_ALPHA, 173);
         assert!((glass_color(false).3 - GLASS_OPACITY).abs() < 1e-6);
         assert_eq!(glass_color(true).3, 1.0, "solid toggle");
+        assert!((modk_glass_color(false).3 - MODK_GLASS_OPACITY).abs() < 1e-6);
+        assert_eq!(modk_glass_color(true).3, 1.0, "solid toggle");
         assert!((dock_scale(0.0) - 1.4).abs() < 1e-6);
     }
     #[test]

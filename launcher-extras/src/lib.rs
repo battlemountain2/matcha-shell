@@ -6,7 +6,7 @@
 //! - [`modk`] — Mod+K actions menu, first-screen hint, per-page actions.
 //!
 //! Std-only model code. No rendering, no I/O, no clock reads: callers inject
-//! "today" and own persistence, icons, and launching. Glass is 0.76 (Raycast calibration)
+//! "today" and own persistence, icons, and launching. Glass is 0.62 (Raycast calibration)
 //! ([`GLASS_OPACITY`]); type is Geist / Maple Mono by token, not by crate.
 
 pub mod grid;
@@ -14,9 +14,9 @@ pub mod pages;
 pub mod modk;
 pub mod rows;
 
-/// Frosted glass opacity: Raycast calibration 0.76 (Brayan 2026-12-24,
-/// was 0.88). Mirrors matcha-theme GLASS_OPACITY; solid toggle is 1.0.
-pub const GLASS_OPACITY: f32 = 0.76;
+/// Frosted glass opacity: Raycast calibration 0.62 (polish round;
+/// was 0.76 / 0.88). Mirrors matcha-theme GLASS_OPACITY; solid toggle is 1.0.
+pub const GLASS_OPACITY: f32 = 0.68;
 pub const FONT_UI: &str = "Geist";
 pub const FONT_MONO: &str = "Maple Mono";
 

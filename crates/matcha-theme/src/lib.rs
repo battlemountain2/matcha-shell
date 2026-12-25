@@ -1,7 +1,7 @@
 //! Design tokens. Single source: tokens/tokens.toml at the repo root,
 //! generated into src/tokens.rs, assets/tokens.css, assets/tokens.json by
 //! tools/gen_tokens.py. Edit the TOML, never the generated files.
-//! Dark first. Glass is frosted at calibrated 0.76 opacity (solid 1.0 toggle),
+//! Dark first. Glass is frosted at calibrated 0.68 opacity (solid 1.0 toggle),
 //! blur 52px panel reference; content opaque.
 
 pub mod tokens;
@@ -62,18 +62,24 @@ mod tests {
 
     #[test]
     fn locked_glass_tokens() {
-        // Brayan 2026-12-24: 0.88 too opaque vs Raycast; calibrated to 0.76 glass
-        // with <=0.06 card wash, ~0.10 selection, subtle hairlines, 0.32 bar scrim.
-        assert_eq!(GLASS_OPACITY, 0.76);
-        assert_eq!(DARK.glass_opacity, 0.76);
+        // Raycast calibration (polish round iter 3): near-black #0E0F12 at 0.68 panel glass,
+        // 0.56 translucent layered Mod+K glass (#1A1C22), <=0.06 card wash, 0.11 selection, 0.38 bar scrim.
+        assert_eq!(GLASS_OPACITY, 0.68);
+        assert_eq!(DARK.glass_opacity, 0.68);
+        assert_eq!(MODK_GLASS_OPACITY, 0.68);
+        assert_eq!(MODK_GLASS_ALPHA, 173);
         assert_eq!(SOLID_OPACITY, 1.0);
-        // Alpha byte is the nearest 8-bit step to 0.76.
-        assert!((f32::from(GLASS_ALPHA) / 255.0 - 0.76).abs() < 0.002);
+        // Alpha byte is the nearest 8-bit step to 0.68.
+        assert!((f32::from(GLASS_ALPHA) / 255.0 - 0.68).abs() < 0.002);
         assert_eq!(DARK.glass_panel.3, GLASS_ALPHA);
         assert_eq!(DARK.glass_sidebar.3, GLASS_ALPHA);
+        assert_eq!(dark::GLASS_PANEL, (0x0E, 0x0F, 0x12));
+        assert_eq!(dark::GLASS_MODK, (0x1A, 0x1C, 0x22));
         assert!(PANEL_CARD_ALPHA <= 0.06);
-        assert_eq!(PANEL_SELECTION_ALPHA, 0.10);
-        assert_eq!(BAR_SCRIM_ALPHA, 0.32);
+        assert_eq!(PANEL_SELECTION_ALPHA, 0.11);
+        assert_eq!(PANEL_RIM_ALPHA, 0.12);
+        assert_eq!(MODK_RIM_ALPHA, 0.22);
+        assert_eq!(BAR_SCRIM_ALPHA, 0.38);
         assert_eq!(BLUR_PANEL_PX, 52.0);
         assert_eq!(DARK.blur_panel_px, 52.0);
     }

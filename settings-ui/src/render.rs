@@ -334,7 +334,7 @@ pub fn settings_html(mode: Mode) -> String {
              <div class=\"s\">{solid_s}</div></div>{solid_toggle}</div>\
            <div class=\"row\" style=\"height:46px\"><div class=\"grow\"><div class=\"t\">{frost_t}</div>\
              <div class=\"s\">Fixed. Solid background turns it off.</div></div>\
-             <span class=\"value mono\">88%</span></div>\
+             <span class=\"value mono\">68%</span></div>\
            <div class=\"row\" style=\"height:48px\"><div class=\"grow\"><div class=\"t\">Menu bar</div></div>{menu_seg}</div>\
          </div>\
          <div class=\"section\">Launcher density</div>\
@@ -585,7 +585,7 @@ mod tests {
     fn sidebar_opacity_baked_per_mode() {
         assert!(settings_html(Mode::Dark).contains("rgba(30,31,35,0.62)"));
         assert!(settings_html(Mode::Light).contains("rgba(236,233,225,0.55)"));
-        assert!(settings_html(Mode::Dark).contains("88%"));
+        assert!(settings_html(Mode::Dark).contains("68%"));
     }
 
     #[test]

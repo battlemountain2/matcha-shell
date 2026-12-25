@@ -6,7 +6,7 @@
 //!
 //! Std-only, no rendering, no IPC: state machines + layout geometry that
 //! shell-renderer draws and the daemon feeds. Calibrated tokens: glass
-//! opacity 0.76, Geist UI, Maple Mono numbers, control center 420px.
+//! opacity 0.62, Geist UI, Maple Mono numbers, control center 420px.
 
 pub mod calendar;
 pub mod control_center;
@@ -14,6 +14,7 @@ pub mod geometry;
 pub mod notifications;
 pub mod overview;
 pub mod probe;
+pub mod slider_writer;
 pub mod sound;
 pub mod system_controls;
 pub mod tokens;
@@ -25,13 +26,19 @@ mod tests {
 
     #[test]
     fn locked_tokens() {
-        // Brayan 2026-12-24: 0.88 too opaque vs Raycast; mirrored at 0.76.
-        assert_eq!(GLASS_OPACITY, 0.76);
-        assert!((f32::from(GLASS_ALPHA) / 255.0 - 0.76).abs() < 0.002);
+        // Raycast calibration (polish round iter 3): 0.68 panel glass, 0.56 layered Mod+K.
+        assert_eq!(GLASS_OPACITY, 0.68);
+        assert!((f32::from(GLASS_ALPHA) / 255.0 - 0.68).abs() < 0.002);
+        assert_eq!(MODK_GLASS_OPACITY, 0.68);
+        assert_eq!(MODK_GLASS_ALPHA, 173);
         assert_eq!(SOLID_OPACITY, 1.0);
         assert!(PANEL_CARD_ALPHA <= 0.06);
-        assert_eq!(PANEL_SELECTION_ALPHA, 0.10);
-        assert_eq!(BAR_SCRIM_ALPHA, 0.32);
+        assert_eq!(PANEL_SELECTION_ALPHA, 0.11);
+        assert_eq!(PANEL_RIM_ALPHA, 0.12);
+        assert_eq!(MODK_RIM_ALPHA, 0.22);
+        assert_eq!(BAR_SCRIM_ALPHA, 0.38);
+        assert_eq!(dark::GLASS_PANEL, (0x0E, 0x0F, 0x12));
+        assert_eq!(dark::GLASS_MODK, (0x1A, 0x1C, 0x22));
         assert_eq!(FONT_UI, "Geist");
         assert_eq!(FONT_MONO, "Maple Mono");
         assert_eq!(metric::CONTROL_CENTER_WIDTH, 420.0);

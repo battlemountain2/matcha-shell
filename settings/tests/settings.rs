@@ -10,7 +10,7 @@ fn defaults_match_locked_decisions() {
     let cfg = Config::default();
     assert_eq!(cfg.mode, Mode::Dark, "dark first");
     assert!(!cfg.solid_background, "frosted by default, Solid is the toggle");
-    assert_eq!(cfg.frosted_opacity, 0.76);
+    assert_eq!(cfg.frosted_opacity, 0.68);
     assert_eq!(cfg.frosted_opacity, FROSTED_OPACITY);
     assert_eq!(cfg.menu_bar, MenuBar::Clear, "clear menu bar default");
     assert_eq!(cfg.density, Density::Airy, "Airy two-line default");
@@ -21,7 +21,7 @@ fn defaults_match_locked_decisions() {
     assert!(cfg.local_only, "plugins local-only");
     assert!(!cfg.sidebar_collapsed);
     assert!(cfg.collapsed_groups.is_empty());
-    assert_eq!(cfg.effective_opacity(), 0.76);
+    assert_eq!(cfg.effective_opacity(), 0.68);
     cfg.validate().unwrap();
 }
 
@@ -93,10 +93,13 @@ fn rejected(src: &str) -> String {
 }
 
 #[test]
-fn rejects_opacity_other_than_fixed_088() {
+fn rejects_opacity_other_than_fixed_062() {
     let msg = rejected("[appearance]\nfrosted_opacity = 0.70\n");
-    assert!(msg.contains("fixed at 0.76"), "{msg}");
+    assert!(msg.contains("fixed at 0.68"), "{msg}");
     assert!(msg.contains("solid_background"), "{msg}");
+    // Legacy calibrated values normalize cleanly.
+    assert_eq!(Config::from_toml("[appearance]\nfrosted_opacity = 0.88\n").unwrap().frosted_opacity, 0.68);
+    assert_eq!(Config::from_toml("[appearance]\nfrosted_opacity = 0.76\n").unwrap().frosted_opacity, 0.68);
 }
 
 #[test]
@@ -190,7 +193,7 @@ fn every_config_key_has_a_control() {
 #[test]
 fn locked_controls_carry_their_reasons() {
     let opacity = control("appearance.frosted_opacity").unwrap();
-    assert!(opacity.disabled_reason.contains("88%"));
+    assert!(opacity.disabled_reason.contains("68%"));
     let local = control("plugins.local_only").unwrap();
     assert!(local.disabled_reason.contains("Locked on"));
 }

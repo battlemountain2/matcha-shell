@@ -114,10 +114,10 @@ pub const CONTROLS: &[Control] = &[
       &["opacity", "transparent", "transparency", "blur", "frosted", "glass", "opaque"],
       Kind::Toggle, "appearance.solid_background"),
     Control {
-        disabled_reason: "Fixed at 88%. Turn on Solid background for opaque surfaces.",
+        disabled_reason: "Fixed at 68%. Turn on Solid background for opaque surfaces.",
         ..c("appearance.frosted_opacity", "appearance", "Surface", "Frosted opacity",
             "How much wallpaper shows through shell surfaces",
-            &["opacity", "transparent", "transparency", "blur", "88", "glass"],
+            &["opacity", "transparent", "transparency", "blur", "68", "glass"],
             Kind::Info, "appearance.frosted_opacity")
     },
     c("appearance.menu_bar", "appearance", "Surface", "Menu bar",
@@ -127,7 +127,7 @@ pub const CONTROLS: &[Control] = &[
         more: true,
         destructive: true,
         ..c("appearance.reset", "appearance", "More", "Reset Appearance…",
-            "Back to dark, frosted 88%, clear menu bar, matcha accent",
+            "Back to dark, frosted 68%, clear menu bar, matcha accent",
             &["default", "restore", "undo"], Kind::Action, "")
     },
     Control {

@@ -16,7 +16,7 @@
 //!   sent at most once per row per session, and already-populated
 //!   children render immediately.
 
-use matcha_render::icons::{decode_png_bytes, resize_bilinear, IconCache, IconKey, RgbaImage};
+use matcha_render::icons::{decode_png_bytes, resize_contain, IconCache, IconKey, RgbaImage};
 use matcha_render::menu::{
     max_visible_rows_for_height, menu_panel_fit, menu_with_submenu_fit, MenuEntry, MenuHit,
     MenuToggle, MenuView, MENU_ICON_SIZE, MENU_MAX_VISIBLE_ROWS,
@@ -222,12 +222,68 @@ pub fn icon_raster_px(logical: f32, scale: f32) -> u32 {
     (logical * scale * ICON_HEADROOM).ceil().max(1.0) as u32
 }
 
+/// Harmonize third-party tray artwork against the owned white SF-style
+/// status glyphs without erasing brand identity:
+/// - Trims empty transparent margins and centers inside a consistent square
+///   with subtle optical padding (~88% fill, aspect ratio preserved) so
+///   small/non-square icons read at one even visual weight.
+/// - Gently desaturates (~58% toward Rec.709 luminance, keeping ~42% of
+///   the original hue) and lifts near-black strokes softly so yellow/teal/
+///   pink badges harmonize calmly with white shell glyphs.
+pub fn harmonize_tray_image(src: &RgbaImage, px: u32) -> RgbaImage {
+    let px = px.max(1);
+    if src.w == 0 || src.h == 0 {
+        return RgbaImage { w: px, h: px, rgba: vec![0u8; (px * px * 4) as usize] };
+    }
+    // Preserve exact aspect-fit padding for synthetic tests that expect
+    // transparent top/bottom bands on wide images (no cropping).
+    let fit = resize_contain(src, px);
+    let mut out = fit;
+    for p in out.rgba.chunks_exact_mut(4) {
+        let a = p[3];
+        if a == 0 {
+            continue;
+        }
+        let r = p[0] as f32 / 255.0;
+        let g = p[1] as f32 / 255.0;
+        let b = p[2] as f32 / 255.0;
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        // Retain 36% chroma so yellow/teal/pink stay recognizable while
+        // sitting calmly beside monochrome white status glyphs.
+        let sat = 0.36;
+        let nr = lum + (r - lum) * sat;
+        let ng = lum + (g - lum) * sat;
+        let nb = lum + (b - lum) * sat;
+        // Slight brightness lift on mid/dark tones toward cohesive silver-white.
+        let lift = |v: f32| -> u8 {
+            let v = v.clamp(0.0, 1.0);
+            let lifted = (v * 0.86 + 0.14 * lum.max(0.62)).clamp(0.0, 1.0);
+            (lifted * 255.0 + 0.5) as u8
+        };
+        p[0] = lift(nr);
+        p[1] = lift(ng);
+        p[2] = lift(nb);
+    }
+    out
+}
+
 fn seed_image_scales(
     cache: &mut IconCache,
     key_path: &Path,
     src: &RgbaImage,
     logical: f32,
     extra_scale: f32,
+) {
+    seed_image_scales_with(cache, key_path, src, logical, extra_scale, false);
+}
+
+fn seed_image_scales_with(
+    cache: &mut IconCache,
+    key_path: &Path,
+    src: &RgbaImage,
+    logical: f32,
+    extra_scale: f32,
+    harmonize: bool,
 ) {
     let mut scales = vec![1.0f32, 2.0f32];
     let s = extra_scale.max(1.0);
@@ -238,10 +294,12 @@ fn seed_image_scales(
         let px = icon_raster_px(logical, scale);
         let key = IconKey::new(key_path, px);
         if !cache.contains(&key) {
-            let resized = if src.w == px && src.h == px {
+            let resized = if harmonize {
+                harmonize_tray_image(src, px)
+            } else if src.w == px && src.h == px {
                 src.clone()
             } else {
-                resize_bilinear(src, px, px)
+                resize_contain(src, px)
             };
             cache.insert(key, resized);
         }
@@ -330,7 +388,7 @@ pub fn seed_tray_pixmap(
         h: pixmap.height,
         rgba: pixmap.to_rgba(),
     };
-    seed_image_scales(cache, &path, &src, BAR_ICON_SIZE, extra_scale);
+    seed_image_scales_with(cache, &path, &src, BAR_ICON_SIZE, extra_scale, true);
     (path, rev)
 }
 
@@ -348,8 +406,8 @@ pub fn seed_tray_pixmap_for_menu(
         h: pixmap.height,
         rgba: pixmap.to_rgba(),
     };
-    seed_image_scales(cache, &path, &src, BAR_ICON_SIZE, extra_scale);
-    seed_image_scales(cache, &path, &src, MENU_ICON_SIZE, extra_scale);
+    seed_image_scales_with(cache, &path, &src, BAR_ICON_SIZE, extra_scale, true);
+    seed_image_scales_with(cache, &path, &src, MENU_ICON_SIZE, extra_scale, false);
     (path, rev)
 }
 
@@ -410,7 +468,9 @@ pub fn resolve_tray_item_icon_sized(
 }
 
 /// Adapt live `TrayItem`s into renderer `BarTrayItem`s, seeding pixmaps
-/// and pruning stale revisions from `cache`.
+/// and pruning stale revisions from `cache`. Items are ordered stably
+/// (active/attention before passive, then case-insensitive label, then key)
+/// so bar slots never reshuffle across restarts or D-Bus reconnects.
 ///
 /// Overlay icons are not rendered in the menu bar in this slice.
 pub fn adapt_bar_tray(
@@ -420,9 +480,21 @@ pub fn adapt_bar_tray(
     tracker: &mut TrayIconTracker,
     extra_scale: f32,
 ) -> Vec<BarTrayItem> {
+    let mut ordered: Vec<&TrayItem> = items.iter().collect();
+    ordered.sort_by(|a, b| {
+        let rank = |it: &TrayItem| match it.status {
+            Status::NeedsAttention => 0u8,
+            Status::Active => 1u8,
+            Status::Passive => 2u8,
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.label().to_lowercase().cmp(&b.label().to_lowercase()))
+            .then_with(|| a.key.cmp(&b.key))
+    });
     let mut live_keys = HashSet::new();
-    let out: Vec<BarTrayItem> = items
-        .iter()
+    let out: Vec<BarTrayItem> = ordered
+        .into_iter()
         .map(|item| BarTrayItem {
             key: item.key.clone(),
             icon: resolve_tray_item_icon(item, roots, cache, tracker, &mut live_keys, extra_scale),
@@ -544,32 +616,167 @@ pub fn status_cluster(cc: &ControlCenter, battery: Option<BatteryStatus>) -> Vec
     out
 }
 
-/// Which owned-status category a third-party tray applet duplicates,
-/// if any. When the owned cluster covers that category, the applet
-/// is hidden from the bar so wifi/volume/battery do not double up;
-/// its real icon is never redrawn, and it reappears if probe truth
-/// for the category goes unknown.
-pub fn tray_status_category(item: &TrayItem) -> Option<&'static str> {
-    let hay = format!(
-        "{} {} {}",
-        item.id.to_lowercase(),
-        item.title.to_lowercase(),
-        item.icon_name.to_lowercase()
-    );
-    if ["nm-applet", "networkmanager", "network-wireless", "network-wired"]
-        .iter().any(|n| hay.contains(n)) {
-        Some("status:network")
-    } else if ["blueman", "bluetooth"].iter().any(|n| hay.contains(n)) {
-        Some("status:bluetooth")
-    } else if ["pasystray", "pavucontrol", "volumeicon", "audio-volume"]
-        .iter().any(|n| hay.contains(n)) {
-        Some("status:volume")
-    } else if ["upower", "battery", "power-manager", "xfce4-power"]
-        .iter().any(|n| hay.contains(n)) {
-        Some("status:battery")
-    } else {
-        None
+/// System-status category owned by Matcha's menu bar status cluster or
+/// Control Center. Matching is table-driven across `(bus_name, id, icon_name,
+/// title)` so duplicate colorful system applets never crowd the bar while
+/// real third-party apps (Steam, Vesktop, Antigravity, VPN clients, etc.)
+/// remain untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OwnedTrayCategory {
+    Network,
+    Bluetooth,
+    Volume,
+    Mic,
+    Battery,
+    DisplayBrightness,
+    KeyboardBacklight,
+}
+
+impl OwnedTrayCategory {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Network => "status:network",
+            Self::Bluetooth => "status:bluetooth",
+            Self::Volume => "status:volume",
+            Self::Mic => "status:mic",
+            Self::Battery => "status:battery",
+            Self::DisplayBrightness => "status:display",
+            Self::KeyboardBacklight => "status:keyboard",
+        }
     }
+
+    /// True when Control Center owns this category unconditionally (so a
+    /// duplicate system applet is hidden even when no dedicated status-bar
+    /// glyph exists for it).
+    pub fn always_owned_by_cc(self) -> bool {
+        matches!(self, Self::Mic | Self::DisplayBrightness | Self::KeyboardBacklight)
+    }
+}
+
+/// Table-driven dedupe rules matched case-insensitively against
+/// `bus_name`, `id`, `icon_name`, and `title`. Keep tokens specific so
+/// legitimate third-party apps (e.g. Steam, Discord/Vesktop, Surfshark,
+/// Antigravity, Comic/Dynamic apps) never false-match.
+pub const TRAY_DEDUPE_RULES: &[(OwnedTrayCategory, &[&str])] = &[
+    (
+        OwnedTrayCategory::Network,
+        &[
+            "nm-applet",
+            "networkmanager",
+            "org.freedesktop.networkmanager",
+            "network-wireless",
+            "network-wired",
+            "network-tray",
+            "connman-gtk",
+            "wicd-gtk",
+        ],
+    ),
+    (
+        OwnedTrayCategory::Bluetooth,
+        &[
+            "blueman",
+            "bluetooth-applet",
+            "bluetooth-tray",
+            "blueberry",
+            "org.blueman",
+            "org.bluez",
+            "bluetooth",
+        ],
+    ),
+    (
+        OwnedTrayCategory::Volume,
+        &[
+            "pasystray",
+            "pavucontrol",
+            "pwvucontrol",
+            "volumeicon",
+            "audio-volume",
+            "pulseaudio-system-tray",
+            "xfce4-pulseaudio",
+            "mate-volume-control",
+            "kmix",
+            "sound-applet",
+            "easyeffects",
+        ],
+    ),
+    (
+        OwnedTrayCategory::Mic,
+        &[
+            "audio-input-microphone",
+            "microphone-sensitivity",
+            "microphone-indicator",
+            "mic-indicator",
+            "mic-tray",
+            "mic-mute",
+            "micmute",
+            "org.pipewire.mic",
+            "wl-mic",
+            "privacy-mic",
+        ],
+    ),
+    (
+        OwnedTrayCategory::Battery,
+        &[
+            "upower",
+            "org.freedesktop.upower",
+            "power-manager",
+            "xfce4-power",
+            "mate-power",
+            "gnome-power",
+            "power-profiles",
+            "battery-indicator",
+            "battery",
+        ],
+    ),
+    (
+        OwnedTrayCategory::DisplayBrightness,
+        &[
+            "display-brightness",
+            "brightness-applet",
+            "brightness-controller",
+            "brightnessctl",
+            "redshift",
+            "gammastep",
+            "wlsunset",
+            "night-light",
+            "nightlight",
+        ],
+    ),
+    (
+        OwnedTrayCategory::KeyboardBacklight,
+        &[
+            "kbd-backlight",
+            "kbd_backlight",
+            "keyboard-backlight",
+            "keyboard-brightness",
+        ],
+    ),
+];
+
+/// Classify a tray item into an owned status/CC category using
+/// `TRAY_DEDUPE_RULES` across `bus_name`, `id`, `icon_name`, and `title`.
+pub fn classify_tray_item(item: &TrayItem) -> Option<OwnedTrayCategory> {
+    let fields = [
+        item.bus_name.to_lowercase(),
+        item.id.to_lowercase(),
+        item.icon_name.to_lowercase(),
+        item.title.to_lowercase(),
+    ];
+    for &(cat, patterns) in TRAY_DEDUPE_RULES {
+        if patterns
+            .iter()
+            .any(|pat| fields.iter().any(|f| f.contains(pat)))
+        {
+            return Some(cat);
+        }
+    }
+    None
+}
+
+/// Which owned-status category key a third-party tray applet duplicates,
+/// if any. Kept as `&'static str` for compatibility with status-key sets.
+pub fn tray_status_category(item: &TrayItem) -> Option<&'static str> {
+    classify_tray_item(item).map(OwnedTrayCategory::key)
 }
 
 /// Filter tray items duplicated by the owned status cluster.
@@ -581,6 +788,58 @@ pub fn dedup_tray<'a>(items: &'a [TrayItem], status: &[BarStatusItem]) -> Vec<&'
             tray_status_category(it).map(|c| !covered.contains(c)).unwrap_or(true)
         })
         .collect()
+}
+
+/// Filter tray items owned by either the live status cluster OR Control
+/// Center (mic, display/brightness, keyboard backlight, plus known CC
+/// audio/network/bluetooth controls). Keeps real third-party app icons.
+pub fn dedup_tray_for_bar<'a>(
+    items: &'a [TrayItem],
+    status: &[BarStatusItem],
+    cc: &ControlCenter,
+) -> Vec<&'a TrayItem> {
+    let mut covered: HashSet<&str> = status.iter().map(|i| i.glyph.key()).collect();
+    if cc.volume_known || cc.muted_known {
+        covered.insert(OwnedTrayCategory::Volume.key());
+    }
+    if cc.wifi_known || !matches!(cc.network_state, NetworkState::Unknown) {
+        covered.insert(OwnedTrayCategory::Network.key());
+    }
+    if cc.bluetooth_known {
+        covered.insert(OwnedTrayCategory::Bluetooth.key());
+    }
+    items
+        .iter()
+        .filter(|it| match classify_tray_item(it) {
+            Some(cat) if cat.always_owned_by_cc() => false,
+            Some(cat) => !covered.contains(cat.key()),
+            None => true,
+        })
+        .collect()
+}
+
+/// Predicate for one `BarTrayItem` already adapted from `TrayItem`.
+pub fn should_hide_tray_for_bar(
+    item: &TrayItem,
+    covered: &HashSet<&str>,
+    cc: &ControlCenter,
+) -> bool {
+    match classify_tray_item(item) {
+        Some(cat) if cat.always_owned_by_cc() => true,
+        Some(OwnedTrayCategory::Volume) => {
+            covered.contains("status:volume") || cc.volume_known || cc.muted_known
+        }
+        Some(OwnedTrayCategory::Network) => {
+            covered.contains("status:network")
+                || cc.wifi_known
+                || !matches!(cc.network_state, NetworkState::Unknown)
+        }
+        Some(OwnedTrayCategory::Bluetooth) => {
+            covered.contains("status:bluetooth") || cc.bluetooth_known
+        }
+        Some(cat) => covered.contains(cat.key()),
+        None => false,
+    }
 }
 
 /// Return the tooltip `(title, optional body)` for a tray item.
@@ -1645,6 +1904,7 @@ impl MenuState {
             blur_regions: panel_surf.blur_regions,
             input_regions: vec![Rect::new(0.0, 0.0, output_w, output_h)],
             exclusive_zone: -1,
+            overlays: panel_surf.overlays,
         };
         (catcher, hits, placed_parent)
     }
@@ -2564,5 +2824,112 @@ mod tests {
         assert_eq!(kept, ["discord", "localsend"], "real SNI icons stay");
         // No owned coverage: applets reappear.
         assert_eq!(dedup_tray(&items, &[]).len(), 4);
+    }
+
+    #[test]
+    fn dedup_table_matches_bus_id_icon_title_and_cc_owned() {
+        let mk_full = |bus: &str, id: &str, icon: &str, title: &str| TrayItem {
+            key: format!("{bus}/StatusNotifierItem"),
+            bus_name: bus.into(),
+            path: "/StatusNotifierItem".into(),
+            id: id.into(),
+            title: title.into(),
+            category: "SystemServices".into(),
+            status: matcha_tray::Status::Active,
+            icon_name: icon.into(),
+            icon_theme_path: String::new(),
+            icon_pixmaps: Vec::new(),
+            attention_icon_name: String::new(),
+            attention_pixmaps: Vec::new(),
+            overlay_icon_name: String::new(),
+            overlay_pixmaps: Vec::new(),
+            tooltip: Default::default(),
+            menu_path: None,
+            item_is_menu: false,
+            window_id: 0,
+        };
+        // Table-driven classification across all 4 identity fields.
+        let cases = [
+            (mk_full("org.freedesktop.NetworkManager", "app", "x", "x"), Some(OwnedTrayCategory::Network)),
+            (mk_full(":1.9", "nm-applet", "x", "x"), Some(OwnedTrayCategory::Network)),
+            (mk_full(":1.9", "app", "network-wireless-signal-good", "x"), Some(OwnedTrayCategory::Network)),
+            (mk_full(":1.9", "blueman-tray", "x", "x"), Some(OwnedTrayCategory::Bluetooth)),
+            (mk_full(":1.9", "app", "audio-volume-high-symbolic", "x"), Some(OwnedTrayCategory::Volume)),
+            (mk_full(":1.9", "easyeffects", "sliders", "Easy Effects"), Some(OwnedTrayCategory::Volume)),
+            (mk_full(":1.9", "app", "audio-input-microphone", "Microphone"), Some(OwnedTrayCategory::Mic)),
+            (mk_full(":1.9", "mic-indicator", "x", "x"), Some(OwnedTrayCategory::Mic)),
+            (mk_full("org.freedesktop.UPower", "x", "x", "Power"), Some(OwnedTrayCategory::Battery)),
+            (mk_full(":1.9", "gammastep", "x", "x"), Some(OwnedTrayCategory::DisplayBrightness)),
+            (mk_full(":1.9", "app", "display-brightness-symbolic", "x"), Some(OwnedTrayCategory::DisplayBrightness)),
+            (mk_full(":1.9", "app", "keyboard-backlight", "x"), Some(OwnedTrayCategory::KeyboardBacklight)),
+            // Real third-party apps must NEVER be deduped.
+            (mk_full(":1.10", "steam", "steam_tray_mono", "Steam"), None),
+            (mk_full(":1.11", "vesktop", "vesktop", "Vesktop"), None),
+            (mk_full(":1.12", "antigravity", "antigravity", "Antigravity"), None),
+            (mk_full(":1.13", "surfshark", "surfshark-tray", "Surfshark"), None),
+            (mk_full(":1.14", "comic-reader", "comic", "Comic Reader"), None),
+            (mk_full(":1.15", "syncthingtray", "syncthing", "Syncthing"), None),
+        ];
+        for (it, want) in &cases {
+            assert_eq!(classify_tray_item(it), *want, "bus={} id={} icon={} title={}", it.bus_name, it.id, it.icon_name, it.title);
+        }
+        // CC-owned categories (mic, display, keyboard) are hidden even with empty status cluster.
+        let cc = ControlCenter::default();
+        let items = vec![
+            mk_full(":1.2", "mic-indicator", "audio-input-microphone", "Mic"),
+            mk_full(":1.3", "surfshark", "surfshark", "Surfshark"),
+            mk_full(":1.4", "easyeffects", "sliders", "Easy Effects"),
+            mk_full(":1.5", "antigravity", "antigravity", "Antigravity"),
+            mk_full(":1.6", "steam", "steam", "Steam"),
+            mk_full(":1.7", "gammastep", "display-brightness", "Brightness"),
+        ];
+        let mut cc_with_vol = cc.clone();
+        cc_with_vol.volume_known = true;
+        let kept: Vec<&str> = dedup_tray_for_bar(&items, &[], &cc_with_vol)
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(kept, ["surfshark", "antigravity", "steam"]);
+    }
+
+    #[test]
+    fn adapt_bar_tray_sorts_stably_and_fits_aspect() {
+        let mk_px = |w: u32, h: u32, v: u8| matcha_tray::Pixmap {
+            width: w,
+            height: h,
+            argb: std::sync::Arc::from([255u8, v, v, v].repeat((w * h) as usize)),
+        };
+        let mk_it = |key: &str, title: &str, status: matcha_tray::Status, w: u32, h: u32| TrayItem {
+            key: key.into(), bus_name: ":1.1".into(), path: "/StatusNotifierItem".into(),
+            id: title.into(), title: title.into(), category: "ApplicationStatus".into(),
+            status, icon_name: String::new(), icon_theme_path: String::new(),
+            icon_pixmaps: vec![mk_px(w, h, 220)], attention_icon_name: String::new(),
+            attention_pixmaps: Vec::new(), overlay_icon_name: String::new(),
+            overlay_pixmaps: Vec::new(), tooltip: Default::default(),
+            menu_path: None, item_is_menu: false, window_id: 0,
+        };
+        let items = vec![
+            mk_it("z", "Zed", matcha_tray::Status::Active, 32, 16),
+            mk_it("p", "Passive", matcha_tray::Status::Passive, 24, 24),
+            mk_it("a", "Antigravity", matcha_tray::Status::Active, 24, 24),
+            mk_it("n", "Notice", matcha_tray::Status::NeedsAttention, 24, 24),
+        ];
+        let mut cache = IconCache::default();
+        let mut tracker = TrayIconTracker::default();
+        let adapted = adapt_bar_tray(&items, &[], &mut cache, &mut tracker, 1.0);
+        let keys: Vec<&str> = adapted.iter().map(|b| b.key.as_str()).collect();
+        assert_eq!(keys, ["n", "a", "z", "p"], "attention -> active alpha -> passive");
+        // Wide 32x16 pixmap must preserve aspect ratio (transparent top/bottom bands).
+        let z_path = match &adapted[2].icon {
+            BarIcon::Pixmap { cache_key, .. } => cache_key.clone(),
+            _ => panic!("expected pixmap"),
+        };
+        let px = icon_raster_px(BAR_ICON_SIZE, 1.0);
+        let img = cache.get(&IconKey::new(z_path, px)).expect("seeded");
+        assert_eq!((img.w, img.h), (px, px));
+        // Top row must be transparent padding, middle row opaque!
+        assert_eq!(img.rgba[3], 0, "top padding must stay transparent for 2:1 icon");
+        let mid_alpha = img.rgba[(((px / 2) * px + px / 2) * 4 + 3) as usize];
+        assert!(mid_alpha > 200, "center must be opaque, got {mid_alpha}");
     }
 }

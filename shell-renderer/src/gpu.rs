@@ -70,6 +70,7 @@ struct TextKey {
     emoji: bool,
     width_bits: u32,
     scale_bits: u32,
+    highlight: Option<String>,
 }
 
 fn text_key(item: &TextItem, scale: f32) -> TextKey {
@@ -81,6 +82,7 @@ fn text_key(item: &TextItem, scale: f32) -> TextKey {
         emoji: item.emoji,
         width_bits: item.w.to_bits(),
         scale_bits: scale.to_bits(),
+        highlight: item.highlight.clone(),
     }
 }
 
@@ -413,6 +415,25 @@ impl GpuRenderer {
         text: &mut TextEngine,
         clear: wgpu::Color,
     ) -> Result<(), String> {
+        self.render_pass_to_view(view, format, w, h, surface, scale, cache, text, Some(clear))?;
+        for ov in &surface.overlays {
+            self.render_pass_to_view(view, format, w, h, ov, scale, cache, text, None)?;
+        }
+        Ok(())
+    }
+
+    fn render_pass_to_view(
+        &mut self,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+        surface: &Surface,
+        scale: f32,
+        cache: &mut IconCache,
+        text: &mut TextEngine,
+        clear: Option<wgpu::Color>,
+    ) -> Result<(), String> {
         // Quads (+ placeholder tiles for icons missing from the cache).
         let mut quads: Vec<QuadInstance> = surface.quads.iter()
             .filter(|q| q.color.3 > 0.0)
@@ -420,6 +441,7 @@ impl GpuRenderer {
                 let mode = match q.kind {
                     QuadKind::RingTrack => 1.0,
                     QuadKind::RingArc => 2.0,
+                    QuadKind::Rim => 3.0,
                     _ => 0.0,
                 };
                 QuadInstance {
@@ -573,7 +595,10 @@ impl GpuRenderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
+                        load: match clear {
+                            Some(c) => wgpu::LoadOp::Clear(c),
+                            None => wgpu::LoadOp::Load,
+                        },
                         store: wgpu::StoreOp::Store,
                     },
                 })],

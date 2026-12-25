@@ -48,7 +48,7 @@ pub fn rasterize(path: &Path, px: u32) -> Result<RgbaImage, String> {
         "svg" => rasterize_svg(path, px),
         "png" => {
             let img = decode_png(path)?;
-            Ok(resize_bilinear(&img, px, px))
+            Ok(resize_contain(&img, px))
         }
         other => Err(format!("unsupported icon format .{other}: {}", path.display())),
     }
@@ -156,6 +156,37 @@ fn decode_png_bytes_limited(
         other => return Err(format!("unsupported png color type {other:?}")),
     };
     Ok(RgbaImage { w, h, rgba })
+}
+
+/// Aspect-preserving contain fit inside a `px x px` transparent square,
+/// optically centered. Prevents non-square third-party tray pixmaps and
+/// app PNGs from stretching or crowding neighboring bar slots.
+pub fn resize_contain(src: &RgbaImage, px: u32) -> RgbaImage {
+    let px = px.max(1);
+    if src.w == 0 || src.h == 0 {
+        return RgbaImage { w: px, h: px, rgba: vec![0u8; (px * px * 4) as usize] };
+    }
+    if src.w == px && src.h == px {
+        return src.clone();
+    }
+    let scale = (px as f32 / src.w as f32).min(px as f32 / src.h as f32);
+    let dw = (src.w as f32 * scale).round().max(1.0) as u32;
+    let dh = (src.h as f32 * scale).round().max(1.0) as u32;
+    let fit = resize_bilinear(src, dw.min(px), dh.min(px));
+    if fit.w == px && fit.h == px {
+        return fit;
+    }
+    let mut out = vec![0u8; (px * px * 4) as usize];
+    let ox = (px - fit.w) / 2;
+    let oy = (px - fit.h) / 2;
+    for y in 0..fit.h {
+        let src_start = (y * fit.w * 4) as usize;
+        let src_end = src_start + (fit.w * 4) as usize;
+        let dst_start = (((oy + y) * px + ox) * 4) as usize;
+        out[dst_start..dst_start + (fit.w * 4) as usize]
+            .copy_from_slice(&fit.rgba[src_start..src_end]);
+    }
+    RgbaImage { w: px, h: px, rgba: out }
 }
 
 /// Bilinear resize with alpha-weighted color (no dark fringes).

@@ -108,10 +108,10 @@ pub const CONTROLS: &[Control] = &[
       &["opacity", "transparent", "transparency", "blur", "frosted", "glass", "opaque"],
       Kind::Toggle),
     Control {
-        disabled_reason: "Fixed at 88%. Turn on Solid background for opaque surfaces.",
+        disabled_reason: "Fixed at 68%. Turn on Solid background for opaque surfaces.",
         ..c("appearance.frosted_opacity", "appearance", "Surface", "Frosted opacity",
             "How much wallpaper shows through shell surfaces",
-            &["opacity", "transparent", "transparency", "blur", "88", "glass"],
+            &["opacity", "transparent", "transparency", "blur", "68", "glass"],
             Kind::Info)
     },
     c("appearance.menu_bar", "appearance", "Surface", "Menu bar",
@@ -121,7 +121,7 @@ pub const CONTROLS: &[Control] = &[
         more: true,
         destructive: true,
         ..c("appearance.reset", "appearance", "More", "Reset Appearance…",
-            "Back to dark, frosted 88%, clear menu bar, matcha accent",
+            "Back to dark, frosted 68%, clear menu bar, matcha accent",
             &["default", "restore", "undo"], Kind::Action)
     },
     Control {
@@ -297,11 +297,11 @@ mod tests {
 
     #[test]
     fn opacity_is_info_only_no_picker_control() {
-        // The 0.76 frost is a fact, not a slider: its control is Info and
+        // The 0.62 frost is a fact, not a slider: its control is Info and
         // disabled with the reason pointing at the Solid toggle.
         let c = control("appearance.frosted_opacity").unwrap();
         assert_eq!(c.kind, Kind::Info);
-        assert!(c.disabled_reason.contains("88%"));
+        assert!(c.disabled_reason.contains("68%"));
         assert!(c.disabled_reason.contains("Solid"));
         // No control anywhere is a free-form opacity picker.
         assert!(CONTROLS.iter().all(|c| !c.title.to_lowercase().contains("slider")));
