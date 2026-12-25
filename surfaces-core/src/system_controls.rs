@@ -174,6 +174,7 @@ fn is_no_backlight_error(err: &ControlError) -> bool {
                 || low.contains("not found")
                 || low.contains("can't find")
                 || low.contains("no such device")
+                || low.contains("failed to read any devices of class 'backlight'")
         }
         ControlError::Parse(_) => false,
     }
@@ -2335,6 +2336,26 @@ Display 2\n\
         let mut c = live(mock);
         assert!(matches!(c.brightness(), Err(ControlError::Unavailable(_))));
         assert!(matches!(c.set_brightness(0.5), Err(ControlError::Unavailable(_))));
+    }
+
+    #[test]
+    fn no_backlight_error_matches_brightnessctl_class_backlight_stderr() {
+        const STDERR: &str = "Failed to read any devices of class 'backlight'.";
+        assert!(is_no_backlight_error(&ControlError::Failed(STDERR.into())));
+        assert!(!is_no_backlight_error(&ControlError::Failed("permission denied".into())));
+
+        let mock = MockRunner::new()
+            .available("ddcutil")
+            .available("brightnessctl")
+            .on_fail("brightnessctl -c backlight -m info", STDERR)
+            .on_fail("brightnessctl -c backlight --list -m", STDERR)
+            .on("ddcutil detect", "Display 1\n   DRM connector: card1-DP-4\n")
+            .on("ddcutil --display 1 getvcp 10", "VCP 10 C 45 100\n");
+        let mut c = live(mock);
+        assert!((c.brightness().unwrap() - 0.45).abs() < 1e-6);
+        let out = c.set_brightness(0.5).unwrap();
+        assert!(out.executed);
+        assert_eq!(out.plan, ["ddcutil --display 1 setvcp 10 50"]);
     }
 
     #[test]
