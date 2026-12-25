@@ -6,7 +6,7 @@
 //! and the CPU rasterizer mirrors the WGSL SDF math for pixel proofs on
 //! machines with no adapter (this VM has no /dev/dri).
 //!
-//! Locked decisions honored: frosted glass calibrated 0.62 (solid 1.0 toggle),
+//! Locked decisions honored: frosted glass calibrated 0.68 (solid 1.0 toggle),
 //! blur 52 is Umbriel's job (we publish blur regions, never blur in wgpu),
 //! dock magnification peak 1.4, clear menu bar default, Raycast launcher
 //! with subtle Mod+K on first screen only, existing apps keep real/Breeze
@@ -21,6 +21,18 @@
 use matcha_theme::{dock_scale, DARK, GLASS_OPACITY, MODK_GLASS_OPACITY};
 #[cfg(test)]
 use matcha_theme::GLASS_ALPHA;
+
+
+/// Bounded-cache eviction that keeps half the entries instead of
+/// clear-all: clearing at the cap caused a reshape/reraster storm on
+/// the next frame (emoji grid + settings page easily pass 512 text
+/// sprites). Alternating retain is O(n), allocation-free, and keeps
+/// the working set warm; exact LRU order is not worth a linked list
+/// for glyph sprites.
+pub(crate) fn evict_half<K, V>(map: &mut std::collections::HashMap<K, V>) {
+    let mut keep = false;
+    map.retain(|_, _| { keep = !keep; keep });
+}
 
 pub mod scene;
 pub mod menu;

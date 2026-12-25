@@ -59,12 +59,21 @@ impl TextEngine {
             .any(|f| f.families.iter().any(|(fam, _)| fam.eq_ignore_ascii_case(name)));
         let (geist_present, maple_present) =
             (has(matcha_theme::FONT_UI), has(matcha_theme::FONT_MONO));
-        let emoji_family = ["Noto Color Emoji", "Apple Color Emoji", "Twemoji Mozilla", "Segoe UI Emoji"]
+        // Color emoji first (CBDT/COLR strikes are the high-res source:
+        // Noto ships a 128px strike, swash downsamples to physical px,
+        // so emoji stay crisp at any scale), monochrome Noto Emoji last
+        // so a missing color font degrades to outline glyphs, not tofu.
+        let emoji_family = ["Noto Color Emoji", "Apple Color Emoji", "Twemoji Mozilla",
+                            "Segoe UI Emoji", "JoyPixels", "Noto Emoji"]
             .into_iter()
             .find(|n| has(n));
         Self { font_system, swash: SwashCache::new(), geist_present, maple_present, emoji_family,
                sprites: std::collections::HashMap::new(), sprite_hits: 0, sprite_misses: 0 }
     }
+
+    /// Color-emoji family actually installed, if any (proofs/audit
+    /// must never claim color emoji the machine cannot draw).
+    pub fn emoji_family(&self) -> Option<&'static str> { self.emoji_family }
 
     fn family(&self, mono: bool, emoji: bool) -> Family<'_> {
         if emoji {
@@ -171,6 +180,7 @@ impl TextEngine {
             maple_present,
             ui_matched,
             mono_matched,
+            emoji_family: self.emoji_family.map(str::to_string),
         }
     }
 
@@ -245,7 +255,7 @@ impl TextEngine {
                 } else {
                     std::sync::Arc::new(Sprite { w: 1, h: 1, rgba: vec![0; 4], pad, pad_y: pad })
                 };
-                if self.sprites.len() >= 512 { self.sprites.clear(); }
+                if self.sprites.len() >= 1024 { crate::evict_half(&mut self.sprites); }
                 self.sprites.insert(key, sprite.clone());
                 sprite
             }
@@ -360,12 +370,14 @@ pub struct FontReport {
     pub maple_present: bool,
     pub ui_matched: String,
     pub mono_matched: String,
+    pub emoji_family: Option<String>,
 }
 impl FontReport {
     pub fn summary(&self) -> String {
         format!(
-            "Geist present={} (matched: {}), Maple Mono present={} (matched: {})",
-            self.geist_present, self.ui_matched, self.maple_present, self.mono_matched
+            "Geist present={} (matched: {}), Maple Mono present={} (matched: {}), emoji={}",
+            self.geist_present, self.ui_matched, self.maple_present, self.mono_matched,
+            self.emoji_family.as_deref().unwrap_or("none (tofu risk)")
         )
     }
 }
@@ -483,6 +495,31 @@ mod tests {
         let lit_b = b.chunks_exact(4).filter(|p| p[3] > 0).count();
         assert_eq!(lit_a, lit_b, "same glyphs at new position");
         assert!(lit_a > 50);
+    }
+
+    #[test]
+    fn emoji_rasterizes_in_color_at_2x() {
+        let mut e = TextEngine::new();
+        if e.emoji_family().is_none() {
+            eprintln!("no emoji font here; color emoji test skipped");
+            return;
+        }
+        // High-res path: shape+raster at physical 2x, color strike
+        // downsampled. Saturated pixels prove color, not mono/tofu.
+        let (w, h) = (160u32, 120u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for px in rgba.chunks_exact_mut(4) { px.copy_from_slice(&[24, 24, 28, 255]); }
+        let item = TextItem::new(8.0, 8.0, 60.0, "\u{1F600}", 36.0, primary()).emoji();
+        e.draw_cpu(&item, 2.0, w, h, &mut rgba);
+        let saturated = rgba.chunks_exact(4).filter(|p| {
+            let (mx, mn) = (*p[..3].iter().max().unwrap(), *p[..3].iter().min().unwrap());
+            mx - mn > 60
+        }).count();
+        assert!(saturated > 200, "expected color emoji pixels, got {saturated}");
+        // Sprite cache: second draw hits, never reshapes.
+        let misses = e.sprite_misses;
+        e.draw_cpu(&item, 2.0, w, h, &mut rgba);
+        assert_eq!(e.sprite_misses, misses);
     }
 
     #[test]

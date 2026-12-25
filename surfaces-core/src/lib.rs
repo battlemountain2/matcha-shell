@@ -6,12 +6,14 @@
 //!
 //! Std-only, no rendering, no IPC: state machines + layout geometry that
 //! shell-renderer draws and the daemon feeds. Calibrated tokens: glass
-//! opacity 0.62, Geist UI, Maple Mono numbers, control center 420px.
+//! opacity 0.68, Geist UI, Maple Mono numbers, control center 420px.
 
 pub mod calendar;
 pub mod control_center;
 pub mod geometry;
 pub mod notifications;
+pub mod osd;
+pub mod session;
 pub mod overview;
 pub mod probe;
 pub mod slider_writer;

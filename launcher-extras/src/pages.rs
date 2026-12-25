@@ -337,7 +337,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: "page:calendar", title: "Calendar", subtitle: "Agenda, month, private ICS URL", alias: "cal", keywords: "events schedule agenda ics webcal calendar month private", icon: "launcher-calendar.svg", opens: Some(PageId::Calendar), group: "Pages" },
     Command { id: "page:extensions", title: "Extensions", subtitle: "Aliases and enabled commands", alias: "ext", keywords: "configure alias disable", icon: "launcher-command.svg", opens: Some(PageId::Extensions), group: "Pages" },
     Command { id: "page:tools", title: "Tools", subtitle: "Built-in tools", alias: "tools", keywords: "utilities", icon: "launcher-grid.svg", opens: Some(PageId::Tools), group: "Pages" },
-    Command { id: "page:internet-search", title: "Internet Search", subtitle: "Search DuckDuckGo, Google, YouTube, GitHub", alias: "web", keywords: "internet google duckduckgo youtube github wikipedia search", icon: "launcher-search.svg", opens: Some(PageId::InternetSearch), group: "Pages" },
+    Command { id: "page:internet-search", title: "Internet Search", subtitle: "Google by default, plus DuckDuckGo, YouTube, GitHub, Wikipedia", alias: "web", keywords: "internet google duckduckgo youtube github wikipedia search", icon: "launcher-search.svg", opens: Some(PageId::InternetSearch), group: "Pages" },
     Command { id: "page:default-apps", title: "Default Apps", subtitle: "Browser, mail, files, media defaults", alias: "defaults", keywords: "default browser mail pdf editor mime xdg", icon: "launcher-settings.svg", opens: Some(PageId::DefaultApps), group: "Pages" },
     Command { id: "page:functions", title: "Functions", subtitle: "Shell functions", alias: "fn", keywords: "actions system", icon: "launcher-command.svg", opens: Some(PageId::Functions), group: "Pages" },
     Command { id: "tool:translate", title: "Translate", subtitle: "Spanish / English, offline", alias: "trans", keywords: "spanish english traduce", icon: "launcher-translate.svg", opens: None, group: "Panels" },
@@ -421,6 +421,7 @@ impl Default for PageStore {
         PageStore {
             snippets: Vec::new(),
             quicklinks: vec![
+                q("q0", "Search Google", "https://www.google.com/search?q={query}"),
                 q("q1", "Search GitHub", "https://github.com/search?q={query}"),
                 q("q2", "Search Wikipedia", "https://en.wikipedia.org/w/index.php?search={query}"),
                 q("q3", "Maps", "https://www.openstreetmap.org/search?query={query}"),
@@ -776,6 +777,22 @@ impl PageStore {
 pub fn expand_snippet(body: &str, date: &str, clipboard: &str) -> String {
     body.replace("{date}", date).replace("{clipboard}", clipboard).replace("{cursor}", "")
 }
+/// Owned provider tile for a search template URL, by host. Known
+/// engines scan by color in Quicklinks/root; everything else keeps
+/// the neutral quicklink tile. Host match only — query text is data.
+pub fn search_icon_for_template(template: &str) -> &'static str {
+    let host = template.split("://").nth(1).unwrap_or(template)
+        .split('/').next().unwrap_or("");
+    match host {
+        "www.google.com" | "google.com" => "search-google.svg",
+        "duckduckgo.com" | "www.duckduckgo.com" => "search-duckduckgo.svg",
+        "www.youtube.com" | "youtube.com" => "search-youtube.svg",
+        "github.com" | "www.github.com" => "search-github.svg",
+        "en.wikipedia.org" | "wikipedia.org" => "search-wikipedia.svg",
+        _ => "launcher-quicklink.svg",
+    }
+}
+
 /// Quicklink expansion: `{query}` percent-encoded, query is data.
 pub fn expand_quicklink(template: &str, arg: &str) -> String {
     let mut enc = String::new();
@@ -1074,7 +1091,7 @@ pub fn rows_for(page: PageId, query: &str, filter: &str,
                 if filter == "Pinned" && !q.pinned { continue; }
                 let Some(s) = score(query, &q.name, &q.template) else { continue };
                 let mut row = PageRow::new(format!("quicklink:{}", q.id), q.name.clone(),
-                    q.template.clone(), "Quicklink", "launcher-quicklink.svg");
+                    q.template.clone(), "Quicklink", search_icon_for_template(&q.template));
                 row.pinned = q.pinned;
                 row.copy_text = Some(q.template.clone());
                 row.score = s;
@@ -1164,22 +1181,37 @@ pub fn rows_for(page: PageId, query: &str, filter: &str,
             if query.trim().is_empty() { return rows; }
         }
         PageId::InternetSearch => {
-            let engines: &[(&str,&str,&str,&str)] = &[
-                ("Google","Web","https://www.google.com/search?q={query}","Default web search"),
-                ("DuckDuckGo","Web","https://duckduckgo.com/?q={query}","Private web search"),
-                ("YouTube","Video","https://www.youtube.com/results?search_query={query}","Video search"),
-                ("GitHub","Code","https://github.com/search?q={query}","Code and repositories"),
-                ("Wikipedia","Reference","https://en.wikipedia.org/w/index.php?search={query}","Reference search"),
+            // Google is the default engine (first row, root fallback,
+            // seeded quicklink q0 all agree). Each provider gets its
+            // own owned tile so rows scan by color like Raycast
+            // favicons; artwork is abstract/original, never a copied
+            // logo (design workflow rule).
+            let engines: &[(&str,&str,&str,&str,&str)] = &[
+                ("Google","Web","https://www.google.com/search?q={query}","Default web search","search-google.svg"),
+                ("DuckDuckGo","Web","https://duckduckgo.com/?q={query}","Private web search","search-duckduckgo.svg"),
+                ("YouTube","Video","https://www.youtube.com/results?search_query={query}","Video search","search-youtube.svg"),
+                ("GitHub","Code","https://github.com/search?q={query}","Code and repositories","search-github.svg"),
+                ("Wikipedia","Reference","https://en.wikipedia.org/w/index.php?search={query}","Reference search","search-wikipedia.svg"),
             ];
-            for (name, group, template, sub) in engines {
+            for (name, group, template, sub, icon) in engines {
                 if filter != "All" && filter != *group { continue; }
                 let q = query.trim();
                 let title = if q.is_empty() { name.to_string() } else { format!("Search {name} for \"{q}\"") };
+                let host = template.split("://").nth(1).unwrap_or(template)
+                    .split('/').next().unwrap_or("");
                 let mut row = PageRow::new(format!("web:{}", name.to_lowercase()), title,
-                    if q.is_empty() { sub.to_string() } else { expand_quicklink(template, q) },
-                    "Internet", "launcher-search.svg");
+                    if q.is_empty() { sub.to_string() } else { host.to_string() },
+                    "Internet", icon);
                 row.copy_text = Some(expand_quicklink(template, q));
-                row.detail = vec![("Engine".into(), name.to_string()), ("Group".into(), group.to_string())];
+                row.detail = vec![
+                    ("Engine".into(), name.to_string()),
+                    ("Group".into(), group.to_string()),
+                    ("Query".into(), if q.is_empty() { "—".into() } else { q.to_string() }),
+                    ("Opens".into(), "Default browser".into()),
+                ];
+                if *name == "Google" {
+                    row.detail.insert(2, ("Default".into(), "Yes — root fallback".into()));
+                }
                 rows.push(row);
             }
             return rows;
@@ -1851,5 +1883,26 @@ mod page_model_tests {
         assert_eq!(root_command_rows("cal", &store)[0].id, "page:calendar");
         assert_eq!(PageId::from_slug("calendar"), Some(PageId::Calendar));
     }
-}
 
+    #[test]
+    fn internet_search_google_default_with_provider_tiles() {
+        let store = PageStore::default();
+        let today = crate::rows::Today { year: 2026, month: 12, day: 24 };
+        let rows = rows_for(PageId::InternetSearch, "matcha", "All", &store, &PageData::default(), today);
+        assert_eq!(rows.len(), 5);
+        // Google first/default, every provider its own tile.
+        assert_eq!(rows[0].id, "web:google");
+        assert_eq!(rows[0].icon, "search-google.svg");
+        assert!(rows[0].detail.iter().any(|(k, _)| k == "Default"));
+        let icons: Vec<&str> = rows.iter().map(|r| r.icon.as_str()).collect();
+        assert_eq!(icons, ["search-google.svg", "search-duckduckgo.svg",
+                           "search-youtube.svg", "search-github.svg", "search-wikipedia.svg"]);
+        // Seeded quicklink q0 is Google; template hosts map to tiles.
+        assert_eq!(store.quicklinks[0].name, "Search Google");
+        assert_eq!(search_icon_for_template("https://github.com/search?q={query}"), "search-github.svg");
+        assert_eq!(search_icon_for_template("https://example.com/?q={query}"), "launcher-quicklink.svg");
+        let qrows = rows_for(PageId::Quicklinks, "", "All", &store, &PageData::default(), today);
+        let g = qrows.iter().find(|r| r.id == "quicklink:q0").unwrap();
+        assert_eq!(g.icon, "search-google.svg");
+    }
+}

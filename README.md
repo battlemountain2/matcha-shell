@@ -16,7 +16,7 @@ No GitHub remote yet: private repo creation waits on Brayan sign-in (passkey/1Pa
   exclusive panels, revision + `subscribe` event stream (no polling)
 - `launcher/` providers, ranking, favorites, calculator/translate routing, Mod+K state
 - `launcher-extras/` app grid, calculator/translate rows, Mod+K actions menu
-- `surfaces-core/` control center, notifications, calendar, sound, overview models
+- `surfaces-core/` control center, notifications, calendar, sound, overview, OSD capsule, session/power models
 - `settings-ui/` Settings window, wallpaper picker, lock screen models
 - `files-integration/` Files launch, Quick Look, share, daemon verb spec
 - `files-hermes/` Hermes-as-Files reskin layer (GTK CSS, tokens, pin/move model, patch plan)
@@ -38,7 +38,7 @@ No GitHub remote yet: private repo creation waits on Brayan sign-in (passkey/1Pa
   gsettings; dry-run unless `MATCHA_CONTROLS=live` (matcha autostart)
 
 ## Locked decisions
-- Frosted glass fixed opacity 0.76 (Raycast calibration 2026-12-24, was 0.88) + Solid toggle, blur 52 owned by Umbriel, dock magnification cap 1.4
+- Frosted glass fixed opacity 0.68 (Raycast calibration 2026-12-24) + Solid toggle, blur 52 owned by Umbriel, dock magnification cap 1.4
 - Mod+K (not Ctrl+K), subtle, first launcher screen only, then per-page actions
 - Hermes columns kept optional, Details default, Gallery second
 - Files pin and move both: pin = Finder-style Favorites shortcut, drag onto pinned folder moves into it
@@ -55,7 +55,7 @@ No GitHub remote yet: private repo creation waits on Brayan sign-in (passkey/1Pa
 - feature/swarm2-* (merged earlier); older feature/* are empty pointers
 
 ## Panel namespaces (Umbriel blur rule)
-`^matcha-(bar|dock|launcher|clipboard|control-center|notifications|settings|wallpaper|lock|app-grid|overview|menu)$`
+`^matcha-(bar|dock|launcher|clipboard|control-center|notifications|settings|wallpaper|lock|app-grid|overview|session|menu|osd)$`
 Panels (and `matcha-menu`) are Overlay, exclusive keyboard (except
 click-through tray tooltip pills, which use `KeyboardInteractivity::None`
 and an empty input region), created on show, destroyed on hide,

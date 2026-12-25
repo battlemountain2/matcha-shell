@@ -24,13 +24,14 @@ pub enum Panel {
     Lock,
     AppGrid,
     Overview,
+    Session,
 }
 
 impl Panel {
-    pub const ALL: [Panel; 9] = [
+    pub const ALL: [Panel; 10] = [
         Panel::Launcher, Panel::Clipboard, Panel::ControlCenter,
         Panel::Notifications, Panel::Settings, Panel::Wallpaper,
-        Panel::Lock, Panel::AppGrid, Panel::Overview,
+        Panel::Lock, Panel::AppGrid, Panel::Overview, Panel::Session,
     ];
     /// Daemon verb / `panel=` status value.
     pub fn name(self) -> &'static str {
@@ -45,13 +46,14 @@ impl Panel {
             Panel::Lock => "lock",
             Panel::AppGrid => "app-grid",
             Panel::Overview => "overview",
+            Panel::Session => "session",
         }
     }
     pub fn from_name(name: &str) -> Option<Panel> {
         Panel::ALL.iter().copied().find(|p| p.name() == name)
     }
     /// Layer-shell namespace. Umbriel blur rule:
-    /// `^matcha-(bar|dock|launcher|clipboard|control-center|notifications|settings|wallpaper|lock|app-grid|overview|menu)$`
+    /// `^matcha-(bar|dock|launcher|clipboard|control-center|notifications|settings|wallpaper|lock|app-grid|overview|session|menu|osd)$`
     pub fn namespace(self) -> &'static str {
         match self {
             Panel::None => "matcha-none",
@@ -64,6 +66,7 @@ impl Panel {
             Panel::Lock => "matcha-lock",
             Panel::AppGrid => "matcha-app-grid",
             Panel::Overview => "matcha-overview",
+            Panel::Session => "matcha-session",
         }
     }
     /// Visible panel size in logical px (lock is fullscreen).
@@ -76,6 +79,7 @@ impl Panel {
             Panel::Wallpaper => (880.0, 560.0),
             Panel::AppGrid => (880.0, 620.0),
             Panel::Overview => (880.0, 560.0),
+            Panel::Session => (400.0, 384.0),
             Panel::Lock | Panel::None => (0.0, 0.0),
         }
     }
@@ -95,7 +99,7 @@ impl Panel {
         };
         let y = match self {
             Panel::ControlCenter | Panel::Notifications => 40.0,
-            Panel::Settings => ((surf_h - h) / 2.0).max(40.0),
+            Panel::Settings | Panel::Session => ((surf_h - h) / 2.0).max(40.0),
             _ => 110.0_f32.min((surf_h - h).max(0.0)),
         };
         (x, y.min((surf_h - h).max(0.0)), w, h)

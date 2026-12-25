@@ -504,7 +504,7 @@ impl GpuRenderer {
                 self.text_cache_hits += 1;
             } else {
                 self.text_cache_misses += 1;
-                if self.text_cache.len() > 512 { self.text_cache.clear(); }
+                if self.text_cache.len() > 1024 { crate::evict_half(&mut self.text_cache); }
                 let buf = text.shape(item, scale);
                 let line_w = buf.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max);
                 self.text_cache.insert(key.clone(), (buf, line_w));

@@ -894,6 +894,7 @@ pub enum BarAction {
     OpenOverflowMenu,
     ToggleControlCenter,
     ToggleNotifications,
+    ToggleSession,
     TrayClick { key: String, kind: ClickKind },
 }
 
@@ -908,6 +909,7 @@ pub fn hit_test<T>(hits: &[(Rect, T)], px: f32, py: f32) -> Option<(Rect, &T)> {
 pub fn route_bar_click(hit: &BarHit, button: u32, item_is_menu: bool) -> BarAction {
     match button {
         BTN_LEFT => match hit {
+            BarHit::Session => BarAction::ToggleSession,
             BarHit::AppMenu => BarAction::OpenAppMenu,
             BarHit::Menu(0) => BarAction::OpenWindowMenu,
             BarHit::Menu(_) => BarAction::None,

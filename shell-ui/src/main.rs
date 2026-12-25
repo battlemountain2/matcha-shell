@@ -106,7 +106,7 @@ use wayland_client::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind { Bar, Dock, Panel(Panel), Menu }
+enum Kind { Bar, Dock, Panel(Panel), Menu, Osd }
 impl Kind {
     fn panel(self) -> Option<Panel> {
         match self { Kind::Panel(p) => Some(p), _ => None }
@@ -260,8 +260,13 @@ struct App {
     dock_hide_at: Option<Instant>,
     /// Icon paths resolved once at startup (stat storm was per rebuild).
     icon_paths: HashMap<String, PathBuf>,
-    /// Launcher rows/favorites cache keyed by query.
-    rows_cache: Option<(String, Vec<LauncherRow>, Vec<(String, PathBuf)>)>,
+    /// Root entries cache keyed by query. root_entries() is called
+    /// several times per keystroke/frame (scene, layout, hit-test,
+    /// selection reconcile); rebuilding search + page_data clones
+    /// each time was the launcher's main CPU cost. Invalidated at
+    /// every mutation site that already cleared it (usage, store,
+    /// calendar, clipboard, windows, page change).
+    rows_cache: std::cell::RefCell<Option<(String, Vec<(String, String, PathBuf)>, Vec<RootEntry>)>>,
     // System tray + menu bar + overlay menus.
     tray: TrayHandle,
     tray_items: Vec<TrayItem>,
@@ -286,6 +291,12 @@ struct App {
     next_window_token: u64,
     tooltip_hover: Option<(String, Rect, Instant)>,
     tooltip_shown: Option<(String, Rect, String, Option<String>)>,
+    // OSD capsule overlay (daemon-owned state, shell expires it).
+    osd: Option<surfaces_core::osd::OsdState>,
+    osd_shown_at: Instant,
+    // Session/power menu model + dry-run status line.
+    session_menu: surfaces_core::session::SessionMenu,
+    session_status: Option<String>,
 }
 
 fn icon_path(icon: &IconRef, name: &str) -> PathBuf {
@@ -1097,11 +1108,11 @@ fn build_root_entries(
         let fallbacks = [
             (
                 format!("fallback:web:{query}"),
-                format!("Search Web for \"{query}\""),
-                "Open in browser".to_string(),
+                format!("Search Google for \"{query}\""),
+                "Google · Open in browser".to_string(),
                 "Web Search",
-                "launcher-browser.svg",
-                "Search Web",
+                "search-google.svg",
+                "Search Google",
             ),
             (
                 format!("fallback:translate:{query}"),
@@ -1250,6 +1261,11 @@ impl App {
                                self.state.dock_visible, false, self.solid),
             Kind::Panel(panel) => self.panel_scene(panel, width as f32, height as f32),
             Kind::Menu => self.menu_scene(width as f32, height as f32),
+            Kind::Osd => match self.osd {
+                Some(osd) => panels::osd(osd, self.solid),
+                None => Surface { logical_size: (width as f32, height as f32),
+                                  exclusive_zone: -1, ..Default::default() },
+            },
         }
     }
 
@@ -1404,6 +1420,9 @@ impl App {
             Panel::Overview => panels::overview(
                 &self.windows, self.workspace, self.window_source.label(),
                 self.state.selected, solid),
+            Panel::Session => panels::session(
+                &self.session_menu, &self.lock_screen.user_name,
+                self.session_status.as_deref(), solid),
             Panel::None => Surface::default(),
         };
         let (pw, ph) = scene.logical_size;
@@ -1455,6 +1474,7 @@ impl App {
             Kind::Dock => ("matcha-dock", Layer::Top),
             Kind::Panel(panel) => (panel.namespace(), Layer::Overlay),
             Kind::Menu => ("matcha-menu", Layer::Overlay),
+            Kind::Osd => ("matcha-osd", Layer::Overlay),
         };
         let ls = self.layer_shell.create_layer_surface(qh, surface, layer, Some(ns), None);
         let (w, h) = match kind {
@@ -1478,6 +1498,15 @@ impl App {
                 ls.set_exclusive_zone(-1);
                 ls.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
                 (0, 0)
+            }
+            Kind::Osd => {
+                // Click-through capsule above the dock: no keyboard,
+                // no input region, never closes the open panel.
+                ls.set_anchor(Anchor::BOTTOM);
+                ls.set_exclusive_zone(-1);
+                ls.set_margin(0, 0, surfaces_core::osd::OSD_BOTTOM_MARGIN as i32, 0);
+                ls.set_keyboard_interactivity(KeyboardInteractivity::None);
+                (surfaces_core::osd::OSD_W as u32, surfaces_core::osd::OSD_H as u32)
             }
             Kind::Menu => {
                 // Overlay catcher for menus (exclusive keyboard, click-outside
@@ -1588,6 +1617,20 @@ impl App {
             self.make_surface(qh, Kind::Menu);
         }
         self.mark_dirty(Kind::Menu);
+    }
+
+    /// OSD surface lifecycle: created on first show, destroyed on
+    /// expiry/hide. Updates only mark dirty (coalesced repeats
+    /// never recreate the layer surface per media-key press).
+    fn sync_osd_surface(&mut self, qh: &QueueHandle<Self>) {
+        if self.osd.is_none() {
+            self.surfaces.retain(|s| s.kind != Kind::Osd);
+            return;
+        }
+        if !self.surfaces.iter().any(|s| s.kind == Kind::Osd) {
+            self.make_surface(qh, Kind::Osd);
+        }
+        self.mark_dirty(Kind::Osd);
     }
 
     fn alloc_request_id(&mut self) -> u64 {
@@ -1774,6 +1817,10 @@ impl App {
             BarAction::ToggleControlCenter => {
                 self.close_menu(qh);
                 let _ = self.daemon(&["control-center", "toggle"]);
+            }
+            BarAction::ToggleSession => {
+                self.close_menu(qh);
+                let _ = self.daemon(&["session", "toggle"]);
             }
             BarAction::ToggleNotifications => {
                 self.close_menu(qh);
@@ -2095,6 +2142,10 @@ impl App {
                 self.last_widget_tick = Instant::now();
                 self.enter_page(PageId::Root);
             }
+            Panel::Session => {
+                self.session_menu.reset();
+                self.session_status = None;
+            }
             Panel::Lock => {
                 self.lock_screen.minutes = minutes_now();
                 self.lock_screen.clear();
@@ -2166,6 +2217,21 @@ impl App {
             // still wins while the user is on the dock.
             self.state.dock_visible = dock_want;
             self.resize_dock();
+        }
+        // OSD: newer seq (re)shows + resets the hide timer; a stale
+        // snapshot replay must not resurrect an expired capsule.
+        match get("osd=").and_then(surfaces_core::osd::OsdState::parse_field) {
+            Some(osd) if self.osd.map(|o| osd.seq > o.seq).unwrap_or(true) => {
+                self.osd = Some(osd);
+                self.osd_shown_at = Instant::now();
+                self.sync_osd_surface(qh);
+            }
+            Some(_) => {}
+            None => {
+                if self.osd.take().is_some() {
+                    self.sync_osd_surface(qh);
+                }
+            }
         }
         let want = get("panel=").and_then(Panel::from_name).unwrap_or(Panel::None);
         if want != self.state.panel {
@@ -2421,6 +2487,13 @@ impl App {
     /// latency), and tray tooltip 600ms hover dwell.
     /// Panel state arrives by subscribe event, never by polling.
     fn tick(&mut self, qh: &QueueHandle<Self>) {
+        if self.osd.is_some()
+            && !surfaces_core::osd::osd_visible(
+                0, self.osd_shown_at.elapsed().as_millis() as u64)
+        {
+            self.osd = None;
+            self.sync_osd_surface(qh);
+        }
         self.drain_tray(qh);
         self.ensure_subscribe(qh);
         if let Some((_, exp)) = &self.status_msg {
@@ -2519,7 +2592,7 @@ impl App {
                         self.cal_private_stale = load.private_stale;
                         self.cal_private_events = load.private_event_count;
                         self.cal_loaded = Instant::now();
-                        self.rows_cache = None;
+                        *self.rows_cache.borrow_mut() = None;
                         self.mark_panel_dirty();
                     }
                 }
@@ -2630,6 +2703,7 @@ impl App {
 
     /// Compositor windows changed: dock + focused app + overview.
     fn windows_changed(&mut self) {
+        *self.rows_cache.borrow_mut() = None;
         if let Some(win) = self.windows.iter().find(|w| w.activated) {
             let name = self.apps.iter()
                 .find(|a| app_id_matches(&win.app_id, &a.id, &exec_base(&a.exec), &a.name))
@@ -2661,6 +2735,7 @@ impl App {
     }
 
     fn refresh_clipboard(&mut self) {
+        *self.rows_cache.borrow_mut() = None;
         // wl-paste sync: current system clipboard joins history (deduped
         // by daemon), so copies from any app appear here.
         if let Some(text) = read_clipboard_paste(8192) {
@@ -2888,14 +2963,14 @@ impl App {
         if let Err(e) = self.usage.save() {
             eprintln!("usage save failed: {e}");
         }
-        self.rows_cache = None;
+        *self.rows_cache.borrow_mut() = None;
     }
     fn clear_usage(&mut self) {
         let snapshot = self.usage.clone();
         self.usage.clear();
         match self.usage.save() {
             Ok(()) => {
-                self.rows_cache = None;
+                *self.rows_cache.borrow_mut() = None;
                 self.set_status("Usage history cleared");
             }
             Err(e) => {
@@ -2911,7 +2986,7 @@ impl App {
         self.usage.enabled = !self.usage.enabled;
         match self.usage.save() {
             Ok(()) => {
-                self.rows_cache = None;
+                *self.rows_cache.borrow_mut() = None;
                 self.set_status(if self.usage.enabled {
                     "Usage history resumed"
                 } else {
@@ -3158,7 +3233,63 @@ impl App {
                 self.activate_window(self.state.selected);
                 self.hide_panel(qh);
             }
+            Panel::Session => self.session_activate(qh),
             Panel::None => {}
+        }
+    }
+
+    /// Session row activation: destructive actions arm first
+    /// (model rule), second activation executes. Execution is
+    /// gated on MATCHA_CONTROLS=live like every real control;
+    /// dry-run keeps the panel open with an honest status line.
+    fn session_activate(&mut self, qh: &QueueHandle<Self>) {
+        use surfaces_core::session::{SessionAction, SessionOutcome};
+        let action = match self.session_menu.activate() {
+            SessionOutcome::Armed(_) => {
+                self.session_status = None;
+                self.mark_panel_dirty();
+                return;
+            }
+            SessionOutcome::Execute(a) => a,
+        };
+        if action == SessionAction::Lock {
+            let _ = self.daemon(&["lock"]);
+            self.state.set_panel(Panel::Lock);
+            self.on_panel_show(Panel::Lock);
+            self.sync_panels(qh);
+            return;
+        }
+        let live = surfaces_core::system_controls::is_live_env_value(
+            std::env::var(surfaces_core::system_controls::LIVE_ENV).ok().as_deref());
+        let (program, args): (&str, Vec<String>) = match action {
+            SessionAction::Sleep => ("systemctl", vec!["suspend".into()]),
+            SessionAction::Restart => ("systemctl", vec!["reboot".into()]),
+            SessionAction::ShutDown => ("systemctl", vec!["poweroff".into()]),
+            SessionAction::LogOut => match std::env::var("XDG_SESSION_ID") {
+                Ok(id) if !id.is_empty() =>
+                    ("loginctl", vec!["terminate-session".into(), id]),
+                _ => {
+                    self.session_status =
+                        Some("Log Out unavailable: no XDG_SESSION_ID".into());
+                    self.mark_panel_dirty();
+                    return;
+                }
+            },
+            SessionAction::Lock => unreachable!(),
+        };
+        if !live {
+            self.session_status = Some(format!(
+                "Dry-run: {} {} (MATCHA_CONTROLS=live to enable)",
+                program, args.join(" ")));
+            self.mark_panel_dirty();
+            return;
+        }
+        match Command::new(program).args(&args).spawn() {
+            Ok(_) => self.hide_panel(qh),
+            Err(e) => {
+                self.session_status = Some(format!("{} failed: {e}", action.label()));
+                self.mark_panel_dirty();
+            }
         }
     }
 
@@ -3609,11 +3740,13 @@ struct ScopedUndo {
     expires_at: Instant,
 }
 
+#[derive(Clone)]
 enum RootAction {
     App(String),
     Row(PageRow),
     Extra(bool),
 }
+#[derive(Clone)]
 struct RootEntry {
     row: LauncherRow,
     action: RootAction,
@@ -3745,6 +3878,7 @@ impl App {
         F: FnOnce(&mut PageStore) -> Result<T, String>,
     {
         let res = apply_store_mutation_to(&store_path(), &mut self.store, self.store_readonly, f);
+        *self.rows_cache.borrow_mut() = None;
         if let Err(ref e) = res {
             self.set_status(e.clone());
         }
@@ -3835,7 +3969,7 @@ impl App {
         self.cal_private_has_source = false;
         self.cal_private_stale = false;
         self.cal_private_events = 0;
-        self.rows_cache = None;
+        *self.rows_cache.borrow_mut() = None;
     }
     fn prompt_clear_private_ics(&mut self) {
         self.capture = Some(Capture::plain(
@@ -4061,7 +4195,7 @@ impl App {
         self.modk_target = None;
         self.state.query.clear();
         self.state.selected = 0;
-        self.rows_cache = None;
+        *self.rows_cache.borrow_mut() = None;
         if page == PageId::Clipboard { self.refresh_clipboard(); }
         if page == PageId::Calendar { self.refresh_calendar(); }
         self.mark_panel_dirty();
@@ -4306,7 +4440,7 @@ impl App {
         } else if let Some(q) = id.strip_prefix("fallback:translate:") {
             self.enter_page(PageId::Root);
             self.state.query = format!("translate {q}");
-            self.rows_cache = None;
+            *self.rows_cache.borrow_mut() = None;
             self.mark_panel_dirty();
         } else if let Some(q) = id.strip_prefix("fallback:snippet:") {
             self.capture = Some(Capture::plain(
@@ -4340,9 +4474,17 @@ impl App {
     }
     /// Unified root selection using the shared pure `build_root_entries`.
     fn root_entries(&self) -> (Vec<(String, String, PathBuf)>, Vec<RootEntry>) {
-        build_root_entries(&self.apps, &self.store, &self.page_data(),
+        if let Some((q, favs, entries)) = &*self.rows_cache.borrow() {
+            if q == &self.state.query {
+                return (favs.clone(), entries.clone());
+            }
+        }
+        let built = build_root_entries(&self.apps, &self.store, &self.page_data(),
                            &self.icon_paths, &self.state.query, today(),
-                           &self.usage, now_unix())
+                           &self.usage, now_unix());
+        *self.rows_cache.borrow_mut() =
+            Some((self.state.query.clone(), built.0.clone(), built.1.clone()));
+        built
     }
     /// Shared `RootLayout` matching `launcher_live_full` pixel-for-pixel.
     fn root_layout_info(&self) -> matcha_render::scene::RootLayout {
@@ -5337,6 +5479,13 @@ impl KeyboardHandler for App {
             return;
         }
         if event.keysym == Keysym::Escape {
+            // Layered Esc: armed session confirm disarms before hiding.
+            if panel == Panel::Session && self.session_menu.armed.is_some() {
+                self.session_menu.armed = None;
+                self.mark_panel_dirty();
+                self.draw_dirty(qh);
+                return;
+            }
             // Layered Esc: sub-page backs to root before hiding.
             if panel == Panel::Launcher && self.page != PageId::Root {
                 self.enter_page(PageId::Root);
@@ -5585,6 +5734,14 @@ impl KeyboardHandler for App {
                     self.grid.set_query(&q);
                 }
             }
+            Panel::Session => match event.keysym {
+                Keysym::Down | Keysym::Right => self.session_menu.move_selection(1),
+                Keysym::Up | Keysym::Left => self.session_menu.move_selection(-1),
+                Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                    self.activate_selected(qh); return;
+                }
+                _ => {}
+            },
             Panel::Overview => match event.keysym {
                 Keysym::Down | Keysym::Right =>
                     self.state.move_selection(1, self.windows.len()),
@@ -6269,6 +6426,16 @@ impl App {
                     }
                 }
             }
+            Panel::Session => {
+                for i in 0..surfaces_core::session::SessionAction::ALL.len() {
+                    if panels::rect_contains(panels::session_row_rect(i), lx, ly) {
+                        self.session_menu.select(i);
+                        self.activate_selected(qh);
+                        return;
+                    }
+                }
+                self.mark_panel_dirty();
+            }
             Panel::Lock | Panel::None => {}
         }
         self.draw_dirty(qh);
@@ -6546,7 +6713,7 @@ fn main() {
         last_clock_check: Instant::now() - Duration::from_secs(2),
         dock_hide_at: None,
         icon_paths,
-        rows_cache: None,
+        rows_cache: std::cell::RefCell::new(None),
         tray,
         tray_items: Vec::new(),
         tray_ready: None,
@@ -6570,6 +6737,10 @@ fn main() {
         next_window_token: 0,
         tooltip_hover: None,
         tooltip_shown: None,
+        osd: None,
+        osd_shown_at: Instant::now(),
+        session_menu: surfaces_core::session::SessionMenu::default(),
+        session_status: None,
     };
     println!("matcha-shell-ui: {} apps, dock {} items, fonts {}",
              app.apps.len(), app.dock_apps.len(), app.text.font_report().summary());
@@ -6594,6 +6765,11 @@ fn main() {
             // Poll at <=100ms when idle so nonblocking tray channel drains
             // keep <=100ms tray latency without busy-spinning.
             let mut timeout = if app.surfaces.iter().any(|s| s.dirty) { 4 } else { 100 };
+            if app.osd.is_some() {
+                let rem = surfaces_core::osd::OSD_TTL_MS
+                    .saturating_sub(app.osd_shown_at.elapsed().as_millis() as u64) as i32;
+                timeout = timeout.min(rem.max(1));
+            }
             if app.menu.is_none() && !app.pending_menu.is_pending() && app.tooltip_shown.is_none() {
                 if let Some((_, _, since)) = &app.tooltip_hover {
                     let rem = TOOLTIP_DWELL.saturating_sub(since.elapsed()).as_millis() as i32;
@@ -7482,6 +7658,35 @@ fn polish_proofs(dir: &std::path::Path) {
     }
     panels::composite_overlay(&mut mk_scene, overlay);
     write("raw-modk.png", &mk_scene, 1.0, &mut icons, &mut text);
+
+    // Big-polish proofs: provider tiles, emoji grid, OSD, session.
+    let web_rows = pg::rows_for(PageId::InternetSearch, "matcha", "All",
+                                &preview_store, &PageData::default(),
+                                Today { year: 2026, month: 12, day: 25 });
+    write("raw-internet-search.png",
+          &panels::launcher_page(PageId::InternetSearch, &web_rows, 0, "matcha", 0, false, None),
+          1.0, &mut icons, &mut text);
+    let emoji_rows = pg::rows_for(PageId::Emoji, "", "All",
+                                  &preview_store, &PageData::default(),
+                                  Today { year: 2026, month: 12, day: 25 });
+    write("raw-emoji.png",
+          &panels::launcher_page(PageId::Emoji, &emoji_rows, 3, "", 0, false, None),
+          1.0, &mut icons, &mut text);
+    write("raw-osd-volume.png",
+          &panels::osd(surfaces_core::osd::OsdState::new(
+              surfaces_core::osd::OsdKind::Volume, 0.68, 1), false),
+          2.0, &mut icons, &mut text);
+    write("raw-osd-brightness.png",
+          &panels::osd(surfaces_core::osd::OsdState::new(
+              surfaces_core::osd::OsdKind::Brightness, 0.42, 1), false),
+          2.0, &mut icons, &mut text);
+    let mut session_menu = surfaces_core::session::SessionMenu::default();
+    session_menu.select(4);
+    let _ = session_menu.activate(); // armed Shut Down confirm state
+    write("raw-session.png",
+          &panels::session(&session_menu, "Brayan", None, false),
+          1.0, &mut icons, &mut text);
+    write("raw-launcher@2x.png", &l_scene, 2.0, &mut icons, &mut text);
 
     let solid_scene = launcher_live_full(
         &proof_launcher_rows(), 0, &proof_favorites(), true, true, "", true,

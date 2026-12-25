@@ -11,12 +11,13 @@ use crate::error;
 use matcha_settings_ui::{registry, wallpaper, Picker};
 use surfaces_core::control_center::{ControlCenter, KeyboardState, NetworkState, Tile};
 use surfaces_core::notifications::{Action, NotificationCenter};
+use surfaces_core::osd::{OsdKind, OsdState};
 use surfaces_core::system_controls::{ControlError, Controls, RadioOp, RadioState};
 
 /// Mutually exclusive panel group. Dock/menu bar are chrome, not panels.
-pub const PANELS: [&str; 9] = [
+pub const PANELS: [&str; 10] = [
     "launcher", "clipboard", "control-center", "notifications",
-    "wallpaper", "app-grid", "settings", "overview", "lock",
+    "wallpaper", "app-grid", "settings", "overview", "lock", "session",
 ];
 const VIS: &str = "toggle|show|hide|status";
 pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
@@ -44,6 +45,8 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("settings", "toggle|show|hide|status|open [PAGE]|search QUERY", "Open Settings", ""),
     ("app-grid", VIS, "App grid from the dock launcher button", ""),
     ("overview", "toggle|show|hide|status|workspace N", "Workspace overview (Umbriel)", ""),
+    ("session", VIS, "Session/power menu (lock, sleep, log out, restart, shut down)", ""),
+    ("osd", "show KIND PCT|hide|status", "Level capsule overlay (volume|muted|brightness|keyboard); auto-shows on media-key control verbs", ""),
     ("subscribe", "[SINCE_REVISION]", "Stream status events on revision change", ""),
 ];
 
@@ -74,6 +77,8 @@ pub struct State {
     serial: u64,
     history: Vec<Entry>,
     clipboard_limit: usize,
+    osd: Option<OsdState>,
+    osd_seq: u64,
 }
 impl Default for State {
     fn default() -> Self {
@@ -82,7 +87,7 @@ impl Default for State {
             cc: ControlCenter::default(), known: ControlsKnown::default(),
             nc: NotificationCenter::new(),
             picker: Picker::default(), wallpaper_path: None, controls: Controls::dry_run(),
-            wallpaper_counter: 0, workspace: 1, serial: 0, history: Vec::new(),
+            wallpaper_counter: 0, workspace: 1, serial: 0, history: Vec::new(), osd: None, osd_seq: 0,
             clipboard_limit: std::env::var("MATCHA_CLIPBOARD_LIMIT").ok().and_then(|v| v.parse().ok()).filter(|n| (10..=1000).contains(n)).unwrap_or(100),
         }
     }
@@ -226,6 +231,8 @@ impl State {
             format!("settings_panel={}", vis("settings")),
             format!("overview={}", vis("overview")),
             format!("lock_panel={}", vis("lock")),
+            format!("session_panel={}", vis("session")),
+            format!("osd={}", self.osd.map(|o| o.field()).unwrap_or_else(|| "none".into())),
             format!("dock={}", self.dock as u8),
             format!("clipboard={}", self.history.len()),
             format!("notifications={}", self.nc.count()),
@@ -314,6 +321,18 @@ impl State {
     fn sync_focus_dnd(&mut self) {
         // Focus tile and notification DND are one switch (surfaces-core).
         self.nc.set_do_not_disturb(self.cc.focus);
+    }
+
+    /// Show/coalesce the OSD capsule. Seq bumps every update so the
+    /// shell resets its hide timer (media-key repeat debounce).
+    /// Skipped while Control Center is open: its sliders already
+    /// show the level, an OSD on top would be noise (macOS rule).
+    fn show_osd(&mut self, kind: OsdKind, level: f32) {
+        if self.panel_visible("control-center") {
+            return;
+        }
+        self.osd_seq = self.osd_seq.wrapping_add(1);
+        self.osd = Some(OsdState::new(kind, level, self.osd_seq));
     }
 
     fn run(&mut self, args: &[&str]) -> Reply {
@@ -531,6 +550,7 @@ impl State {
                 let outcome = self.controls.set_brightness(v).map_err(control_err)?;
                 self.cc.set_brightness(v);
                 if outcome.executed { self.known.brightness = true; }
+                self.show_osd(OsdKind::Brightness, self.cc.brightness);
                 self.bump();
                 Ok(vec![format!("brightness={}",
                                  (self.cc.brightness * 100.0).round() as i32),
@@ -548,6 +568,8 @@ impl State {
                                 self.known.muted = true;
                             }
                         }
+                        self.show_osd(if self.cc.muted { OsdKind::Muted } else { OsdKind::Volume },
+                                      self.cc.volume);
                         self.bump();
                         Ok(vec![format!("volume={}",
                                          (self.cc.volume * 100.0).round() as i32),
@@ -579,6 +601,8 @@ impl State {
                 let outcome = self.controls.set_muted(want).map_err(control_err)?;
                 self.cc.muted = want;
                 if outcome.executed { self.known.muted = true; }
+                self.show_osd(if want { OsdKind::Muted } else { OsdKind::Volume },
+                              self.cc.volume);
                 self.bump();
                 Ok(vec![format!("muted={}", want as u8),
                         format!("executed={}", outcome.executed)])
@@ -590,6 +614,7 @@ impl State {
                             self.cc.keyboard_backlight = Some(level);
                             self.cc.keyboard_state = KeyboardState::Known;
                             self.known.keyboard = true;
+                            self.show_osd(OsdKind::Keyboard, level);
                             self.bump();
                         }
                         Ok(vec![format!("keyboard={}",
@@ -617,6 +642,7 @@ impl State {
                             self.cc.keyboard_backlight = Some(v);
                             self.cc.keyboard_state = KeyboardState::Known;
                             self.known.keyboard = true;
+                            self.show_osd(OsdKind::Keyboard, v);
                             self.bump();
                         }
                         Ok(vec![format!("keyboard={}", (v * 100.0).round() as i32),
@@ -783,6 +809,21 @@ impl State {
                     "executed=false".into(),
                 ])
             }
+            ["osd", "show", kind, pct] => {
+                let kind = OsdKind::from_name(kind).ok_or_else(bad)?;
+                let v = percent(pct).ok_or_else(bad)?;
+                // Explicit show always displays, even over CC.
+                self.osd_seq = self.osd_seq.wrapping_add(1);
+                self.osd = Some(OsdState::new(kind, v, self.osd_seq));
+                self.bump();
+                one(format!("osd={}", self.osd.unwrap().field()))
+            }
+            ["osd", "hide"] => {
+                if self.osd.take().is_some() { self.bump(); }
+                one("osd=none")
+            }
+            ["osd", "status"] => one(format!("osd={}",
+                self.osd.map(|o| o.field()).unwrap_or_else(|| "none".into()))),
             ["lock"] => {
                 // Delegation record + panel state for the shell's lock
                 // surface. The daemon executes nothing and there is

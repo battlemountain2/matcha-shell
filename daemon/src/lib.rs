@@ -339,7 +339,7 @@ mod tests {
     fn registry() {
         let mut state = State::default();
         let mut verbs = vec![];
-        for line in ["ping", "status", "help", "commands list", "launcher toggle", "clipboard list", "control-center hide", "notifications clear", "wallpaper next", "dock show", "lock", "files open", "calculator query 1", "translate en-es hello", "panel-toggle launcher", "panel-show clipboard", "panel-hide wallpaper", "dock-toggle", "dock-show", "dock-hide", "wallpaper-next", "settings open", "app-grid toggle", "overview show", "subscribe"] {
+        for line in ["ping", "status", "help", "commands list", "launcher toggle", "clipboard list", "control-center hide", "notifications clear", "wallpaper next", "dock show", "lock", "files open", "calculator query 1", "translate en-es hello", "panel-toggle launcher", "panel-show clipboard", "panel-hide wallpaper", "dock-toggle", "dock-show", "dock-hide", "wallpaper-next", "settings open", "app-grid toggle", "overview show", "session toggle", "osd show volume 50", "subscribe"] {
             assert_eq!(send(&mut state, line)[2], "ok", "{line}");
             verbs.push(line.split_whitespace().next().unwrap())
         }
@@ -424,6 +424,31 @@ mod tests {
         send(&mut s, "lock");
         assert_eq!(send(&mut s, "lock status")[3], "locked");
         assert_eq!(send(&mut s, "lock unlock")[3], "E_BAD_ARGS");
+    }
+
+    #[test]
+    fn osd_verbs_and_media_key_auto_show() {
+        let mut s = State::default();
+        assert_eq!(send(&mut s, "osd status")[3], "osd=none");
+        assert_eq!(send(&mut s, "osd show volume 68")[3], "osd=volume:68:1");
+        // Repeat coalesces: seq bumps so the shell resets its timer.
+        assert_eq!(send(&mut s, "osd show volume 72")[3], "osd=volume:72:2");
+        assert!(send(&mut s, "status").iter().any(|x| x == "osd=volume:72:2"));
+        assert_eq!(send(&mut s, "osd show bogus 1")[3], "E_BAD_ARGS");
+        assert_eq!(send(&mut s, "osd hide")[3], "osd=none");
+        // Media-key path: volume verb auto-shows the capsule.
+        send(&mut s, "control-center volume 40");
+        assert!(send(&mut s, "status").iter()
+            .any(|x| x.starts_with("osd=volume:40:")), "auto osd");
+        // While Control Center is open its sliders are the feedback:
+        // no OSD stacked on top.
+        send(&mut s, "osd hide");
+        send(&mut s, "control-center show");
+        send(&mut s, "control-center brightness 55");
+        assert!(send(&mut s, "status").iter().any(|x| x == "osd=none"));
+        // Session is a normal exclusive panel.
+        assert_eq!(send(&mut s, "session show")[3], "shown");
+        assert!(send(&mut s, "status").iter().any(|x| x == "session_panel=1"));
     }
 
     #[test]

@@ -32,7 +32,7 @@ pub const BAR_MIN_CENTER_GAP: f32 = 24.0;
 pub const BAR_MAX_TRAY_SLOTS: usize = 6;
 pub const BAR_PILL_Y: f32 = 4.0;
 pub const BAR_PILL_H: f32 = 24.0;
-pub const BAR_PILL_RADIUS: f32 = 6.0;
+pub const BAR_PILL_RADIUS: f32 = 12.0; // capsule (h/2), macOS Tahoe hover pill
 pub const BAR_HOVER_ALPHA: f32 = 0.10;
 pub const BAR_OPEN_ALPHA: f32 = 0.16;
 /// Calm consistent rest opacity for harmonized third-party tray artwork
@@ -268,6 +268,8 @@ pub struct BarContent {
 /// Interactive hit target inside the menu bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BarHit {
+    /// Diamond Facet mark (macOS Apple-menu spot): session/power.
+    Session,
     AppMenu,
     Menu(usize),
     Tray(String),
@@ -403,9 +405,18 @@ pub fn menu_bar_layout(
             .unwrap_or_else(|| estimate_text_width(text, BAR_TEXT_SIZE, weight))
     };
 
-    // Left cluster: app name (600) + caller-provided menus (500).
-    let mut x = BAR_PAD_X;
-    let mut left_hitbox_right = BAR_PAD_X;
+    // Left cluster: Diamond Facet mark (session/power, macOS
+    // Apple-menu spot), app name (600), caller-provided menus (500).
+    let mark_pill = Rect::new(8.0, BAR_PILL_Y, 32.0, BAR_PILL_H);
+    if let Some(q) = bar_pill_quad(mark_pill, &BarHit::Session, state) {
+        s.quads.push(q);
+    }
+    s.input_regions.push(mark_pill);
+    hits.push((mark_pill, BarHit::Session));
+    s.icons.push(IconItem::new(Rect::new(15.0, 7.0, 18.0, 18.0),
+                               owned_icon("launcher.svg")).headroom(2.0));
+    let mut x = BAR_PAD_X + 34.0;
+    let mut left_hitbox_right = mark_pill.right();
 
     let app_w = label_w(0, &content.app, 600);
     let app_pill = Rect::new(x - 8.0, BAR_PILL_Y, app_w + 16.0, BAR_PILL_H);
@@ -1098,10 +1109,10 @@ pub const FOOTER_MENU_SIZE: f32 = 28.0;
 pub const FOOTER_PAD_X: f32 = 16.0;
 pub const FOOTER_PILL_PAD_X: f32 = 12.0;
 pub const FOOTER_PILL_GAP: f32 = 8.0;
-pub const FOOTER_PILL_RADIUS: f32 = 8.0;
+pub const FOOTER_PILL_RADIUS: f32 = 14.0; // capsule: FOOTER_PILL_H / 2 (macOS/Raycast footer)
 pub const FOOTER_CHIP_H: f32 = 20.0;
 pub const FOOTER_CHIP_PAD_X: f32 = 7.0;
-pub const FOOTER_CHIP_RADIUS: f32 = 6.0;
+pub const FOOTER_CHIP_RADIUS: f32 = 10.0; // capsule: FOOTER_CHIP_H / 2
 pub const FOOTER_Y: f32 = LAUNCHER_H - FOOTER_BAR_H;
 
 fn footer_text_w(text: &str, size: f32) -> f32 {
@@ -1137,19 +1148,42 @@ pub fn footer_pill_parts(rect: Rect, chip: &str) -> (Rect, Rect) {
     (label_rect, chip_rect)
 }
 
-/// Draw one footer pill. `emphasis` only changes wash strength; geometry,
-/// typography and baseline are identical. Glass/transparency untouched.
+/// Translucent macOS capsule material for footer controls, calibrated
+/// against Raycast's footer buttons: a dark translucent tint so the
+/// capsule reads as glass over the 0.68 panel (never an opaque slab),
+/// a whisper white wash, a specular top hairline, and a hollow rim.
+/// `emphasis` (primary action) only strengthens the wash; geometry,
+/// typography and baseline are identical for every footer control.
+pub fn draw_footer_capsule(s: &mut Surface, rect: Rect, emphasis: bool) {
+    let radius = rect.h * 0.5;
+    // Dark translucent tint: capsule separates from panel glass by value,
+    // wallpaper hue still bleeds through (alpha well under panel 0.68).
+    s.quads.push(Quad::new(rect, radius,
+        Color::hex(0x000000, if emphasis { 0.30 } else { 0.22 }), QuadKind::Solid));
+    s.quads.push(Quad::new(rect, radius,
+        Color::hex(0xffffff, if emphasis { 0.10 } else { 0.07 }), QuadKind::Solid));
+    // Specular top edge: inset hairline following the capsule crown.
+    s.quads.push(Quad::new(
+        Rect::new(rect.x + radius * 0.72, rect.y + 1.0,
+                  (rect.w - radius * 1.44).max(0.0), 1.0),
+        0.5, Color::hex(0xffffff, if emphasis { 0.16 } else { 0.11 }), QuadKind::Hairline));
+    s.quads.push(Quad::rim(rect, radius, 1.0,
+        Color::hex(0xffffff, if emphasis { 0.10 } else { 0.07 })));
+}
+
+/// Draw one footer pill (label + key chip) on the capsule material.
+/// The chip is a recessed translucent capsule: darker than the pill,
+/// rim only, so the key reads inset like macOS/Raycast kbd chips.
 pub fn draw_footer_pill(s: &mut Surface, rect: Rect, label: &str, chip: &str, emphasis: bool) {
     let (label_rect, chip_rect) = footer_pill_parts(rect, chip);
-    s.quads.push(Quad::new(rect, FOOTER_PILL_RADIUS,
-        Color::hex(0xffffff, if emphasis { 0.10 } else { 0.07 }), QuadKind::Solid));
-    s.quads.push(Quad::rim(rect, FOOTER_PILL_RADIUS, 1.0,
-        Color::hex(0xffffff, 0.055)));
+    draw_footer_capsule(s, rect, emphasis);
     // Same baseline for label and chip text (12px label, 11px chip).
     s.texts.push(TextItem::new(label_rect.x, rect.y + 7.0, label_rect.w,
         label, 12.0, if emphasis { primary() } else { secondary().with_alpha(0.95) }).weight(500));
     s.quads.push(Quad::new(chip_rect, FOOTER_CHIP_RADIUS,
-        Color::hex(0xffffff, 0.09), QuadKind::Solid));
+        Color::hex(0x000000, 0.20), QuadKind::Solid));
+    s.quads.push(Quad::rim(chip_rect, FOOTER_CHIP_RADIUS, 1.0,
+        Color::hex(0xffffff, 0.07)));
     s.texts.push(TextItem::new(chip_rect.x, rect.y + 7.5, chip_rect.w,
         chip, 11.0, secondary()).weight(500).center());
 }
@@ -1491,7 +1525,7 @@ pub fn launcher_live_with_prompt(
         }
         if let Some(alias) = &row.alias {
             if alias_x >= tx + 18.0 || row.subtitle.is_empty() {
-                s.quads.push(Quad::new(Rect::new(alias_x, y + 10.0, alias_w, 21.0), 6.0,
+                s.quads.push(Quad::new(Rect::new(alias_x, y + 10.0, alias_w, 21.0), 10.5,
                                        Color::hex(0xffffff, 0.08), QuadKind::Solid));
                 s.texts.push(TextItem::new(alias_x, y + 13.5, alias_w, alias, 11.0,
                                            primary().with_alpha(0.84)).weight(500).center());
@@ -1540,7 +1574,7 @@ pub fn launcher_live_with_prompt(
     let fy = panel_h - FOOTER_BAR_H;
     let (menu_rect, primary_rect, actions_rect) = footer_rects(panel_h, footer_action);
     s.quads.push(Quad::new(Rect::new(0.0, fy, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
-    s.quads.push(Quad::new(menu_rect, FOOTER_PILL_RADIUS, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+    draw_footer_capsule(&mut s, menu_rect, false);
     s.icons.push(IconItem::new(Rect::new(menu_rect.x + 7.0, menu_rect.y + 7.0, 14.0, 14.0),
                                owned_icon("cc-overview.svg")).tinted(primary().with_alpha(0.90)).headroom(2.0));
     s.input_regions.push(menu_rect);
@@ -1549,7 +1583,7 @@ pub fn launcher_live_with_prompt(
         let max_w = right_edge - menu_rect.right() - 20.0;
         let tw = (msg.chars().count() as f32 * 6.8 + 20.0).clamp(100.0, max_w.max(100.0));
         let pill = Rect::new(menu_rect.right() + 10.0, menu_rect.y, tw, FOOTER_PILL_H);
-        s.quads.push(Quad::new(pill, FOOTER_PILL_RADIUS, Color::hex(0xffffff, 0.07), QuadKind::Solid));
+        draw_footer_capsule(&mut s, pill, false);
         s.texts.push(TextItem::new(pill.x + 10.0, pill.y + 7.0, pill.w - 20.0,
                                    msg, 11.5, primary().with_alpha(0.92)).weight(500));
     }
@@ -1604,7 +1638,7 @@ pub fn file_search(query: &str, files: &[(&str, &str)], selected: usize, solid: 
     let fy = LAUNCHER_H - FOOTER_BAR_H;
     s.quads.push(Quad::new(Rect::new(0.0, fy, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
     let (menu_rect, primary_rect, actions_rect) = footer_rects(LAUNCHER_H, "Open");
-    s.quads.push(Quad::new(menu_rect, FOOTER_PILL_RADIUS, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+    draw_footer_capsule(&mut s, menu_rect, false);
     s.icons.push(IconItem::new(Rect::new(menu_rect.x + 7.0, menu_rect.y + 7.0, 14.0, 14.0), owned_icon("cc-overview.svg")).tinted(primary().with_alpha(0.90)).headroom(2.0));
     draw_footer_pill(&mut s, primary_rect, "Open", "↵", true);
     draw_footer_pill(&mut s, actions_rect, "Actions", "Mod+K", false);
@@ -1663,7 +1697,7 @@ pub fn clipboard(entries: &[(String, bool)], selected: usize, solid: bool) -> Su
     s.quads.push(Quad::new(Rect::new(0.0, fy, LAUNCHER_W, 1.0), 0.0,
                            edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
     let (menu_rect, primary_rect, actions_rect) = footer_rects(LAUNCHER_H, "Paste");
-    s.quads.push(Quad::new(menu_rect, FOOTER_PILL_RADIUS, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+    draw_footer_capsule(&mut s, menu_rect, false);
     s.icons.push(IconItem::new(Rect::new(menu_rect.x + 7.0, menu_rect.y + 7.0, 14.0, 14.0), owned_icon("cc-overview.svg")).tinted(primary().with_alpha(0.90)).headroom(2.0));
     draw_footer_pill(&mut s, primary_rect, "Paste", "↵", true);
     draw_footer_pill(&mut s, actions_rect, "Actions", "Mod+K", false);
@@ -1693,6 +1727,25 @@ mod tests {
         assert!(long.w > primary.w);
     }
     #[test]
+    #[test]
+    fn footer_pills_are_translucent_capsules() {
+        // macOS/Raycast footer: capsule radius = h/2, every material
+        // layer translucent (panel glass 0.68 shows through), chip
+        // recessed capsule, specular top hairline present.
+        assert_eq!(FOOTER_PILL_RADIUS, FOOTER_PILL_H * 0.5);
+        assert_eq!(FOOTER_CHIP_RADIUS, FOOTER_CHIP_H * 0.5);
+        assert_eq!(BAR_PILL_RADIUS, BAR_PILL_H * 0.5);
+        let mut s = Surface::default();
+        let rect = Rect::new(0.0, 0.0, 120.0, FOOTER_PILL_H);
+        draw_footer_pill(&mut s, rect, "Open", "\u{21b5}", true);
+        assert!(s.quads.iter().all(|q| q.color.3 < 0.68),
+                "footer material must stay translucent: {:?}", s.quads.iter().map(|q| q.color.3).collect::<Vec<_>>());
+        assert!(s.quads.iter().any(|q| q.rect == rect && q.radius == FOOTER_PILL_RADIUS));
+        assert!(s.quads.iter().any(|q| q.kind == QuadKind::Hairline && q.rect.y == rect.y + 1.0),
+                "specular top hairline");
+        let (_, chip) = footer_pill_parts(rect, "\u{21b5}");
+        assert!(s.quads.iter().any(|q| q.rect == chip && q.radius == FOOTER_CHIP_RADIUS));
+    }
     fn default_bar_tinted_glass_real_text_and_tray() {
         let s = menu_bar(1920.0, false, false);
         let g = s.quads.iter().find(|q| q.kind == QuadKind::Glass).unwrap();
@@ -1765,7 +1818,7 @@ mod tests {
         // Symmetric 16px outer padding around text labels.
         let app_t = s.texts.iter().find(|t| t.text == "Files").unwrap();
         let clock_t = s.texts.iter().find(|t| t.text.contains("PM")).unwrap();
-        assert_eq!(app_t.x, BAR_PAD_X);
+        assert_eq!(app_t.x, BAR_PAD_X + 34.0); // after Diamond mark
         assert!((clock_t.x + clock_t.w - (1920.0 - BAR_PAD_X)).abs() < 1e-4);
         // Hover pill 0.10, open pill 0.16, radius 6.
         let pills: Vec<_> = s.quads.iter().filter(|q| q.kind == QuadKind::Selection).collect();
@@ -1804,8 +1857,10 @@ mod tests {
             label_widths: None,
         };
         let (s, hits) = menu_bar_layout(1280.0, BarGlass::Tinted, &content, &BarState::default());
-        assert_eq!(s.icons.len(), 1, "only owned control center icon when tray empty");
-        assert!(s.icons[0].path.ends_with("control-center.svg"));
+        assert_eq!(s.icons.len(), 2, "Diamond mark + control center when tray empty");
+        assert!(s.icons[0].path.ends_with("launcher.svg"), "Diamond Facet mark first");
+        assert!(s.icons[1].path.ends_with("control-center.svg"));
+        assert!(hits.iter().any(|(_, h)| *h == BarHit::Session));
         assert!(!hits.iter().any(|(_, h)| matches!(h, BarHit::Tray(_) | BarHit::TrayOverflow)));
         assert!(hits.iter().any(|(_, h)| *h == BarHit::ControlCenter));
         assert!(hits.iter().any(|(_, h)| *h == BarHit::Clock));
@@ -1837,7 +1892,7 @@ mod tests {
                     assert!(has_ov, "width={width} count={count} must overflow");
                     assert_eq!(shown, BAR_MAX_TRAY_SLOTS - 1);
                 }
-                assert!(s.icons.iter().all(|i| i.rect.y == 8.0 && i.rect.w == BAR_TRAY_ICON_SIZE));
+                assert!(s.icons[1..].iter().all(|i| i.rect.y == 8.0 && i.rect.w == BAR_TRAY_ICON_SIZE));
             }
         }
         // Narrow width triggers overflow even with < BAR_MAX_TRAY_SLOTS items.
@@ -1984,6 +2039,6 @@ mod tests {
         for item in proof_bar_status_fixtures() {
             assert!(item.glyph.icon_path().exists(), "{}", item.glyph.icon_name());
         }
-        assert_eq!(s.icons.len(), 2 + 5 + 1);
+        assert_eq!(s.icons.len(), 1 + 2 + 5 + 1); // Diamond mark + tray + status + CC
     }
 }

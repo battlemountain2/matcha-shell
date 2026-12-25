@@ -5,7 +5,7 @@
 //! (surfaces-core / settings-ui / launcher-extras) and emits a
 //! renderer `Surface` at the panel's logical size. main.rs offsets
 //! it inside the fullscreen catcher surface; blur region is the
-//! panel rect only, never the catcher. Calibrated glass 0.76, Geist/Maple by
+//! panel rect only, never the catcher. Calibrated glass 0.68, Geist/Maple by
 //! token, Matcha-owned icons only for shell surfaces.
 
 use matcha_launcher_extras::grid::AppGrid;
@@ -832,6 +832,94 @@ pub fn overview(windows: &[WindowInfo], workspace: u32, source: &str,
     s
 }
 
+/// OSD capsule 300x68: translucent glass (0.68, same material as
+/// every panel), owned glyph in a wash circle, label + percent,
+/// 16-segment level bar (macOS blocks). Click-through: input
+/// regions empty, no keyboard, auto-hide is the shell's timer.
+pub fn osd(state: surfaces_core::osd::OsdState, solid: bool) -> Surface {
+    use surfaces_core::osd::{OSD_H, OSD_SEGMENTS, OSD_W};
+    let mut s = panel_surface(OSD_W, OSD_H, solid, OSD_H * 0.5);
+    s.input_regions.clear();
+    // Glyph circle, CC grammar (wash fill + tinted owned glyph).
+    let (cx, cy, d) = (36.0, OSD_H * 0.5, 40.0);
+    s.quads.push(Quad::new(Rect::new(cx - d / 2.0, cy - d / 2.0, d, d), d / 2.0,
+                           Color::hex(0xffffff, 0.10), QuadKind::Dot));
+    let g = 21.0;
+    s.icons.push(IconItem::new(Rect::new(cx - g / 2.0, cy - g / 2.0, g, g),
+                               owned_icon(state.kind.icon(state.level)))
+        .tinted(primary().with_alpha(0.94)).headroom(2.0));
+    s.texts.push(TextItem::new(66.0, 13.0, 150.0, state.kind.label(), 13.0, primary()).weight(600));
+    s.texts.push(TextItem::new(OSD_W - 76.0, 13.0, 52.0, &state.percent_label(), 13.0,
+                               secondary()).weight(500).right().mono());
+    // Segment bar: filled = primary, empty = faint wash; 2px gaps.
+    let (bar_x, bar_y, bar_w, bar_h) = (66.0, 40.0, OSD_W - 66.0 - 24.0, 6.0);
+    let gap = 2.0;
+    let seg_w = (bar_w - gap * (OSD_SEGMENTS as f32 - 1.0)) / OSD_SEGMENTS as f32;
+    let filled = state.filled_segments();
+    for i in 0..OSD_SEGMENTS {
+        let x = bar_x + i as f32 * (seg_w + gap);
+        let color = if i < filled {
+            primary().with_alpha(0.92)
+        } else {
+            Color::hex(0xffffff, 0.16)
+        };
+        s.quads.push(Quad::new(Rect::new(x, bar_y, seg_w, bar_h), 3.0, color, QuadKind::Solid));
+    }
+    s
+}
+
+/// Session/power panel 400x384: macOS Apple-menu tail. Rows share
+/// the launcher row grammar (selection wash, glyph circle, title +
+/// subtitle); an armed destructive row turns into its confirm
+/// state in place — no second dialog, Esc backs out.
+pub const SESSION_W: f32 = 400.0;
+pub const SESSION_H: f32 = 384.0;
+pub const SESSION_ROW_TOP: f32 = 76.0;
+pub const SESSION_ROW_PITCH: f32 = 56.0;
+pub fn session_row_rect(i: usize) -> Rect {
+    Rect::new(12.0, SESSION_ROW_TOP + i as f32 * SESSION_ROW_PITCH,
+              SESSION_W - 24.0, 52.0)
+}
+pub fn session(menu: &surfaces_core::session::SessionMenu,
+               user: &str, status: Option<&str>, solid: bool) -> Surface {
+    use surfaces_core::session::SessionAction;
+    let mut s = panel_surface(SESSION_W, SESSION_H, solid, 24.0);
+    s.icons.push(IconItem::new(Rect::new(24.0, 20.0, 28.0, 28.0),
+                               owned_icon("launcher.svg")).headroom(2.0));
+    s.texts.push(TextItem::new(62.0, 25.0, 300.0, user, 15.0, primary()).weight(600));
+    for (i, action) in SessionAction::ALL.iter().enumerate() {
+        let r = session_row_rect(i);
+        let armed = menu.armed == Some(*action);
+        if i == menu.selected {
+            s.quads.push(Quad::new(r, 14.0,
+                if armed { Color::hex(0xec877d, 0.20) }
+                else { Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA) },
+                QuadKind::Selection));
+        }
+        let (cx, cy, d) = (r.x + 30.0, r.y + r.h * 0.5, 38.0);
+        s.quads.push(Quad::new(Rect::new(cx - d / 2.0, cy - d / 2.0, d, d), d / 2.0,
+            if armed { Color::hex(0xec877d, 0.85) } else { Color::hex(0xffffff, 0.10) },
+            QuadKind::Dot));
+        let g = 19.0;
+        s.icons.push(IconItem::new(Rect::new(cx - g / 2.0, cy - g / 2.0, g, g),
+                                   owned_icon(action.icon()))
+            .tinted(if armed { Color::hex(0x2a1410, 1.0) } else { primary().with_alpha(0.94) })
+            .headroom(2.0));
+        let title = if armed { action.confirm_label() } else { action.label().to_string() };
+        let sub = if armed { "Press Enter again to confirm · Esc cancels" }
+                  else { action.subtitle() };
+        s.texts.push(TextItem::new(r.x + 62.0, r.y + 10.0, r.w - 78.0, &title, 14.0,
+                                   primary()).weight(600));
+        s.texts.push(TextItem::new(r.x + 62.0, r.y + 30.0, r.w - 78.0, sub, 12.0,
+                                   if armed { Color::hex(0xec877d, 0.95) } else { secondary() }));
+    }
+    let foot = status.filter(|m| !m.is_empty())
+        .unwrap_or("Esc to cancel");
+    s.texts.push(TextItem::new(24.0, SESSION_H - 30.0, SESSION_W - 48.0, foot, 11.5,
+                               secondary().with_alpha(0.85)).center());
+    s
+}
+
 /// Composite a layered overlay surface (e.g. `modk_menu`) above `base`.
 /// Appends into `base.overlays` so both CPU and GPU renderers draw the
 /// overlay in its own painter's-order pass (quads -> icons -> texts) ON
@@ -1004,7 +1092,7 @@ pub fn modk_menu_titled(actions: &[Action], selected: usize, panel_w: f32, panel
 /// footer primary pill. One geometry for every page so symmetry and
 /// typography cannot drift per page: 24px side pads both sides,
 /// chips end flush at x=856, list text at x=68 like root rows,
-/// title 14/500 + subtitle 13 secondary on one baseline, glass 0.76.
+/// title 14/500 + subtitle 13 secondary on one baseline, glass 0.68.
 /// Widgets stay root-only; sub-pages are list + detail, no cards.
 pub const PAGE_W: f32 = 880.0;
 pub const PAGE_H: f32 = 560.0;
@@ -1225,7 +1313,7 @@ pub fn launcher_page_with_prompt(
                                        QuadKind::Selection));
             }
             let glyph = row.copy_text.as_deref().unwrap_or("");
-            s.texts.push(TextItem::new(cell.x, cell.y + 18.0, cell.w, glyph, 32.0,
+            s.texts.push(TextItem::new(cell.x, cell.y + 16.0, cell.w, glyph, 36.0,
                                        primary()).emoji().center());
             if row.pinned {
                 s.quads.push(Quad::new(Rect::new(cell.right() - 12.0, cell.y + 8.0, 6.0, 6.0),
@@ -1240,8 +1328,8 @@ pub fn launcher_page_with_prompt(
             let kw = row.alias.as_deref().map(|a| format!("  ·  Keyword: {a}")).unwrap_or_default();
             let preview_y = PAGE_FOOTER_Y - 40.0;
             let glyph = row.copy_text.as_deref().unwrap_or("");
-            s.texts.push(TextItem::new(24.0, preview_y - 2.0, 30.0, glyph, 18.0, primary()).emoji());
-            s.texts.push(TextItem::new(56.0, preview_y, PAGE_W - 80.0,
+            s.texts.push(TextItem::new(24.0, preview_y - 9.0, 40.0, glyph, 30.0, primary()).emoji());
+            s.texts.push(TextItem::new(68.0, preview_y, PAGE_W - 92.0,
                                        &format!("{name}  ·  {cat}{kw}"), 13.0, primary()).weight(500));
         }
     } else {
@@ -1286,7 +1374,7 @@ pub fn launcher_page_with_prompt(
             }
             if let Some(alias) = &row.alias {
                 if alias_x >= 68.0 + 40.0 {
-                    s.quads.push(Quad::new(Rect::new(alias_x, y + 11.0, alias_w, 22.0), 6.0,
+                    s.quads.push(Quad::new(Rect::new(alias_x, y + 11.0, alias_w, 22.0), 11.0,
                                            Color::hex(0xffffff, 0.08), QuadKind::Solid));
                     s.texts.push(TextItem::new(alias_x, y + 15.0, alias_w, alias, 11.5,
                                                primary().with_alpha(0.84)).weight(500).center());
@@ -1382,7 +1470,7 @@ pub fn launcher_page_with_prompt(
     let (menu_btn, primary_rect, actions_rect) = matcha_render::scene::footer_rects(PAGE_H, sp.primary_action);
     s.quads.push(Quad::new(Rect::new(0.0, fy, PAGE_W, 1.0), 0.0,
                            edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
-    s.quads.push(Quad::new(menu_btn, 8.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+    matcha_render::scene::draw_footer_capsule(&mut s, menu_btn, false);
     s.icons.push(IconItem::new(Rect::new(menu_btn.x + 7.0, menu_btn.y + 7.0, 14.0, 14.0),
                                owned_icon("cc-overview.svg")).tinted(primary().with_alpha(0.90)).headroom(2.0));
     let can_act = rows.get(selected)
@@ -1393,7 +1481,7 @@ pub fn launcher_page_with_prompt(
         let max_w = right_edge - menu_btn.right() - 20.0;
         let tw = (msg.chars().count() as f32 * 6.8 + 20.0).clamp(100.0, max_w.max(100.0));
         let pill = Rect::new(menu_btn.right() + 10.0, menu_btn.y, tw, matcha_render::scene::FOOTER_PILL_H);
-        s.quads.push(Quad::new(pill, matcha_render::scene::FOOTER_PILL_RADIUS, Color::hex(0xffffff, 0.07), QuadKind::Solid));
+        matcha_render::scene::draw_footer_capsule(&mut s, pill, false);
         s.texts.push(TextItem::new(pill.x + 10.0, pill.y + 7.0, pill.w - 20.0,
                                    msg, 11.5, primary().with_alpha(0.92)).weight(500));
     }
@@ -1432,7 +1520,7 @@ pub fn calendar_row_hit(rows_len: usize, selected: usize, lx: f32, ly: f32) -> O
 
 /// Calendar page: month grid left, agenda/source rows right, same
 /// header/chips/search/footer geometry as every launcher page.
-/// Glass 0.76 single slab, card wash only on the month module.
+/// Glass 0.68 single slab, card wash only on the month module.
 #[allow(clippy::too_many_arguments)]
 pub fn calendar_page(
     rows: &[PageRow],
@@ -1573,7 +1661,7 @@ pub fn calendar_page_with_empty(
     let (menu_btn, primary_rect, actions_rect) = matcha_render::scene::footer_rects(PAGE_H, sp.primary_action);
     s.quads.push(Quad::new(Rect::new(0.0, fy, PAGE_W, 1.0), 0.0,
                            edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
-    s.quads.push(Quad::new(menu_btn, 8.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+    matcha_render::scene::draw_footer_capsule(&mut s, menu_btn, false);
     s.icons.push(IconItem::new(Rect::new(menu_btn.x + 7.0, menu_btn.y + 7.0, 14.0, 14.0),
                                owned_icon("cc-overview.svg")).tinted(primary().with_alpha(0.90)).headroom(2.0));
     if let Some(msg) = status.filter(|m| !m.is_empty()) {
@@ -1581,7 +1669,7 @@ pub fn calendar_page_with_empty(
         let max_w = right_edge - menu_btn.right() - 20.0;
         let tw = (msg.chars().count() as f32 * 6.8 + 20.0).clamp(100.0, max_w.max(100.0));
         let pill = Rect::new(menu_btn.right() + 10.0, menu_btn.y, tw, matcha_render::scene::FOOTER_PILL_H);
-        s.quads.push(Quad::new(pill, matcha_render::scene::FOOTER_PILL_RADIUS, Color::hex(0xffffff, 0.07), QuadKind::Solid));
+        matcha_render::scene::draw_footer_capsule(&mut s, pill, false);
         s.texts.push(TextItem::new(pill.x + 10.0, pill.y + 7.0, pill.w - 20.0,
                                    &trunc(msg, 64), 11.5, primary().with_alpha(0.92)).weight(500));
     }
@@ -1773,7 +1861,7 @@ mod page_scene_tests {
         let s = launcher_page(PageId::Functions, &rows, 0, "", 0, false, None);
         // All alias pills must share the exact same right edge (content_right = 498).
         let pill_rights: Vec<f32> = s.quads.iter()
-            .filter(|q| q.radius == 6.0 && q.rect.h == 22.0)
+            .filter(|q| q.radius == 11.0 && q.rect.h == 22.0) // capsule alias badge
             .map(|q| q.rect.right())
             .collect();
         assert!(!pill_rights.is_empty());

@@ -41,8 +41,10 @@ impl Default for LauncherSettings {
             widgets: true,
             history: Vec::new(),
             fallbacks: vec![
-                FallbackCommand { name: "Web Search".into(), group: "Web".into(),
-                    template: "https://duckduckgo.com/?q={query}".into() },
+                // Google is the default web search everywhere
+                // (root fallback, Internet Search page, quicklink q0).
+                FallbackCommand { name: "Search Google".into(), group: "Web".into(),
+                    template: "https://www.google.com/search?q={query}".into() },
                 FallbackCommand { name: "Translate".into(), group: "Matcha".into(),
                     template: "matcha://translate?q={query}".into() },
                 FallbackCommand { name: "Search Snippets".into(), group: "Snippets".into(),
