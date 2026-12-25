@@ -13,7 +13,7 @@ composited over a gradient stand-in; Umbriel blur is never faked).
 |---|---|---|
 | Launcher footer | Squarish 8px-radius white-wash pills, opaque-looking | Translucent macOS capsules (radius h/2): dark tint 0.22/0.30 + wash + specular top hairline + rim; key chip recessed capsule; menu button + status pill share `draw_footer_capsule` on root, pages, calendar, file search, clipboard |
 | Menu bar | No Apple-menu equivalent; hover pills squarish | Diamond Facet mark at far left opens session/power panel; hover/open pills capsule radius 12 |
-| Web search | Every engine same grey magnifier; root fallback "Search Web"; settings fallback defaulted DuckDuckGo | Owned provider tiles (Google segmented ring, DDG, YouTube, GitHub, Wikipedia — abstract originals, no copied logos); Google first/default everywhere: Internet Search, root fallback "Search Google", seeded quicklink q0, settings fallback; quicklink rows get provider tile by host |
+| Web search | Every engine same grey magnifier; root fallback "Search Web"; settings fallback defaulted DuckDuckGo | Real provider favicons (system theme, then provider-domain HTTPS cache; custom redraw tiles deleted 2026-12-24); Google first/default everywhere: Internet Search, root fallback "Search Google", seeded quicklink q0, settings fallback; quicklink rows get real favicon by host |
 | Emoji | Preview glyph 18px; fallback chain thin; no proof of color | Glyph 36px, preview 30px; chain Noto Color → Apple → Twemoji → Segoe → JoyPixels → Noto Emoji (mono last, not tofu); font report names emoji family; 2x color-pixel test |
 | OSD | Missing entirely (volume/brightness keys had no feedback) | `surfaces-core::osd` model + daemon `osd show/hide/status` + auto-show on media-key control verbs (suppressed while CC open) + shell-ui click-through capsule surface `matcha-osd`, 16 segments, 1.5s expiry, seq coalescing |
 | Session/power | Missing (no lock/sleep/logout/restart/shutdown surface) | `surfaces-core::session` model + `Panel::Session` + daemon `session` panel + Diamond mark entry; destructive actions arm-then-confirm in place; execution gated `MATCHA_CONTROLS=live`, dry-run status line otherwise |
@@ -88,3 +88,11 @@ Proofs regenerated (`--polish-proofs` + composited `proof-*.png` in
 `~/workspace/matcha-big-polish/assets/`): session (dim Lock, single
 Esc), OSD volume/brightness, emoji 12-col, internet search tiles,
 launcher footer/alias, menu bar bare mark. Inspected full-size.
+
+## Notif / screenshot / clipboard / tray pass (2026-12-24 night)
+
+Proofs + report: `~/workspace/matcha-notif-shot-clip/assets/`.
+Freedesktop notifications D-Bus service + banners, screenshot UI
+(grim/wl-copy), clipboard images + Ctrl+V paste, tray overlay badge
++ untouched real pixmaps. Honest limits in that README (VM has no
+Wayland/grim/wl-copy/Geist; live matcha untouched).

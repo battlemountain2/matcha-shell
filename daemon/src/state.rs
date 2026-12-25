@@ -10,7 +10,7 @@
 use crate::error;
 use matcha_settings_ui::{registry, wallpaper, Picker};
 use surfaces_core::control_center::{ControlCenter, KeyboardState, NetworkState, Tile};
-use surfaces_core::notifications::{Action, NotificationCenter};
+use surfaces_core::notifications::{Action, CloseReason, FreedesktopPost, NotificationCenter, Presentation};
 use surfaces_core::osd::{OsdKind, OsdState};
 use surfaces_core::system_controls::{ControlError, Controls, RadioOp, RadioState};
 
@@ -26,9 +26,9 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("help", "", "List commands", ""),
     ("commands", "list", "List actions", "Mod+K"),
     ("launcher", VIS, "Control launcher", "Mod+Space"),
-    ("clipboard", "toggle|show|hide|status|list [OFFSET] [LIMIT]|limit [N]|add TEXT|pin ID|unpin ID|remove ID|clear", "Manage history", "Super/Mod+V"),
+    ("clipboard", "toggle|show|hide|status|list [OFFSET] [LIMIT]|limit [N]|add TEXT|add-image PATH MIME W H BYTES|pin ID|unpin ID|remove ID|clear", "Manage history (text + images)", "Super/Mod+V"),
     ("control-center", "toggle|show|hide|status|snapshot|tile TILE on|off|toggle|brightness PCT|volume PCT|mute on|off|toggle|keyboard cycle|PCT|localsend launch|status", "Control settings panel + real system controls", ""),
-    ("notifications", "toggle|show|hide|status|clear|post TEXT|list [LIMIT]|dismiss ID|dnd on|off|toggle", "Manage notifications", ""),
+    ("notifications", "toggle|show|hide|status|clear|post TEXT|list [LIMIT]|list-rich [LIMIT]|banners|action ID KEY|dismiss ID|dnd on|off|toggle", "Manage notifications (freedesktop D-Bus fed)", ""),
     ("wallpaper", "toggle|show|hide|status|next|set ID_OR_PATH|list|tint", "Control wallpaper", ""),
     ("dock", VIS, "Control dock", ""),
     ("lock", "[toggle|show|hide|status]", "Delegate lock (no unlock verb, ever)", ""),
@@ -46,6 +46,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("app-grid", VIS, "App grid from the dock launcher button", ""),
     ("overview", "toggle|show|hide|status|workspace N", "Workspace overview (Umbriel)", ""),
     ("session", VIS, "Session/power menu (lock, sleep, log out, restart, shut down)", ""),
+    ("screenshot", "toggle|show|hide|status", "Screenshot UI (region/full/window, copy/save)", "Print"),
     ("osd", "show KIND PCT|hide [SEQ]|status", "Level capsule overlay (volume|muted|brightness|keyboard); auto-shows on media-key control verbs", ""),
     ("subscribe", "[SINCE_REVISION]", "Stream status events on revision change", ""),
 ];
@@ -79,6 +80,15 @@ pub struct State {
     clipboard_limit: usize,
     osd: Option<OsdState>,
     osd_seq: u64,
+    notif_signals: Vec<NotifSignal>,
+    screenshot: bool,
+}
+
+/// Outbound freedesktop signals queued for the D-Bus service thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotifSignal {
+    Closed { id: u64, reason: CloseReason },
+    Action { id: u64, key: String },
 }
 impl Default for State {
     fn default() -> Self {
@@ -87,16 +97,59 @@ impl Default for State {
             cc: ControlCenter::default(), known: ControlsKnown::default(),
             nc: NotificationCenter::new(),
             picker: Picker::default(), wallpaper_path: None, controls: Controls::dry_run(),
-            wallpaper_counter: 0, workspace: 1, serial: 0, history: Vec::new(), osd: None, osd_seq: 0,
+            wallpaper_counter: 0, workspace: 1, serial: 0, history: Vec::new(), osd: None, osd_seq: 0, notif_signals: Vec::new(), screenshot: false,
             clipboard_limit: std::env::var("MATCHA_CLIPBOARD_LIMIT").ok().and_then(|v| v.parse().ok()).filter(|n| (10..=1000).contains(n)).unwrap_or(100),
         }
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ImageEntry {
+    pub path: String,
+    pub mime: String,
+    pub w: u32,
+    pub h: u32,
+    pub bytes: u64,
+}
 struct Entry {
     id: u64,
     pinned: bool,
     text: String,
+    image: Option<ImageEntry>,
+}
+impl Entry {
+    fn text(id: u64, text: String) -> Self {
+        Self { id, pinned: false, text, image: None }
+    }
+}
+fn delete_clip_image(e: &Entry) {
+    // Only ever delete files inside Matcha's own clipboard cache.
+    if let Some(img) = &e.image {
+        if img.path.contains("/matcha/clipboard/") {
+            let _ = std::fs::remove_file(&img.path);
+        }
+    }
+}
+/// Percent-encode one rich-list subfield (tab/semicolon/equals safe).
+pub fn rich_enc(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            ';' => out.push_str("%3B"),
+            '=' => out.push_str("%3D"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 type Failure = (&'static str, String);
 type Reply = Result<Vec<String>, Failure>;
@@ -122,6 +175,18 @@ fn text_ok(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.len() <= max && !s.chars().any(|c| c.is_control())
 }
 
+pub fn rich_notification(n: &surfaces_core::notifications::Notification) -> String {
+    let actions = n.fd_actions.iter()
+        .map(|a| format!("{}={}", rich_enc(&a.key), rich_enc(&a.label)))
+        .collect::<Vec<_>>().join(";");
+    [
+        n.id.to_string(), rich_enc(&n.app), rich_enc(&n.title),
+        rich_enc(&n.body), rich_enc(&n.app_icon),
+        n.urgency.label().to_string(), n.arrived_at.to_string(),
+        n.expires_after.map(|v| v.to_string()).unwrap_or_else(|| "-1".into()),
+        actions, rich_enc(&n.category),
+    ].join("\t")
+}
 fn tile_named(name: &str) -> Option<Tile> {
     match name {
         "wifi" | "wi-fi" => Some(Tile::Wifi),
@@ -236,7 +301,11 @@ impl State {
             format!("dock={}", self.dock as u8),
             format!("clipboard={}", self.history.len()),
             format!("notifications={}", self.nc.count()),
+            format!("banners={}", self.nc.banners(now_secs()).len()),
+            format!("banner_ids={}", self.nc.banners(now_secs()).iter()
+                .map(|n| n.id.to_string()).collect::<Vec<_>>().join(",")),
             format!("dnd={}", self.nc.do_not_disturb as u8),
+            format!("screenshot={}", self.screenshot as u8),
             format!("wallpaper={}", self.wallpaper_counter),
             format!("wallpaper_current={}",
                     self.wallpaper_path.as_deref().unwrap_or(self.picker.applied)),
@@ -280,6 +349,53 @@ impl State {
             format!("controls_live={}", self.controls.is_live() as u8),
         ]
     }
+
+    /// Freedesktop Notify ingest (D-Bus thread). Bumps revision so
+    /// shell-ui wakes and shows the banner surface.
+    pub fn ingest_freedesktop(&mut self, post: FreedesktopPost) -> (u64, Presentation) {
+        let out = self.nc.post_freedesktop(post, now_secs());
+        self.bump();
+        out
+    }
+    pub fn close_notification(&mut self, id: u64, reason: CloseReason) -> bool {
+        if self.nc.remove(id).is_some() {
+            self.notif_signals.push(NotifSignal::Closed { id, reason });
+            self.bump();
+            true
+        } else { false }
+    }
+    pub fn invoke_notification_action(&mut self, id: u64, key: &str) -> bool {
+        let resident = self.nc.items().iter().find(|n| n.id == id)
+            .map(|n| n.resident).unwrap_or(false);
+        if !self.nc.invoke_fd_action(id, key) { return false; }
+        self.notif_signals.push(NotifSignal::Action { id, key: key.to_string() });
+        if !resident {
+            self.notif_signals.push(NotifSignal::Closed {
+                id, reason: CloseReason::Dismissed });
+        }
+        self.bump();
+        true
+    }
+    /// Banner TTL sweep (D-Bus thread tick + list verbs). Transient
+    /// items are removed; history items stay banner-hidden. Either
+    /// way the sender gets NotificationClosed(expired).
+    pub fn expire_notifications(&mut self) -> bool {
+        let expired = self.nc.expire_banners(now_secs());
+        if expired.is_empty() { return false; }
+        for id in expired {
+            let transient = self.nc.items().iter().find(|n| n.id == id)
+                .map(|n| n.transient).unwrap_or(false);
+            if transient { self.nc.remove(id); }
+            self.notif_signals.push(NotifSignal::Closed {
+                id, reason: CloseReason::Expired });
+        }
+        self.bump();
+        true
+    }
+    pub fn drain_notif_signals(&mut self) -> Vec<NotifSignal> {
+        std::mem::take(&mut self.notif_signals)
+    }
+    pub fn notification_count(&self) -> usize { self.nc.count() }
 
     pub fn request(&mut self, fields: &[String]) -> Vec<String> {
         let id = fields.get(1).and_then(|s| number(s)).map(|n| n.to_string());
@@ -707,12 +823,36 @@ impl State {
             ["notifications", "list", limit] => {
                 let limit = number(limit).ok_or_else(bad)? as usize;
                 if limit == 0 || limit > 50 { return Err(bad()); }
+                self.expire_notifications();
                 Ok(self.nc.items().iter().take(limit)
                     .map(|n| format!("{} {} {}", n.id, n.app, n.title)).collect())
             }
+            ["notifications", "list-rich"] => self.run(&["notifications", "list-rich", "20"]),
+            ["notifications", "list-rich", limit] => {
+                let limit = number(limit).ok_or_else(bad)? as usize;
+                if limit == 0 || limit > 50 { return Err(bad()); }
+                self.expire_notifications();
+                Ok(self.nc.items().iter().take(limit).map(rich_notification).collect())
+            }
+            ["notifications", "banners"] => {
+                self.expire_notifications();
+                Ok(self.nc.banners(now_secs()).iter().take(3)
+                    .map(|n| rich_notification(n)).collect())
+            }
+            ["notifications", "action", id, key] => {
+                let id = number(id).ok_or_else(bad)?;
+                if !self.invoke_notification_action(id, key) {
+                    return Err(missing());
+                }
+                one(id)
+            }
             ["notifications", "dismiss", id] => {
                 let id = number(id).ok_or_else(bad)?;
-                self.nc.act(id, &Action::Dismiss).ok_or_else(missing)?;
+                if self.nc.act(id, &Action::Dismiss).is_none() {
+                    return Err(missing());
+                }
+                self.notif_signals.push(NotifSignal::Closed {
+                    id, reason: CloseReason::Dismissed });
                 self.bump();
                 one(id)
             }
@@ -731,6 +871,10 @@ impl State {
             }
             ["notifications", "clear"] => {
                 if self.nc.count() > 0 {
+                    for n in self.nc.items() {
+                        self.notif_signals.push(NotifSignal::Closed {
+                            id: n.id, reason: CloseReason::Dismissed });
+                    }
                     self.nc.clear_all();
                     self.bump();
                 }
@@ -838,6 +982,20 @@ impl State {
             }
             ["osd", "status"] => one(format!("osd={}",
                 self.osd.map(|o| o.field()).unwrap_or_else(|| "none".into()))),
+            ["screenshot", action @ ("toggle" | "show" | "hide" | "status")] => {
+                let want = match *action {
+                    "toggle" => !self.screenshot,
+                    "show" => true,
+                    "hide" => false,
+                    _ => self.screenshot,
+                };
+                if want != self.screenshot {
+                    self.screenshot = want;
+                    if want { self.panel = None; }
+                    self.bump();
+                }
+                one(if self.screenshot { "shown" } else { "hidden" })
+            }
             ["lock"] => {
                 // Delegation record + panel state for the shell's lock
                 // surface. The daemon executes nothing and there is
@@ -861,7 +1019,12 @@ impl State {
                 if limit == 0 || limit > 1000 { return Err(bad()); }
                 Ok(self.history.iter().skip(offset).take(limit).map(|e| {
                     let label = if e.pinned { "pinned" } else { "unpinned" };
-                    format!("{} {} {}", e.id, label, e.text)
+                    match &e.image {
+                        Some(img) => format!("{} {} image {} {}x{} {} {}",
+                            e.id, label, img.mime, img.w, img.h, img.bytes,
+                            img.path.replace('%', "%25").replace(' ', "%20")),
+                        None => format!("{} {} {}", e.id, label, e.text),
+                    }
                 }).collect())
             }
             ["clipboard", "limit"] => one(self.clipboard_limit),
@@ -871,33 +1034,87 @@ impl State {
                 self.clipboard_limit = n;
                 while self.history.len() > n {
                     let Some(i) = self.history.iter().rposition(|e| !e.pinned) else { break };
+                    delete_clip_image(&self.history[i]);
                     self.history.remove(i);
                 }
                 self.bump(); one(n)
             }
             ["clipboard", "clear"] => {
                 let before = self.history.len();
+                for e in self.history.iter().filter(|e| !e.pinned) {
+                    delete_clip_image(e);
+                }
                 self.history.retain(|e| e.pinned);
                 if self.history.len() != before { self.bump(); }
                 one(self.history.len())
             }
             ["clipboard", "add", text] if !text.is_empty() && text.len() <= 8192 => {
-                let entry = if let Some(i) = self.history.iter().position(|e| e.text == *text) {
+                let entry = if let Some(i) = self.history.iter()
+                    .position(|e| e.image.is_none() && e.text == *text) {
                     self.history.remove(i)
                 } else {
                     if self.history.len() >= self.clipboard_limit {
                         let i = self.history.iter().rposition(|e| !e.pinned)
                             .ok_or(("E_BAD_ARGS", "all entries pinned".into()))?;
+                        delete_clip_image(&self.history[i]);
                         self.history.remove(i);
                     }
-                    Entry {
-                        id: increment(&mut self.serial)?,
-                        pinned: false,
-                        text: text.to_string(),
-                    }
+                    Entry::text(increment(&mut self.serial)?, text.to_string())
                 };
                 let id = entry.id;
                 self.history.insert(0, entry);
+                self.bump();
+                one(id)
+            }
+            ["clipboard", "add-image", path, mime, w, h, bytes] => {
+                let (w, h, bytes) = (number(w).ok_or_else(bad)? as u32,
+                    number(h).ok_or_else(bad)? as u32,
+                    number(bytes).ok_or_else(bad)?);
+                if !path.starts_with('/') || w == 0 || h == 0
+                    || w > 16384 || h > 16384 || bytes == 0 || bytes > 25_000_000
+                    || !matches!(*mime, "image/png" | "image/jpeg" | "image/webp") {
+                    return Err(bad());
+                }
+                // Validate the real file: size + magic must match mime,
+                // so history never points at a text file or a lie.
+                let meta = std::fs::metadata(path).map_err(|_| missing())?;
+                if !meta.is_file() || meta.len() != bytes {
+                    return Err(bad());
+                }
+                let mut head = [0u8; 12];
+                {
+                    use std::io::Read;
+                    let mut f = std::fs::File::open(path).map_err(|_| missing())?;
+                    let _ = f.read(&mut head);
+                }
+                let magic_ok = match *mime {
+                    "image/png" => head.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]),
+                    "image/jpeg" => head.starts_with(&[0xff, 0xd8, 0xff]),
+                    _ => head.starts_with(b"RIFF") && &head[8..12] == b"WEBP",
+                };
+                if !magic_ok { return Err(bad()); }
+                if let Some(i) = self.history.iter().position(|e| {
+                    e.image.as_ref().is_some_and(|img| img.path == *path)
+                }) {
+                    let entry = self.history.remove(i);
+                    let id = entry.id;
+                    self.history.insert(0, entry);
+                    self.bump();
+                    return one(id);
+                }
+                if self.history.len() >= self.clipboard_limit {
+                    let i = self.history.iter().rposition(|e| !e.pinned)
+                        .ok_or(("E_BAD_ARGS", "all entries pinned".into()))?;
+                    delete_clip_image(&self.history[i]);
+                    self.history.remove(i);
+                }
+                let id = increment(&mut self.serial)?;
+                self.history.insert(0, Entry {
+                    id, pinned: false, text: String::new(),
+                    image: Some(ImageEntry {
+                        path: path.to_string(), mime: mime.to_string(),
+                        w, h, bytes }),
+                });
                 self.bump();
                 one(id)
             }
@@ -905,6 +1122,7 @@ impl State {
                 let id = number(s).ok_or_else(bad)?;
                 let i = self.history.iter().position(|e| e.id == id).ok_or_else(missing)?;
                 if *action == "remove" {
+                    delete_clip_image(&self.history[i]);
                     self.history.remove(i);
                 } else {
                     self.history[i].pinned = *action == "pin";

@@ -164,15 +164,19 @@ pub struct IconItem {
     /// Logical size the raster is keyed on (dock: rest 48, not the
     /// animated magnified size, so magnification never re-rasterizes).
     pub raster_logical: f32,
+    /// Painter layer within icons: higher draws later (tray overlay
+    /// badges sit on top of their app icon despite being smaller).
+    pub z: i32,
 }
 impl IconItem {
     pub fn new(rect: Rect, path: impl Into<std::path::PathBuf>) -> Self {
         Self { rect, path: path.into(), tint: None, headroom: 1.0, opacity: 1.0,
-               raster_logical: rect.w.max(rect.h) }
+               raster_logical: rect.w.max(rect.h), z: 0 }
     }
     pub fn tinted(mut self, c: Color) -> Self { self.tint = Some(c); self }
     pub fn headroom(mut self, h: f32) -> Self { self.headroom = h; self }
     pub fn opacity(mut self, o: f32) -> Self { self.opacity = o.clamp(0.0, 1.0); self }
+    pub fn z(mut self, z: i32) -> Self { self.z = z; self }
     /// Physical raster px for this icon at fractional `scale`.
     pub fn raster_px(&self, scale: f32) -> u32 {
         (self.raster_logical * scale * self.headroom).ceil().max(1.0) as u32

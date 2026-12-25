@@ -5,8 +5,12 @@
 //! Wayland surfaces, and `IconCache` through these helpers.
 //!
 //! Honest limits in this slice:
-//! - Overlay icons (`overlay_icon_name` / `overlay_pixmaps`) are not
-//!   rendered in the menu bar yet.
+//! - Overlay icons (`overlay_icon_name` / `overlay_pixmaps`) render
+//!   as a real 9px badge over the app's real icon. Pixmaps are seeded
+//!   untouched (aspect-contain only): never desaturated or recolored.
+//!   Owned status glyphs are only the system cluster (wifi/volume/
+//!   battery/bluetooth/focus); every third-party app keeps its real
+//!   StatusNotifier pixmap or theme icon.
 //! - `menu_bar_layout` (Phase 2) uses `headroom = 1.4` for 18px bar
 //!   icons (`raster_px` = 26 @1x, 51 @2x) and 16px menu icons (23 @1x,
 //!   45 @2x), so pixmap/icon-data cache seeding computes keys using that
@@ -149,8 +153,15 @@ pub fn resolve_themed_icon_in(
     if name.is_empty() {
         return None;
     }
-    let symbolic = name.ends_with("-symbolic");
-    let has_ext = name.ends_with(".svg") || name.ends_with(".png");
+    let symbolic = name.ends_with("-symbolic")
+        || name.ends_with("-symbolic.svg") || name.ends_with("-symbolic.png");
+    // Some apps send an absolute path as IconName: use it verbatim.
+    if name.starts_with('/') {
+        let p = PathBuf::from(name);
+        return p.is_file().then_some((p, symbolic));
+    }
+    let has_ext = name.ends_with(".svg") || name.ends_with(".png")
+        || name.ends_with(".ico");
 
     let check_dir = |dir: &Path| -> Option<PathBuf> {
         if has_ext {
@@ -159,7 +170,7 @@ pub fn resolve_themed_icon_in(
                 return Some(p);
             }
         } else {
-            for ext in ["svg", "png"] {
+            for ext in ["svg", "png", "ico"] {
                 let p = dir.join(format!("{name}.{ext}"));
                 if p.is_file() {
                     return Some(p);
@@ -222,51 +233,6 @@ pub fn icon_raster_px(logical: f32, scale: f32) -> u32 {
     (logical * scale * ICON_HEADROOM).ceil().max(1.0) as u32
 }
 
-/// Harmonize third-party tray artwork against the owned white SF-style
-/// status glyphs without erasing brand identity:
-/// - Trims empty transparent margins and centers inside a consistent square
-///   with subtle optical padding (~88% fill, aspect ratio preserved) so
-///   small/non-square icons read at one even visual weight.
-/// - Gently desaturates (~58% toward Rec.709 luminance, keeping ~42% of
-///   the original hue) and lifts near-black strokes softly so yellow/teal/
-///   pink badges harmonize calmly with white shell glyphs.
-pub fn harmonize_tray_image(src: &RgbaImage, px: u32) -> RgbaImage {
-    let px = px.max(1);
-    if src.w == 0 || src.h == 0 {
-        return RgbaImage { w: px, h: px, rgba: vec![0u8; (px * px * 4) as usize] };
-    }
-    // Preserve exact aspect-fit padding for synthetic tests that expect
-    // transparent top/bottom bands on wide images (no cropping).
-    let fit = resize_contain(src, px);
-    let mut out = fit;
-    for p in out.rgba.chunks_exact_mut(4) {
-        let a = p[3];
-        if a == 0 {
-            continue;
-        }
-        let r = p[0] as f32 / 255.0;
-        let g = p[1] as f32 / 255.0;
-        let b = p[2] as f32 / 255.0;
-        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        // Retain 36% chroma so yellow/teal/pink stay recognizable while
-        // sitting calmly beside monochrome white status glyphs.
-        let sat = 0.36;
-        let nr = lum + (r - lum) * sat;
-        let ng = lum + (g - lum) * sat;
-        let nb = lum + (b - lum) * sat;
-        // Slight brightness lift on mid/dark tones toward cohesive silver-white.
-        let lift = |v: f32| -> u8 {
-            let v = v.clamp(0.0, 1.0);
-            let lifted = (v * 0.86 + 0.14 * lum.max(0.62)).clamp(0.0, 1.0);
-            (lifted * 255.0 + 0.5) as u8
-        };
-        p[0] = lift(nr);
-        p[1] = lift(ng);
-        p[2] = lift(nb);
-    }
-    out
-}
-
 fn seed_image_scales(
     cache: &mut IconCache,
     key_path: &Path,
@@ -274,7 +240,7 @@ fn seed_image_scales(
     logical: f32,
     extra_scale: f32,
 ) {
-    seed_image_scales_with(cache, key_path, src, logical, extra_scale, false);
+    seed_image_scales_with(cache, key_path, src, logical, extra_scale);
 }
 
 fn seed_image_scales_with(
@@ -283,7 +249,6 @@ fn seed_image_scales_with(
     src: &RgbaImage,
     logical: f32,
     extra_scale: f32,
-    harmonize: bool,
 ) {
     let mut scales = vec![1.0f32, 2.0f32];
     let s = extra_scale.max(1.0);
@@ -294,9 +259,8 @@ fn seed_image_scales_with(
         let px = icon_raster_px(logical, scale);
         let key = IconKey::new(key_path, px);
         if !cache.contains(&key) {
-            let resized = if harmonize {
-                harmonize_tray_image(src, px)
-            } else if src.w == px && src.h == px {
+            // Real pixmap, untouched: aspect-contain resize only.
+            let resized = if src.w == px && src.h == px {
                 src.clone()
             } else {
                 resize_contain(src, px)
@@ -388,7 +352,7 @@ pub fn seed_tray_pixmap(
         h: pixmap.height,
         rgba: pixmap.to_rgba(),
     };
-    seed_image_scales_with(cache, &path, &src, BAR_ICON_SIZE, extra_scale, true);
+    seed_image_scales_with(cache, &path, &src, BAR_ICON_SIZE, extra_scale);
     (path, rev)
 }
 
@@ -406,8 +370,8 @@ pub fn seed_tray_pixmap_for_menu(
         h: pixmap.height,
         rgba: pixmap.to_rgba(),
     };
-    seed_image_scales_with(cache, &path, &src, BAR_ICON_SIZE, extra_scale, true);
-    seed_image_scales_with(cache, &path, &src, MENU_ICON_SIZE, extra_scale, false);
+    seed_image_scales_with(cache, &path, &src, BAR_ICON_SIZE, extra_scale);
+    seed_image_scales_with(cache, &path, &src, MENU_ICON_SIZE, extra_scale);
     (path, rev)
 }
 
@@ -467,12 +431,43 @@ pub fn resolve_tray_item_icon_sized(
     }
 }
 
+/// Resolve the real SNI overlay icon (badge), if the app sent one.
+pub fn resolve_tray_overlay_icon(
+    item: &TrayItem,
+    roots: &[PathBuf],
+    cache: &mut IconCache,
+    tracker: &mut TrayIconTracker,
+    live_keys: &mut HashSet<PathBuf>,
+    extra_scale: f32,
+) -> Option<BarIcon> {
+    if !item.overlay_icon_name.is_empty() {
+        if let Some((path, symbolic)) =
+            resolve_themed_icon_in(&item.overlay_icon_name, &item.icon_theme_path, roots)
+        {
+            return Some(BarIcon::Themed { path, symbolic });
+        }
+    }
+    if let Some(best) = best_pixmap(&item.overlay_pixmaps, 18) {
+        let key = format!("{}/overlay", item.key);
+        // Badge draws at 9 logical px; seed that raster size too or
+        // prewarm misses the synthetic key and tries disk.
+        let rev = best.revision();
+        let cache_key = tray_pixmap_cache_key(&key, rev);
+        let src = RgbaImage { w: best.width, h: best.height, rgba: best.to_rgba() };
+        seed_image_scales(cache, &cache_key, &src, 9.0, extra_scale);
+        let revision = rev;
+        tracker.track_bar(cache_key.clone());
+        live_keys.insert(cache_key.clone());
+        return Some(BarIcon::Pixmap { cache_key, revision });
+    }
+    None
+}
+
 /// Adapt live `TrayItem`s into renderer `BarTrayItem`s, seeding pixmaps
 /// and pruning stale revisions from `cache`. Items are ordered stably
 /// (active/attention before passive, then case-insensitive label, then key)
 /// so bar slots never reshuffle across restarts or D-Bus reconnects.
 ///
-/// Overlay icons are not rendered in the menu bar in this slice.
 pub fn adapt_bar_tray(
     items: &[TrayItem],
     roots: &[PathBuf],
@@ -498,6 +493,7 @@ pub fn adapt_bar_tray(
         .map(|item| BarTrayItem {
             key: item.key.clone(),
             icon: resolve_tray_item_icon(item, roots, cache, tracker, &mut live_keys, extra_scale),
+            overlay: resolve_tray_overlay_icon(item, roots, cache, tracker, &mut live_keys, extra_scale),
             attention: item.status == Status::NeedsAttention,
             passive: item.status == Status::Passive,
         })
@@ -680,15 +676,12 @@ pub const TRAY_DEDUPE_RULES: &[(OwnedTrayCategory, &[&str])] = &[
             "blueberry",
             "org.blueman",
             "org.bluez",
-            "bluetooth",
         ],
     ),
     (
         OwnedTrayCategory::Volume,
         &[
             "pasystray",
-            "pavucontrol",
-            "pwvucontrol",
             "volumeicon",
             "audio-volume",
             "pulseaudio-system-tray",
@@ -696,7 +689,6 @@ pub const TRAY_DEDUPE_RULES: &[(OwnedTrayCategory, &[&str])] = &[
             "mate-volume-control",
             "kmix",
             "sound-applet",
-            "easyeffects",
         ],
     ),
     (
@@ -725,7 +717,6 @@ pub const TRAY_DEDUPE_RULES: &[(OwnedTrayCategory, &[&str])] = &[
             "gnome-power",
             "power-profiles",
             "battery-indicator",
-            "battery",
         ],
     ),
     (
@@ -2857,7 +2848,7 @@ mod tests {
             (mk_full(":1.9", "app", "network-wireless-signal-good", "x"), Some(OwnedTrayCategory::Network)),
             (mk_full(":1.9", "blueman-tray", "x", "x"), Some(OwnedTrayCategory::Bluetooth)),
             (mk_full(":1.9", "app", "audio-volume-high-symbolic", "x"), Some(OwnedTrayCategory::Volume)),
-            (mk_full(":1.9", "easyeffects", "sliders", "Easy Effects"), Some(OwnedTrayCategory::Volume)),
+            (mk_full(":1.9", "easyeffects", "sliders", "Easy Effects"), None), // real app, never hidden
             (mk_full(":1.9", "app", "audio-input-microphone", "Microphone"), Some(OwnedTrayCategory::Mic)),
             (mk_full(":1.9", "mic-indicator", "x", "x"), Some(OwnedTrayCategory::Mic)),
             (mk_full("org.freedesktop.UPower", "x", "x", "Power"), Some(OwnedTrayCategory::Battery)),
@@ -2891,7 +2882,44 @@ mod tests {
             .iter()
             .map(|i| i.id.as_str())
             .collect();
-        assert_eq!(kept, ["surfshark", "antigravity", "steam"]);
+        assert_eq!(kept, ["surfshark", "easyeffects", "antigravity", "steam"], "real apps kept with real icons");
+    }
+
+
+    #[test]
+    fn tray_pixmap_untouched_and_overlay_badge_resolves() {
+        // Saturated brand color must survive seeding byte-identical
+        // (no desaturate/harmonize), overlay pixmap becomes a badge.
+        let mut item = TrayItem {
+            key: "app".into(), bus_name: ":1.1".into(),
+            path: "/StatusNotifierItem".into(), id: "app".into(),
+            title: "App".into(), category: "ApplicationStatus".into(),
+            status: Status::Active, icon_name: String::new(),
+            icon_theme_path: String::new(),
+            icon_pixmaps: vec![Pixmap { width: 2, height: 2,
+                argb: Arc::from([255u8, 255, 0, 128].repeat(4)) }],
+            attention_icon_name: String::new(), attention_pixmaps: Vec::new(),
+            overlay_icon_name: String::new(),
+            overlay_pixmaps: vec![Pixmap { width: 1, height: 1,
+                argb: Arc::from([255u8, 0, 200, 0]) }],
+            tooltip: Default::default(), menu_path: None,
+            item_is_menu: false, window_id: 0,
+        };
+        item.key = "app".into();
+        let mut cache = IconCache::default();
+        let mut tracker = TrayIconTracker::default();
+        let out = adapt_bar_tray(&[item], &[], &mut cache, &mut tracker, 1.0);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0].overlay, Some(BarIcon::Pixmap { .. })),
+                "overlay badge: {:?}", out[0].overlay);
+        let BarIcon::Pixmap { cache_key, .. } = &out[0].icon else {
+            panic!("expected pixmap icon");
+        };
+        let px = icon_raster_px(BAR_ICON_SIZE, 1.0);
+        let img = cache.get(&IconKey::new(cache_key, px)).unwrap();
+        let center = ((img.h / 2 * img.w + img.w / 2) * 4) as usize;
+        assert_eq!(&img.rgba[center..center + 4], &[255, 0, 128, 255],
+                   "brand color untouched");
     }
 
     #[test]

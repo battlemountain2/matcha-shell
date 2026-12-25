@@ -106,7 +106,7 @@ use wayland_client::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind { Bar, Dock, Panel(Panel), Menu, Osd }
+enum Kind { Bar, Dock, Panel(Panel), Menu, Osd, Banner, Screenshot }
 impl Kind {
     fn panel(self) -> Option<Panel> {
         match self { Kind::Panel(p) => Some(p), _ => None }
@@ -230,8 +230,15 @@ struct App {
     cc_status: Option<(String, Instant)>,
     brightness_writer: AsyncSliderHandle,
     volume_writer: AsyncSliderHandle,
-    notifications: Vec<(u64, String, String)>,
+    notifications: Vec<matcha_shell_ui::notifications::RichNotification>,
+    banners: Vec<matcha_shell_ui::notifications::RichNotification>,
+    banner_ids: String,
     dnd: bool,
+    screenshot_open: bool,
+    shot_opts: surfaces_core::screenshot::CaptureOptions,
+    shot_region: Option<surfaces_core::screenshot::Region>,
+    shot_drag: Option<(f32, f32)>,
+    shot_status: Option<String>,
     settings_win: SettingsWindow,
     settings_query: String,
     picker: Picker,
@@ -978,7 +985,7 @@ fn build_root_entries(
 ) -> (Vec<(String, String, PathBuf)>, Vec<RootEntry>) {
     let query = raw_query.trim();
     let page_row = |r: &PageRow, footer: &'static str| {
-        let mut lr = LauncherRow::new(&r.title, &r.subtitle, owned_icon(&r.icon));
+        let mut lr = LauncherRow::new(&r.title, &r.subtitle, matcha_shell_ui::favicon::row_icon_path(&r.icon));
         lr.action = r.id.clone();
         lr.alias = r.alias.clone();
         lr.kind = r.kind.clone();
@@ -1126,7 +1133,7 @@ fn build_root_entries(
                 format!("Search Google for \"{query}\""),
                 "Google · Open in browser".to_string(),
                 "Web Search",
-                "search-google.svg",
+                "favicon:www.google.com",
                 "Search Google",
             ),
             (
@@ -1177,7 +1184,7 @@ fn build_root_entries(
                 detail: Vec::new(),
                 score: 0,
             };
-            let mut lr = LauncherRow::new(title, subtitle, owned_icon(icon));
+            let mut lr = LauncherRow::new(title, subtitle, matcha_shell_ui::favicon::row_icon_path(icon));
             lr.action = id;
             lr.kind = kind.into();
             scored.push((0, 0, RootEntry { row: lr, action: RootAction::Row(pr), footer }));
@@ -1281,6 +1288,11 @@ impl App {
                 None => Surface { logical_size: (width as f32, height as f32),
                                   exclusive_zone: -1, ..Default::default() },
             },
+            Kind::Banner => panels::notification_banners(&self.banners, self.solid),
+            Kind::Screenshot => panels::screenshot_ui(
+                &self.shot_opts, self.shot_region,
+                width as f32, height as f32, self.solid,
+                self.shot_status.as_deref()),
         }
     }
 
@@ -1408,7 +1420,7 @@ impl App {
             Panel::Notifications => {
                 let prompt = self.capture_prompt();
                 let status = self.active_status_msg();
-                panels::notifications_with_prompt(
+                panels::notifications_rich(
                     &self.notifications, self.dnd, self.state.selected, solid, prompt, status)
             }
             Panel::Settings => {
@@ -1490,6 +1502,10 @@ impl App {
             Kind::Panel(panel) => (panel.namespace(), Layer::Overlay),
             Kind::Menu => ("matcha-menu", Layer::Overlay),
             Kind::Osd => ("matcha-osd", Layer::Overlay),
+            // Reuse the notifications namespace so Umbriel's blur rule
+            // covers banner cards without a compositor config change.
+            Kind::Banner => ("matcha-notifications", Layer::Overlay),
+            Kind::Screenshot => ("matcha-screenshot", Layer::Overlay),
         };
         let ls = self.layer_shell.create_layer_surface(qh, surface, layer, Some(ns), None);
         let (w, h) = match kind {
@@ -1522,6 +1538,22 @@ impl App {
                 ls.set_margin(0, 0, surfaces_core::osd::OSD_BOTTOM_MARGIN as i32, 0);
                 ls.set_keyboard_interactivity(KeyboardInteractivity::None);
                 (surfaces_core::osd::OSD_W as u32, surfaces_core::osd::OSD_H as u32)
+            }
+            Kind::Banner => {
+                // Top-right stack under the bar; keyboard never grabbed,
+                // input only on the cards (scene input_regions).
+                ls.set_anchor(Anchor::TOP | Anchor::RIGHT);
+                ls.set_exclusive_zone(-1);
+                ls.set_margin(40, 12, 0, 0);
+                ls.set_keyboard_interactivity(KeyboardInteractivity::None);
+                (panels::BANNER_W as u32,
+                 panels::banner_stack_h(&self.banners).max(1.0) as u32)
+            }
+            Kind::Screenshot => {
+                ls.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+                ls.set_exclusive_zone(-1);
+                ls.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+                (0, 0)
             }
             Kind::Menu => {
                 // Overlay catcher for menus (exclusive keyboard, click-outside
@@ -1646,6 +1678,133 @@ impl App {
             self.make_surface(qh, Kind::Osd);
         }
         self.mark_dirty(Kind::Osd);
+    }
+
+    fn sync_banner_surface(&mut self, qh: &QueueHandle<Self>) {
+        if self.banners.is_empty() || self.state.panel == Panel::Notifications {
+            self.surfaces.retain(|s| s.kind != Kind::Banner);
+            return;
+        }
+        // Recreate when stack height changes (layer size is fixed at
+        // creation); same-height updates just mark dirty.
+        let want_h = panels::banner_stack_h(&self.banners).max(1.0) as u32;
+        let have_h = self.surfaces.iter().find(|s| s.kind == Kind::Banner)
+            .map(|s| s.height);
+        if have_h != Some(want_h) {
+            self.surfaces.retain(|s| s.kind != Kind::Banner);
+            self.make_surface(qh, Kind::Banner);
+        }
+        self.mark_dirty(Kind::Banner);
+    }
+    fn sync_screenshot_surface(&mut self, qh: &QueueHandle<Self>) {
+        if !self.screenshot_open {
+            self.surfaces.retain(|s| s.kind != Kind::Screenshot);
+            return;
+        }
+        if !self.surfaces.iter().any(|s| s.kind == Kind::Screenshot) {
+            self.make_surface(qh, Kind::Screenshot);
+        }
+        self.mark_dirty(Kind::Screenshot);
+    }
+    fn refresh_banners(&mut self, qh: &QueueHandle<Self>) {
+        self.banners.clear();
+        if let Some(fields) = self.daemon(&["notifications", "banners"]) {
+            for f in &fields {
+                if let Some(n) = matcha_shell_ui::notifications::parse_rich(f) {
+                    self.banners.push(n);
+                }
+            }
+        }
+        self.sync_banner_surface(qh);
+    }
+
+    /// Run the screenshot: hide UI first (toolbar must not be in the
+    /// shot), capture on a worker thread, then copy/save + history +
+    /// a Matcha notification with the outcome. Errors are honest.
+    fn run_screenshot_capture(&mut self, qh: &QueueHandle<Self>) {
+        use surfaces_core::screenshot::CaptureMode;
+        let opts = self.shot_opts;
+        let window = if opts.mode == CaptureMode::Window {
+            matcha_shell_ui::capture::focused_window_geometry()
+        } else { None };
+        let dir = matcha_shell_ui::capture::screenshots_dir();
+        let save = matcha_shell_ui::capture::save_path_now(&dir);
+        let plan = match matcha_shell_ui::capture::plan(
+            &opts, self.shot_region, window, save)
+        {
+            Ok(p) => p,
+            Err(e) => {
+                self.shot_status = Some(e);
+                self.mark_dirty(Kind::Screenshot);
+                self.draw_dirty(qh);
+                return;
+            }
+        };
+        let _ = self.daemon(&["screenshot", "hide"]);
+        self.screenshot_open = false;
+        self.sync_screenshot_surface(qh);
+        self.draw_dirty(qh);
+        std::thread::spawn(move || {
+            // Let the compositor unmap the overlay before grim reads.
+            std::thread::sleep(Duration::from_millis(180));
+            let result = matcha_shell_ui::capture::run(&plan, opts.delay_secs);
+            let Ok(path) = matcha_daemon_ipc::socket_path(None) else { return };
+            match result {
+                Ok(out) => {
+                    // Image joins clipboard history when copied/saved.
+                    let img_path = out.saved.clone().or_else(|| {
+                        // Copy-only: re-read clipboard image into cache.
+                        matcha_shell_ui::capture::read_clipboard_image()
+                            .and_then(|(mime, bytes)| {
+                                matcha_shell_ui::capture::store_clipboard_image(&bytes, &mime)
+                                    .ok().map(|s| s.path)
+                            })
+                    });
+                    if let Some(p) = &img_path {
+                        let _ = matcha_daemon_ipc::client(&path, &[
+                            "clipboard", "add-image",
+                            &p.to_string_lossy(), "image/png",
+                            &out.w.to_string(), &out.h.to_string(),
+                            &out.png_bytes.to_string()]);
+                    }
+                    let msg = match (&out.saved, out.copied) {
+                        (Some(p), true) => format!("Screenshot copied + saved to {}",
+                            p.file_name().unwrap_or_default().to_string_lossy()),
+                        (Some(p), false) => format!("Screenshot saved to {}",
+                            p.file_name().unwrap_or_default().to_string_lossy()),
+                        (None, true) => "Screenshot copied to clipboard".into(),
+                        (None, false) => "Screenshot captured".into(),
+                    };
+                    let _ = matcha_daemon_ipc::client(&path,
+                        &["notifications", "post", &msg]);
+                }
+                Err(e) => {
+                    let _ = matcha_daemon_ipc::client(&path,
+                        &["notifications", "post",
+                          &format!("Screenshot failed: {e}")]);
+                }
+            }
+        });
+    }
+    fn screenshot_segment(&mut self, label: &str, qh: &QueueHandle<Self>) {
+        use surfaces_core::screenshot::{CaptureDestination, CaptureMode};
+        match label {
+            "Full Screen" => self.shot_opts.mode = CaptureMode::FullScreen,
+            "Region" => self.shot_opts.mode = CaptureMode::Region,
+            "Window" => self.shot_opts.mode = CaptureMode::Window,
+            "Copy" => self.shot_opts.destination = CaptureDestination::Copy,
+            "Save" => self.shot_opts.destination = CaptureDestination::Save,
+            "Copy + Save" => self.shot_opts.destination = CaptureDestination::CopyAndSave,
+            "Delay" => self.shot_opts.cycle_delay(),
+            "Capture" => {
+                self.run_screenshot_capture(qh);
+                return;
+            }
+            _ => {}
+        }
+        self.shot_status = None;
+        self.mark_dirty(Kind::Screenshot);
+        self.draw_dirty(qh);
     }
 
     fn alloc_request_id(&mut self) -> u64 {
@@ -2085,6 +2244,19 @@ impl App {
 
     /// Refresh panel data once on show, never per frame.
     fn on_panel_show(&mut self, panel: Panel) {
+        if panel == Panel::Launcher {
+            // Real favicons: fetch missing provider/quicklink hosts
+            // in the background; neutral glyph until cache lands.
+            let mut hosts: Vec<String> = pg::SEARCH_PROVIDERS.iter()
+                .map(|p| p.host.to_string()).collect();
+            for q in &self.store.quicklinks {
+                let host = pg::template_host(&q.template);
+                if pg::favicon_host_ok(&host) && !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+            matcha_shell_ui::favicon::fetch_missing(hosts);
+        }
         if matches!(panel, Panel::Launcher | Panel::Clipboard) {
             self.motion.trigger_open(Instant::now());
         }
@@ -2267,6 +2439,25 @@ impl App {
         }
         if self.state.panel == Panel::Notifications {
             self.refresh_notifications();
+        }
+        // Banner stack follows daemon banner_ids (freedesktop ingest,
+        // expiry, dismiss all bump revision + change the id set).
+        let ids = get("banner_ids=").unwrap_or("").to_string();
+        if ids != self.banner_ids {
+            self.banner_ids = ids;
+            self.refresh_banners(qh);
+        } else if self.state.panel == Panel::Notifications {
+            self.sync_banner_surface(qh);
+        }
+        let shot = get("screenshot=") == Some("1");
+        if shot != self.screenshot_open {
+            self.screenshot_open = shot;
+            if shot {
+                self.shot_region = None;
+                self.shot_drag = None;
+                self.shot_status = None;
+            }
+            self.sync_screenshot_surface(qh);
         }
     }
 
@@ -2754,33 +2945,62 @@ impl App {
 
     fn refresh_notifications(&mut self) {
         self.notifications.clear();
-        if let Some(fields) = self.daemon(&["notifications", "list", "20"]) {
-            for f in fields {
-                let mut parts = f.splitn(3, ' ');
-                let id = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                let app = parts.next().unwrap_or("Matcha").to_string();
-                let title = parts.next().unwrap_or("").to_string();
-                self.notifications.push((id, app, title));
+        if let Some(fields) = self.daemon(&["notifications", "list-rich", "20"]) {
+            for f in &fields {
+                if let Some(n) = matcha_shell_ui::notifications::parse_rich(f) {
+                    self.notifications.push(n);
+                }
             }
         }
     }
 
     fn refresh_clipboard(&mut self) {
         *self.rows_cache.borrow_mut() = None;
-        // wl-paste sync: current system clipboard joins history (deduped
-        // by daemon), so copies from any app appear here.
-        if let Some(text) = read_clipboard_paste(8192) {
-            let t = text.trim_end_matches('\n');
-            if !t.is_empty() { let _ = self.daemon(&["clipboard", "add", t]); }
+        // wl-paste sync: current system clipboard joins history
+        // (deduped by daemon), text or image, so copies from any app
+        // appear here. Image wins when both are offered (a copied
+        // screenshot also offers a filename as text on some apps).
+        let mut synced_image = false;
+        if let Some((mime, bytes)) = matcha_shell_ui::capture::read_clipboard_image() {
+            if let Ok(stored) = matcha_shell_ui::capture::store_clipboard_image(&bytes, &mime) {
+                let _ = self.daemon(&["clipboard", "add-image",
+                    &stored.path.to_string_lossy(), &stored.mime,
+                    &stored.w.to_string(), &stored.h.to_string(),
+                    &stored.bytes.to_string()]);
+                synced_image = true;
+            }
+        }
+        if !synced_image {
+            if let Some(text) = read_clipboard_paste(8192) {
+                let t = text.trim_end_matches('\n');
+                if !t.is_empty() { let _ = self.daemon(&["clipboard", "add", t]); }
+            }
         }
         self.clipboard.clear();
         if let Some(fields) = self.daemon(&["clipboard", "list", "0", "200"]) {
-            for f in fields {
+            for f in &fields {
                 let mut parts = f.splitn(3, ' ');
                 let id = parts.next().unwrap_or("").to_string();
                 let pinned = parts.next() == Some("pinned");
-                if let Some(text) = parts.next() {
-                    self.clipboard.push(ClipEntry { id, text: text.to_string(), pinned });
+                let Some(rest) = parts.next() else { continue };
+                if let Some(img) = rest.strip_prefix("image ") {
+                    // image <mime> <wxh> <bytes> <path%20encoded>
+                    let mut ip = img.splitn(4, ' ');
+                    let mime = ip.next().unwrap_or("image/png").to_string();
+                    let dims = ip.next().unwrap_or("0x0");
+                    let bytes: u64 = ip.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let path = ip.next().unwrap_or("")
+                        .replace("%20", " ").replace("%25", "%");
+                    let (w, h) = dims.split_once('x')
+                        .map(|(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(0)))
+                        .unwrap_or((0, 0));
+                    self.clipboard.push(ClipEntry {
+                        id, text: String::new(), pinned,
+                        image_path: Some(path), image_mime: Some(mime),
+                        image_w: w, image_h: h, image_bytes: bytes,
+                    });
+                } else {
+                    self.clipboard.push(ClipEntry::text(id, rest.to_string(), pinned));
                 }
             }
         }
@@ -3214,8 +3434,15 @@ impl App {
                 }
             }
             Panel::Notifications => {
-                if let Some((id, _, _)) = self.notifications.get(self.state.selected).cloned() {
-                    let _ = self.daemon(&["notifications", "dismiss", &id.to_string()]);
+                if let Some(n) = self.notifications.get(self.state.selected).cloned() {
+                    // Enter = default action when the app offered one,
+                    // else dismiss (freedesktop convention).
+                    if n.has_default_action() {
+                        let _ = self.daemon(&["notifications", "action",
+                            &n.id.to_string(), "default"]);
+                    } else {
+                        let _ = self.daemon(&["notifications", "dismiss", &n.id.to_string()]);
+                    }
                     self.refresh_notifications();
                     self.mark_panel_dirty();
                 }
@@ -3489,8 +3716,8 @@ impl App {
             }
             Panel::AppGrid => self.grid.selected_app().map(|a| ModkTarget::App(a.id.clone())),
             Panel::Notifications => {
-                let (id, app, title) = self.notifications.get(self.state.selected)?.clone();
-                Some(ModkTarget::Notification { id, app, title })
+                let n = self.notifications.get(self.state.selected)?.clone();
+                Some(ModkTarget::Notification { id: n.id, app: n.app, title: n.title })
             }
             _ => None,
         }
@@ -4277,6 +4504,21 @@ impl App {
         }
         outcome
     }
+    /// Copy an image history entry back to the system clipboard with
+    /// its real MIME type (paste targets receive image/png etc.).
+    fn copy_clip_image(&mut self, entry: &ClipEntry) -> bool {
+        let (Some(path), Some(mime)) = (&entry.image_path, &entry.image_mime)
+        else { return false };
+        match matcha_shell_ui::capture::copy_image_file(
+            std::path::Path::new(path), mime)
+        {
+            Ok(true) => true,
+            _ => {
+                self.set_status("Image copy failed (wl-copy unavailable)");
+                false
+            }
+        }
+    }
     fn expand_snippet_entry(&mut self, sn: &pg::SnippetEntry) -> String {
         if sn.body.contains("{clipboard}") {
             self.refresh_clipboard();
@@ -4306,6 +4548,10 @@ impl App {
                 self.state.query = "translate ".into();
             }
             "tool:app-grid" => { let _ = self.daemon(&["app-grid", "show"]); }
+            "tool:screenshot" => {
+                let _ = self.daemon(&["screenshot", "show"]);
+                self.hide_panel(qh);
+            }
             "tool:wallpaper" => { let _ = self.daemon(&["wallpaper", "show"]); }
             "tool:files" => {
                 let home = std::env::var("HOME").unwrap_or_default();
@@ -4422,7 +4668,18 @@ impl App {
                 self.hide_panel(qh);
             }
         } else if id.starts_with("clip:") {
-            if let Some(text) = &row.copy_text {
+            let clip_id = id.trim_start_matches("clip:").to_string();
+            if let Some(entry) = self.clipboard.iter()
+                .find(|e| e.id == clip_id).cloned()
+            {
+                if entry.is_image() {
+                    if self.copy_clip_image(&entry) {
+                        self.hide_panel(qh);
+                    }
+                } else if self.copy_text(&entry.text).delivered_to_clipboard() {
+                    self.hide_panel(qh);
+                }
+            } else if let Some(text) = &row.copy_text {
                 if self.copy_text(text).delivered_to_clipboard() {
                     self.hide_panel(qh);
                 }
@@ -5400,6 +5657,31 @@ impl KeyboardHandler for App {
             }
             return;
         }
+        if self.screenshot_open {
+            use surfaces_core::screenshot::{CaptureDestination, CaptureMode};
+            match event.keysym {
+                Keysym::Escape => {
+                    let _ = self.daemon(&["screenshot", "hide"]);
+                    self.screenshot_open = false;
+                    self.sync_screenshot_surface(qh);
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.run_screenshot_capture(qh);
+                    return;
+                }
+                Keysym::f => self.shot_opts.mode = CaptureMode::FullScreen,
+                Keysym::r => self.shot_opts.mode = CaptureMode::Region,
+                Keysym::w => self.shot_opts.mode = CaptureMode::Window,
+                Keysym::c => self.shot_opts.destination = CaptureDestination::Copy,
+                Keysym::s => self.shot_opts.destination = CaptureDestination::Save,
+                Keysym::b => self.shot_opts.destination = CaptureDestination::CopyAndSave,
+                Keysym::d => self.shot_opts.cycle_delay(),
+                _ => {}
+            }
+            self.mark_dirty(Kind::Screenshot);
+            self.draw_dirty(qh);
+            return;
+        }
         let panel = self.state.panel;
         if panel == Panel::None { return; }
         // Modal stack order: Capture/Confirm > Mod+K > Panel.
@@ -5559,6 +5841,33 @@ impl KeyboardHandler for App {
                 let cols = if self.page == PageId::Emoji {
                     panels::EMOJI_COLS as i32
                 } else { 1 };
+                if self.mods.ctrl && event.keysym == Keysym::v {
+                    // Paste: image clipboard joins history + opens
+                    // Clipboard page; text pastes into the query.
+                    if let Some((mime, bytes)) =
+                        matcha_shell_ui::capture::read_clipboard_image()
+                    {
+                        if let Ok(stored) = matcha_shell_ui::capture::store_clipboard_image(
+                            &bytes, &mime)
+                        {
+                            let _ = self.daemon(&["clipboard", "add-image",
+                                &stored.path.to_string_lossy(), &stored.mime,
+                                &stored.w.to_string(), &stored.h.to_string(),
+                                &stored.bytes.to_string()]);
+                            self.refresh_clipboard();
+                            self.enter_page(PageId::Clipboard);
+                            self.set_status("Image pasted into clipboard history");
+                        }
+                    } else if let Some(text) = read_clipboard_paste(8192) {
+                        let clean: String = text.chars()
+                            .filter(|c| !c.is_control()).collect();
+                        self.state.query.push_str(clean.trim());
+                        self.state.selected = 0;
+                    }
+                    self.mark_panel_dirty();
+                    self.draw_dirty(qh);
+                    return;
+                }
                 if self.mods.ctrl && event.keysym == Keysym::z {
                     self.undo_last();
                     self.mark_panel_dirty();
@@ -5829,7 +6138,13 @@ impl PointerHandler for App {
             let (px, py) = (event.position.0 as f32, event.position.1 as f32);
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                    if kind == Kind::Dock {
+                    if kind == Kind::Screenshot {
+                        if let Some((x0, y0)) = self.shot_drag {
+                            self.shot_region = surfaces_core::screenshot::Region::from_drag(
+                                x0, y0, px, py);
+                            self.mark_dirty(Kind::Screenshot);
+                        }
+                    } else if kind == Kind::Dock {
                         self.state.dock_pointer = Some(px);
                         self.dock_hide_at = None;
                         if !self.state.dock_visible {
@@ -5934,6 +6249,10 @@ impl PointerHandler for App {
                     }
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    if kind == Kind::Screenshot && self.shot_drag.take().is_some() {
+                        self.mark_dirty(Kind::Screenshot);
+                        self.draw_dirty(qh);
+                    }
                     if let Some(is_brightness) = self.cc_drag.take() {
                         let final_v = if is_brightness { self.cc.brightness } else { self.cc.volume };
                         self.apply_slider(is_brightness, final_v, true);
@@ -5954,7 +6273,48 @@ impl PointerHandler for App {
                 PointerEventKind::Press { button, time, .. }
                     if button == BTN_LEFT || button == BTN_RIGHT || button == BTN_MIDDLE =>
                 {
-                    if kind == Kind::Dock {
+                    if kind == Kind::Banner && button == BTN_LEFT {
+                        match panels::banner_hit(&self.banners, px, py) {
+                            Some(panels::BannerHit::Dismiss(id)) => {
+                                let _ = self.daemon(&["notifications", "dismiss",
+                                    &id.to_string()]);
+                            }
+                            Some(panels::BannerHit::Action(id, key)) => {
+                                let _ = self.daemon(&["notifications", "action",
+                                    &id.to_string(), &key]);
+                            }
+                            Some(panels::BannerHit::Body(id)) => {
+                                let has_default = self.banners.iter()
+                                    .find(|n| n.id == id)
+                                    .map(|n| n.has_default_action()).unwrap_or(false);
+                                if has_default {
+                                    let _ = self.daemon(&["notifications", "action",
+                                        &id.to_string(), "default"]);
+                                } else {
+                                    let _ = self.daemon(&["notifications", "dismiss",
+                                        &id.to_string()]);
+                                }
+                            }
+                            None => {}
+                        }
+                        self.refresh_banners(qh);
+                        self.draw_dirty(qh);
+                        return;
+                    } else if kind == Kind::Screenshot && button == BTN_LEFT {
+                        if let Some(label) = panels::screenshot_toolbar_hit(
+                            surf_w, surf_h, px, py)
+                        {
+                            self.screenshot_segment(label, qh);
+                        } else if self.shot_opts.mode
+                            == surfaces_core::screenshot::CaptureMode::Region
+                        {
+                            self.shot_drag = Some((px, py));
+                            self.shot_region = None;
+                            self.mark_dirty(Kind::Screenshot);
+                            self.draw_dirty(qh);
+                        }
+                        return;
+                    } else if kind == Kind::Dock {
                         if button == BTN_RIGHT {
                             // Right-click dock: app grid entry point.
                             let _ = self.daemon(&["app-grid", "toggle"]);
@@ -6633,6 +6993,12 @@ fn main() {
         polish_proofs(&dir);
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--notif-shot-clip-proofs") {
+        let dir = args.get(i + 1).map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        notif_shot_clip_proofs(&dir);
+        return;
+    }
     if args.iter().any(|a| a == "--bench") {
         bench();
         return;
@@ -6709,7 +7075,10 @@ fn main() {
         cc_status: None,
         brightness_writer: spawn_slider_writer(true, ControlCenter::default().brightness),
         volume_writer: spawn_slider_writer(false, ControlCenter::default().volume),
-        notifications: Vec::new(), dnd: false,
+        notifications: Vec::new(), banners: Vec::new(), banner_ids: String::new(), dnd: false,
+        screenshot_open: false,
+        shot_opts: surfaces_core::screenshot::CaptureOptions::default(),
+        shot_region: None, shot_drag: None, shot_status: None,
         settings_win: SettingsWindow { solid_background: solid, ..Default::default() },
         settings_query: String::new(),
         picker: Picker::default(), wallpaper_sel: 0,
@@ -6993,8 +7362,8 @@ fn proof(dir: &std::path::Path) {
     store.calc.record("5 km in miles", "3.11 miles");
     let data = PageData {
         clipboard: ["https://www.openstreetmap.org", "Review the shell layout", "#85ad76"]
-            .into_iter().enumerate().map(|(i, text)| pg::ClipEntry {
-                id: i.to_string(), text: text.into(), pinned: i == 0 }).collect(),
+            .into_iter().enumerate().map(|(i, text)|
+                pg::ClipEntry::text(i.to_string(), text.into(), i == 0)).collect(),
         windows: windows.iter().enumerate().map(|(i, w)| WindowEntry {
             handle_id: Some(format!("wlr-{}", i + 1)),
             app_id: w.app_id.clone(), title: w.title.clone(), minimized: w.minimized,
@@ -7651,21 +8020,9 @@ fn polish_proofs(dir: &std::path::Path) {
     let preview_store = PageStore::default();
     let preview_data = PageData {
         clipboard: vec![
-            pg::ClipEntry {
-                id: "1".into(),
-                text: "matcha-shell msg launcher toggle\n# Opens Raycast-inspired shell with Umbriel 52px glass blur and frame-paced spring motion.".into(),
-                pinned: true,
-            },
-            pg::ClipEntry {
-                id: "2".into(),
-                text: "https://github.com/matcha-shell/matcha-design-overhaul".into(),
-                pinned: false,
-            },
-            pg::ClipEntry {
-                id: "3".into(),
-                text: "cargo test --manifest-path shell-ui/Cargo.toml".into(),
-                pinned: false,
-            },
+            pg::ClipEntry::text("1".into(), "matcha-shell msg launcher toggle\n# Opens Raycast-inspired shell with Umbriel 52px glass blur and frame-paced spring motion.".into(), true),
+            pg::ClipEntry::text("2".into(), "https://github.com/matcha-shell/matcha-design-overhaul".into(), false),
+            pg::ClipEntry::text("3".into(), "cargo test --manifest-path shell-ui/Cargo.toml".into(), false),
         ],
         ..Default::default()
     };
@@ -7971,6 +8328,198 @@ fn calendar_widget_labels(
     (date_label, empty_label)
 }
 
+
+/// Notif/shot/clip proofs: real favicons, banner stack, screenshot UI,
+/// clipboard images, tray real pixmaps. Full-size composites on a
+/// wallpaper-like backdrop so 0.68 glass reads honestly.
+fn notif_shot_clip_proofs(dir: &std::path::Path) {
+    use matcha_shell_ui::notifications::RichNotification;
+    std::fs::create_dir_all(dir).expect("proof dir");
+    let mut text = TextEngine::new();
+    let mut icons = IconCache::default();
+    println!("proof fonts {}", text.font_report().summary());
+    // Fetch real favicons into cache (provider domains) synchronously.
+    let cache = matcha_shell_ui::favicon::cache_dir();
+    for p in pg::SEARCH_PROVIDERS {
+        if matcha_shell_ui::favicon::cached_path(p.host).is_none() {
+            let got = matcha_shell_ui::favicon::fetch_to_cache(&cache, p.host, p.favicon_url);
+            println!("favicon {} {} -> {:?}", p.name, p.favicon_url, got);
+        } else {
+            println!("favicon {} cached", p.name);
+        }
+    }
+    let write = |name: &str, scene: &Surface, scale: f32,
+                 icons: &mut IconCache, text: &mut TextEngine| {
+        for e in cpu::prewarm_surface(scene, scale, icons) {
+            eprintln!("icon warn: {e}");
+        }
+        let img = cpu::render_transparent(scene, scale, icons, text);
+        let path = dir.join(name);
+        img.write_png(&path).expect("write proof");
+        println!("proof {} {}x{}", path.display(), img.w, img.h);
+    };
+    let backdrop = |w: f32, h: f32| -> Surface {
+        let mut s = Surface { logical_size: (w, h), ..Default::default() };
+        // Smooth dusk gradient (wallpaper stand-in, not artwork).
+        let stops = [(29u8,43u8,36u8),(46,70,56),(71,107,82),(135,173,118),(217,230,200)];
+        let bands = 96;
+        for i in 0..bands {
+            let t = i as f32 / (bands - 1) as f32 * (stops.len() - 1) as f32;
+            let a = stops[(t.floor() as usize).min(stops.len() - 2)];
+            let b = stops[(t.floor() as usize + 1).min(stops.len() - 1)];
+            let f = t - t.floor();
+            let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f) / 255.0;
+            s.quads.push(matcha_render::Quad::new(
+                matcha_render::Rect::new(0.0, h * i as f32 / bands as f32, w, h / bands as f32 + 1.0),
+                0.0,
+                matcha_render::Color(mix(a.0,b.0), mix(a.1,b.1), mix(a.2,b.2), 1.0),
+                matcha_render::QuadKind::Solid));
+        }
+        s
+    };
+    let composite = |base: &mut Surface, mut scene: Surface, x: f32, y: f32| {
+        scene.offset(x, y);
+        base.quads.extend(scene.quads);
+        base.texts.extend(scene.texts);
+        base.icons.extend(scene.icons);
+        base.overlays.extend(scene.overlays);
+    };
+    let store = PageStore::default();
+    let today = Today { year: 2026, month: 12, day: 25 };
+
+    // 1. Internet Search with real favicons, 1760x1120 (880x560 @2x).
+    let web_rows = pg::rows_for(PageId::InternetSearch, "matcha", "All",
+                                &store, &PageData::default(), today);
+    let mut s = backdrop(880.0, 560.0);
+    composite(&mut s, panels::launcher_page(
+        PageId::InternetSearch, &web_rows, 0, "matcha", 0, false, None), 0.0, 0.0);
+    write("01-internet-search-real-favicons.png", &s, 2.0, &mut icons, &mut text);
+
+    // 2. Banner stack over desktop, 1920x1080.
+    let banners = vec![
+        RichNotification { id: 3, app: "Chat".into(), title: "Ada".into(),
+            body: "the render looks clean, ship the proof".into(),
+            app_icon: owned_icon("launcher-music.svg").to_string_lossy().into_owned(), urgency: "normal".into(),
+            arrived_at: 0, expires_after: Some(8),
+            actions: vec![("default".into(), "Open".into()),
+                          ("reply".into(), "Reply".into())],
+            category: "im.received".into() },
+        RichNotification { id: 2, app: "Mail".into(), title: "Grades posted".into(),
+            body: "GEOG final grades are available".into(),
+            app_icon: owned_icon("launcher-calendar.svg").to_string_lossy().into_owned(), urgency: "normal".into(),
+            arrived_at: 0, expires_after: Some(8),
+            actions: vec![], category: "email.arrived".into() },
+        RichNotification { id: 1, app: "System".into(), title: "Battery critical".into(),
+            body: "Plug in matcha soon".into(),
+            app_icon: owned_icon("cc-sound.svg").to_string_lossy().into_owned(), urgency: "critical".into(),
+            arrived_at: 0, expires_after: None,
+            actions: vec![("default".into(), "Open".into())],
+            category: "device".into() },
+    ];
+    let mut s = backdrop(1920.0, 1080.0);
+    let bar = menu_bar_live(1920.0, false, false, "Files", "Thu Dec 24  8:30 PM");
+    composite(&mut s, bar, 0.0, 0.0);
+    composite(&mut s, panels::notification_banners(&banners, false),
+              1920.0 - 12.0 - panels::BANNER_W, 40.0);
+    write("02-notification-banners.png", &s, 1.0, &mut icons, &mut text);
+
+    // 3. Notifications history panel @2x.
+    let mut s = backdrop(380.0, 560.0);
+    composite(&mut s, panels::notifications_rich(
+        &banners, false, 0, false, None, None), 0.0, 0.0);
+    write("03-notifications-panel.png", &s, 2.0, &mut icons, &mut text);
+
+    // 4. Screenshot UI: region selected + toolbar, 1920x1080.
+    let opts = surfaces_core::screenshot::CaptureOptions::default();
+    let region = surfaces_core::screenshot::Region::from_drag(
+        420.0, 220.0, 1420.0, 780.0);
+    let mut s = backdrop(1920.0, 1080.0);
+    composite(&mut s, panels::screenshot_ui(
+        &opts, region, 1920.0, 1080.0, false, None), 0.0, 0.0);
+    write("04-screenshot-region-toolbar.png", &s, 1.0, &mut icons, &mut text);
+    // Save this render as the clipboard-image fixture (a real PNG).
+    let fixture = dir.join("clipboard-fixture.png");
+    {
+        let img = cpu::render_transparent(&s, 0.5, &mut icons, &mut text);
+        img.write_png(&fixture).expect("fixture png");
+    }
+
+    // 5. Clipboard history with image preview @2x.
+    let fixture_bytes = std::fs::read(&fixture).unwrap_or_default();
+    let (fw, fh) = matcha_shell_ui::capture::png_dimensions(&fixture_bytes)
+        .unwrap_or((960, 540));
+    let data = PageData {
+        clipboard: vec![
+            ClipEntry { id: "9".into(), text: String::new(), pinned: true,
+                image_path: Some(fixture.to_string_lossy().into_owned()),
+                image_mime: Some("image/png".into()),
+                image_w: fw, image_h: fh,
+                image_bytes: fixture_bytes.len() as u64 },
+            ClipEntry::text("8".into(),
+                "https://github.com/battlemountain2/matcha-shell".into(), false),
+            ClipEntry::text("7".into(), "cargo test --manifest-path shell-ui/Cargo.toml".into(), false),
+        ],
+        ..Default::default()
+    };
+    let rows = pg::rows_for(PageId::Clipboard, "", "All Types", &store, &data, today);
+    let mut s = backdrop(880.0, 560.0);
+    composite(&mut s, panels::launcher_page_with_prompt(
+        PageId::Clipboard, &rows, 0, "", 0, false, None,
+        Some("Image copied · paste with Ctrl+V")), 0.0, 0.0);
+    write("05-clipboard-images.png", &s, 2.0, &mut icons, &mut text);
+
+    // 6. Tray: real pixmaps untouched + overlay badge + owned cluster.
+    {
+        use matcha_tray::model::Tooltip;
+        use matcha_tray::{Pixmap, Status};
+        use std::sync::Arc;
+        let mk_px = |rgb: (u8, u8, u8)| Pixmap {
+            width: 24, height: 24,
+            argb: Arc::from([255u8, rgb.0, rgb.1, rgb.2].repeat(24 * 24)),
+        };
+        let mk_item = |id: &str, title: &str, px: Pixmap, overlay: Option<Pixmap>| TrayItem {
+            key: format!("{id}/StatusNotifierItem"),
+            bus_name: ":1.9".into(), path: "/StatusNotifierItem".into(),
+            id: id.into(), title: title.into(),
+            category: "ApplicationStatus".into(), status: Status::Active,
+            icon_name: String::new(), icon_theme_path: String::new(),
+            icon_pixmaps: vec![px], attention_icon_name: String::new(),
+            attention_pixmaps: Vec::new(), overlay_icon_name: String::new(),
+            overlay_pixmaps: overlay.into_iter().collect(),
+            tooltip: Tooltip { icon_name: String::new(), title: title.into(),
+                               text: String::new() },
+            menu_path: None, item_is_menu: false, window_id: 0,
+        };
+        let items = vec![
+            mk_item("chat", "Chat", mk_px((88, 101, 242)),
+                    Some(mk_px((240, 71, 71)))),
+            mk_item("vpn", "VPN", mk_px((20, 184, 166)), None),
+            mk_item("music", "Music", mk_px((30, 215, 96)), None),
+        ];
+        let mut tracker = TrayIconTracker::default();
+        let roots = default_icon_roots();
+        let bar_tray = adapt_bar_tray(&items, &roots, &mut icons, &mut tracker, 2.0);
+        let mut cc = ControlCenter::default();
+        cc.wifi = true; cc.wifi_known = true;
+        cc.network_state = NetworkState::WifiConnected;
+        cc.volume = 0.54; cc.volume_known = true;
+        let batt = Some(BatteryStatus {
+            percent: 82,
+            state: matcha_shell_ui::live_data::BatteryState::Discharging,
+        });
+        let status = status_cluster(&cc, batt);
+        let mut widths = BarWidthCache::default();
+        let content = build_bar_content(
+            "Files", "Thu Dec 24  8:30 PM", bar_tray, status,
+            &mut text, &mut widths, 2.0);
+        let (bar_surf, _) = menu_bar_layout(
+            960.0, BarGlass::Scrim, &content, &BarState::default());
+        let mut s = backdrop(960.0, 120.0);
+        composite(&mut s, bar_surf, 0.0, 0.0);
+        write("06-tray-real-pixmaps-overlay.png", &s, 2.0, &mut icons, &mut text);
+    }
+}
+
 #[cfg(test)]
 mod interaction_regression_tests {
     use super::*;
@@ -8220,7 +8769,7 @@ mod interaction_regression_tests {
         let mut store = PageStore::default();
         store.snippets.push(pg::SnippetEntry::new("s1", "S", "s", "b", false));
         let data = PageData {
-            clipboard: vec![pg::ClipEntry { id: "1".into(), text: "hi".into(), pinned: false }],
+            clipboard: vec![pg::ClipEntry::text("1".into(), "hi".into(), false)],
             windows: vec![WindowEntry { handle_id: Some("w1".into()), app_id: "term".into(),
                 title: "t".into(), minimized: false, activated: true, fullscreen: false }],
             ..Default::default()

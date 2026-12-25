@@ -158,24 +158,28 @@ fn render_menubar_proofs(out_dir: &std::path::Path) {
         BarTrayItem {
             key: "battery".into(),
             icon: BarIcon::Themed { path: breeze_icon("status/22/battery-100-symbolic.svg"), symbolic: true },
+            overlay: None,
             attention: false,
             passive: false,
         },
         BarTrayItem {
             key: "audio".into(),
             icon: BarIcon::Themed { path: breeze_icon("status/22/audio-volume-high-symbolic.svg"), symbolic: true },
+            overlay: None,
             attention: true,
             passive: false,
         },
         BarTrayItem {
             key: "network".into(),
             icon: BarIcon::Themed { path: breeze_icon("status/22/network-wireless-connected-100-symbolic.svg"), symbolic: true },
+            overlay: None,
             attention: false,
             passive: true,
         },
         BarTrayItem {
             key: "discord-pix".into(),
             icon: BarIcon::Pixmap { cache_key: px_key, revision: 1 },
+            overlay: None,
             attention: false,
             passive: false,
         },
@@ -191,6 +195,7 @@ fn render_menubar_proofs(out_dir: &std::path::Path) {
                 }),
                 symbolic: true,
             },
+            overlay: None,
             attention: false,
             passive: i % 3 == 0,
         });

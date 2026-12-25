@@ -49,7 +49,7 @@ pub const PAGES: &[PageSpec] = &[
         empty_title: "No results", empty_subtitle: "Try a fallback command below",
         detail: DetailKind::None, root_cap: 0 },
     PageSpec { id: PageId::Clipboard, title: "Clipboard History", placeholder: "Search clipboard",
-        primary_action: "Copy", filters: &["All Types", "Text", "Files", "Links", "Colors"],
+        primary_action: "Copy", filters: &["All Types", "Text", "Images", "Files", "Links", "Colors"],
         actions: &["Copy", "Pin", "Save as Snippet", "Delete", "Clear History"],
         empty_title: "No copies yet", empty_subtitle: "Copy something and it lands here",
         detail: DetailKind::Preview, root_cap: 3 },
@@ -343,6 +343,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: "tool:translate", title: "Translate", subtitle: "Spanish / English, offline", alias: "trans", keywords: "spanish english traduce", icon: "launcher-translate.svg", opens: None, group: "Panels" },
     Command { id: "tool:app-grid", title: "App Grid", subtitle: "All applications", alias: "apps", keywords: "grid launchpad applications", icon: "launcher-app-grid.svg", opens: None, group: "Panels" },
     Command { id: "tool:wallpaper", title: "Wallpaper", subtitle: "Pick a wallpaper", alias: "wall", keywords: "background picture", icon: "launcher-wallpaper.svg", opens: None, group: "Panels" },
+    Command { id: "tool:screenshot", title: "Screenshot", subtitle: "Region, full screen or window · copy or save", alias: "shot", keywords: "screenshot capture screen snip print", icon: "cc-screenshot.svg", opens: None, group: "Panels" },
     Command { id: "tool:files", title: "Open Home Folder", subtitle: "Open your home folder", alias: "files", keywords: "home documents folder", icon: "launcher-files.svg", opens: None, group: "Panels" },
     Command { id: "fn:settings", title: "Open Settings", subtitle: "Matcha Shell settings", alias: "settings", keywords: "preferences config", icon: "launcher-settings.svg", opens: None, group: "Panels" },
     Command { id: "fn:control-center", title: "Control Center", subtitle: "Wi-Fi, Bluetooth, Focus, sound", alias: "cc", keywords: "toggles wifi bluetooth", icon: "cc-edit.svg", opens: None, group: "Panels" },
@@ -642,7 +643,7 @@ impl PageStore {
         }
         self.google_quicklink_seeded = true;
         let has_google = self.quicklinks.iter()
-            .any(|q| search_icon_for_template(&q.template) == "search-google.svg");
+            .any(|q| search_provider_for_template(&q.template).map(|p| p.id) == Some("google"));
         if has_google {
             return false;
         }
@@ -832,31 +833,110 @@ pub fn template_host(template: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// Owned provider tile for a search template URL, by host. Known
-/// engines scan by color in Quicklinks/root; everything else keeps
-/// the neutral quicklink tile. Subdomains match their provider
-/// (m.youtube.com, de.wikipedia.org, scholar.google.com) with a
-/// dot boundary, so evilgoogle.com and google.com.evil.example
-/// never claim a provider tile.
-pub fn search_icon_for_template(template: &str) -> &'static str {
+/// Real web-search provider. Icons are the provider's own favicon,
+/// fetched at runtime from `favicon_url` (the provider's domain) into
+/// the user's cache by shell-ui, or resolved from a system icon theme.
+/// Brand artwork is never vendored, redrawn, or recolored in this repo;
+/// a cache miss shows the neutral owned search glyph until fetch lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchProvider {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub group: &'static str,
+    pub template: &'static str,
+    pub subtitle: &'static str,
+    pub host: &'static str,
+    pub favicon_url: &'static str,
+    /// Icon-theme names to try before fetching (system-installed real
+    /// brand icons only, e.g. a distro-packaged GitHub icon).
+    pub theme_names: &'static [&'static str],
+}
+pub const SEARCH_PROVIDERS: &[SearchProvider] = &[
+    SearchProvider { id: "google", name: "Google", group: "Web",
+        template: "https://www.google.com/search?q={query}",
+        subtitle: "Default web search", host: "www.google.com",
+        favicon_url: "https://www.google.com/favicon.ico",
+        theme_names: &["google"] },
+    SearchProvider { id: "duckduckgo", name: "DuckDuckGo", group: "Web",
+        template: "https://duckduckgo.com/?q={query}",
+        subtitle: "Private web search", host: "duckduckgo.com",
+        favicon_url: "https://duckduckgo.com/favicon.ico",
+        theme_names: &["duckduckgo"] },
+    SearchProvider { id: "youtube", name: "YouTube", group: "Video",
+        template: "https://www.youtube.com/results?search_query={query}",
+        subtitle: "Video search", host: "www.youtube.com",
+        favicon_url: "https://www.youtube.com/favicon.ico",
+        theme_names: &["youtube", "com.google.Chrome.youtube"] },
+    SearchProvider { id: "github", name: "GitHub", group: "Code",
+        template: "https://github.com/search?q={query}",
+        subtitle: "Code and repositories", host: "github.com",
+        favicon_url: "https://github.com/favicon.ico",
+        theme_names: &["github", "com.github.GitHub"] },
+    SearchProvider { id: "wikipedia", name: "Wikipedia", group: "Reference",
+        template: "https://en.wikipedia.org/w/index.php?search={query}",
+        subtitle: "Reference search", host: "en.wikipedia.org",
+        favicon_url: "https://en.wikipedia.org/favicon.ico",
+        theme_names: &["wikipedia", "org.wikipedia.Wikipedia"] },
+];
+fn host_is(domain: &str, host: &str) -> bool {
+    host == domain
+        || host.strip_suffix(domain).is_some_and(|p| p.ends_with('.'))
+}
+/// Provider for a template host. Subdomains match with a dot boundary,
+/// so evilgoogle.com / google.com.evil.example never claim a provider.
+pub fn search_provider_for_template(template: &str) -> Option<&'static SearchProvider> {
     let host = template_host(template);
-    let is = |domain: &str| {
-        host == domain
-            || host.strip_suffix(domain)
-                .is_some_and(|prefix| prefix.ends_with('.'))
-    };
-    if is("google.com") {
-        "search-google.svg"
-    } else if is("duckduckgo.com") {
-        "search-duckduckgo.svg"
-    } else if is("youtube.com") || host == "youtu.be" {
-        "search-youtube.svg"
-    } else if is("github.com") {
-        "search-github.svg"
-    } else if is("wikipedia.org") {
-        "search-wikipedia.svg"
-    } else {
-        "launcher-quicklink.svg"
+    SEARCH_PROVIDERS.iter().find(|p| {
+        // Registrable domain: www.google.com -> google.com,
+        // en.wikipedia.org -> wikipedia.org (de.wikipedia matches too).
+        let labels: Vec<&str> = p.host.split('.').collect();
+        let base = labels[labels.len().saturating_sub(2)..].join(".");
+        let base = base.as_str();
+        host_is(base, &host) || (p.id == "youtube" && host == "youtu.be")
+    })
+}
+/// Public DNS host safe to fetch a favicon from: labels only, no IPs,
+/// localhost, .local/.internal, or single-label intranet names. This
+/// keeps quicklink favicon fetch from becoming an SSRF/LAN probe.
+pub fn favicon_host_ok(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.len() < 4 || host.len() > 253 || !host.contains('.') { return false; }
+    if host == "localhost" || host.ends_with(".localhost")
+        || host.ends_with(".local") || host.ends_with(".internal")
+        || host.ends_with(".home") || host.ends_with(".lan") { return false; }
+    if host.parse::<std::net::IpAddr>().is_ok() { return false; }
+    host.split('.').all(|label| {
+        !label.is_empty() && label.len() <= 63
+            && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) && host.rsplit('.').next().is_some_and(|tld| {
+        tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+    })
+}
+/// Favicon URL for any template: known providers use their canonical
+/// favicon endpoint; other public hosts use https://HOST/favicon.ico
+/// (the web convention Vicinae/Raycast-style quicklinks rely on).
+pub fn favicon_url_for_template(template: &str) -> Option<String> {
+    if let Some(p) = search_provider_for_template(template) {
+        return Some(p.favicon_url.to_string());
+    }
+    let host = template_host(template);
+    favicon_host_ok(&host).then(|| format!("https://{host}/favicon.ico"))
+}
+/// Row icon marker consumed by shell-ui: `favicon:<host>` resolves to
+/// the cached real favicon (or neutral glyph on miss). Never an owned
+/// redraw of a third-party brand.
+pub fn search_icon_for_template(template: &str) -> String {
+    match search_provider_for_template(template) {
+        Some(p) => format!("favicon:{}", p.host),
+        None => {
+            let host = template_host(template);
+            if favicon_host_ok(&host) {
+                format!("favicon:{host}")
+            } else {
+                "launcher-quicklink.svg".to_string()
+            }
+        }
     }
 }
 
@@ -876,7 +956,25 @@ pub fn expand_quicklink(template: &str, arg: &str) -> String {
 /// Live data the shell injects per page (daemon clipboard, compositor
 /// windows). Everything else comes from the store.
 #[derive(Clone, Debug, Default)]
-pub struct ClipEntry { pub id: String, pub text: String, pub pinned: bool }
+pub struct ClipEntry {
+    pub id: String,
+    pub text: String,
+    pub pinned: bool,
+    /// Image history: local cache file (0600 dir) + mime + dimensions.
+    /// `text` stays empty for images; never put image bytes in rows.
+    pub image_path: Option<String>,
+    pub image_mime: Option<String>,
+    pub image_w: u32,
+    pub image_h: u32,
+    pub image_bytes: u64,
+}
+impl ClipEntry {
+    pub fn text(id: String, text: String, pinned: bool) -> Self {
+        Self { id, text, pinned, image_path: None, image_mime: None,
+               image_w: 0, image_h: 0, image_bytes: 0 }
+    }
+    pub fn is_image(&self) -> bool { self.image_path.is_some() }
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowEntry {
     /// Stable compositor handle id when backed by controllable wlr handle.
@@ -1013,23 +1111,51 @@ pub fn rows_for(page: PageId, query: &str, filter: &str,
         PageId::Root => return root_command_rows(query, store),
         PageId::Clipboard => {
             for e in &data.clipboard {
+                if e.is_image() {
+                    let kind = "Images";
+                    if filter != "All Types" && filter != kind { continue; }
+                    let dims = if e.image_w > 0 {
+                        format!("{}×{}", e.image_w, e.image_h)
+                    } else { "Image".to_string() };
+                    let mime = e.image_mime.as_deref().unwrap_or("image/png");
+                    let title = format!("Image {dims}");
+                    let Some(sc) = score(query, &title, &format!("{kind} {mime} screenshot picture")) else { continue };
+                    let size = if e.image_bytes >= 1_000_000 {
+                        format!("{:.1} MB", e.image_bytes as f64 / 1_000_000.0)
+                    } else if e.image_bytes >= 1_000 {
+                        format!("{:.0} KB", e.image_bytes as f64 / 1_000.0)
+                    } else { format!("{} B", e.image_bytes) };
+                    let path = e.image_path.clone().unwrap_or_default();
+                    let mut row = PageRow::new(format!("clip:{}", e.id), title,
+                        if e.pinned { format!("Pinned · {mime} · {size}") }
+                        else { format!("{mime} · {size}") },
+                        "Clipboard", &format!("image-file:{path}"));
+                    row.copy_text = Some(path);
+                    row.pinned = e.pinned;
+                    row.score = sc;
+                    row.detail = vec![("Type".into(), kind.into()),
+                        ("Format".into(), mime.to_string()),
+                        ("Size".into(), dims),
+                        ("Bytes".into(), size),
+                        ("Pinned".into(), if e.pinned { "Yes".into() } else { "No".into() })];
+                    rows.push(row);
+                    continue;
+                }
                 let kind = clip_kind(&e.text);
                 if filter != "All Types" && filter != kind { continue; }
-                let Some(s) = score(query, &e.text, kind) else { continue };
+                let Some(sc) = score(query, &e.text, kind) else { continue };
                 let title: String = e.text.chars().take(64).collect();
                 let mut row = PageRow::new(format!("clip:{}", e.id), title,
                     if e.pinned { format!("Pinned · {kind}") } else { kind.into() },
                     "Clipboard", "launcher-clipboard.svg");
                 row.copy_text = Some(e.text.clone());
                 row.pinned = e.pinned;
-                row.score = s;
+                row.score = sc;
                 row.detail = vec![("Type".into(), kind.into()),
                     ("Characters".into(), e.text.chars().count().to_string()),
                     ("Pinned".into(), if e.pinned { "Yes".into() } else { "No".into() })];
                 rows.push(row);
             }
-            // Clipboard order is recency (daemon truth); pinned first
-            // only on empty query, never re-sort a search by title.
             if query.trim().is_empty() {
                 rows.sort_by_key(|r| !r.pinned);
             } else {
@@ -1158,7 +1284,7 @@ pub fn rows_for(page: PageId, query: &str, filter: &str,
                 if filter == "Pinned" && !q.pinned { continue; }
                 let Some(s) = score(query, &q.name, &q.template) else { continue };
                 let mut row = PageRow::new(format!("quicklink:{}", q.id), q.name.clone(),
-                    q.template.clone(), "Quicklink", search_icon_for_template(&q.template));
+                    q.template.clone(), "Quicklink", &search_icon_for_template(&q.template));
                 row.pinned = q.pinned;
                 row.copy_text = Some(q.template.clone());
                 row.score = s;
@@ -1248,35 +1374,27 @@ pub fn rows_for(page: PageId, query: &str, filter: &str,
             if query.trim().is_empty() { return rows; }
         }
         PageId::InternetSearch => {
-            // Google is the default engine (first row, root fallback,
-            // seeded quicklink q0 all agree). Each provider gets its
-            // own owned tile so rows scan by color like Raycast
-            // favicons; artwork is abstract/original, never a copied
-            // logo (design workflow rule).
-            let engines: &[(&str,&str,&str,&str,&str)] = &[
-                ("Google","Web","https://www.google.com/search?q={query}","Default web search","search-google.svg"),
-                ("DuckDuckGo","Web","https://duckduckgo.com/?q={query}","Private web search","search-duckduckgo.svg"),
-                ("YouTube","Video","https://www.youtube.com/results?search_query={query}","Video search","search-youtube.svg"),
-                ("GitHub","Code","https://github.com/search?q={query}","Code and repositories","search-github.svg"),
-                ("Wikipedia","Reference","https://en.wikipedia.org/w/index.php?search={query}","Reference search","search-wikipedia.svg"),
-            ];
-            for (name, group, template, sub, icon) in engines {
-                if filter != "All" && filter != *group { continue; }
+            // Google first/default (root fallback + seeded q0 agree).
+            // Icons are real provider favicons (see SEARCH_PROVIDERS):
+            // fetched from the provider domain into cache, never
+            // vendored or redrawn brand artwork.
+            for p in SEARCH_PROVIDERS {
+                if filter != "All" && filter != p.group { continue; }
                 let q = query.trim();
-                let title = if q.is_empty() { name.to_string() } else { format!("Search {name} for \"{q}\"") };
-                let host = template.split("://").nth(1).unwrap_or(template)
-                    .split('/').next().unwrap_or("");
-                let mut row = PageRow::new(format!("web:{}", name.to_lowercase()), title,
-                    if q.is_empty() { sub.to_string() } else { host.to_string() },
-                    "Internet", icon);
-                row.copy_text = Some(expand_quicklink(template, q));
+                let title = if q.is_empty() { p.name.to_string() }
+                    else { format!("Search {} for \"{q}\"", p.name) };
+                let mut row = PageRow::new(format!("web:{}", p.id), title,
+                    if q.is_empty() { p.subtitle.to_string() } else { p.host.to_string() },
+                    "Internet", &format!("favicon:{}", p.host));
+                row.copy_text = Some(expand_quicklink(p.template, q));
                 row.detail = vec![
-                    ("Engine".into(), name.to_string()),
-                    ("Group".into(), group.to_string()),
+                    ("Engine".into(), p.name.to_string()),
+                    ("Group".into(), p.group.to_string()),
+                    ("Icon".into(), format!("{} favicon", p.host)),
                     ("Query".into(), if q.is_empty() { "—".into() } else { q.to_string() }),
                     ("Opens".into(), "Default browser".into()),
                 ];
-                if *name == "Google" {
+                if p.id == "google" {
                     row.detail.insert(2, ("Default".into(), "Yes — root fallback".into()));
                 }
                 rows.push(row);
@@ -1614,8 +1732,8 @@ mod page_model_tests {
         store.calc.record("3 x 3", "9");
         let data = PageData {
             clipboard: vec![
-                ClipEntry { id: "2".into(), text: "https://example.com".into(), pinned: false },
-                ClipEntry { id: "1".into(), text: "hello".into(), pinned: true },
+                ClipEntry::text("2".into(), "https://example.com".into(), false),
+                ClipEntry::text("1".into(), "hello".into(), true),
             ],
             windows: vec![WindowEntry { handle_id: Some("w1".into()),
                 app_id: "ghostty".into(), title: "matcha".into(),
@@ -1634,8 +1752,8 @@ mod page_model_tests {
             assert!(!actions.is_empty(), "{} has Mod+K actions", spec.title);
             assert_eq!(actions[0].id, "primary", "{} primary first", spec.title);
         }
-        // Clipboard pinned first, link filter classifies, no fake Images filter.
-        assert!(!spec(PageId::Clipboard).filters.contains(&"Images"));
+        // Clipboard pinned first, link filter classifies, Images is real now.
+        assert!(spec(PageId::Clipboard).filters.contains(&"Images"));
         let rows = rows_for(PageId::Clipboard, "", "All Types", &store, &data, today());
         assert_eq!(rows[0].id, "clip:1");
         let links = rows_for(PageId::Clipboard, "", "Links", &store, &data, today());
@@ -1956,33 +2074,35 @@ mod page_model_tests {
     }
 
     #[test]
-    fn internet_search_google_default_with_provider_tiles() {
+    fn internet_search_google_default_with_real_favicons() {
         let store = PageStore::default();
         let today = crate::rows::Today { year: 2026, month: 12, day: 24 };
         let rows = rows_for(PageId::InternetSearch, "matcha", "All", &store, &PageData::default(), today);
         assert_eq!(rows.len(), 5);
         // Google first/default, every provider its own tile.
         assert_eq!(rows[0].id, "web:google");
-        assert_eq!(rows[0].icon, "search-google.svg");
+        assert_eq!(rows[0].icon, "favicon:www.google.com");
         assert!(rows[0].detail.iter().any(|(k, _)| k == "Default"));
         let icons: Vec<&str> = rows.iter().map(|r| r.icon.as_str()).collect();
-        assert_eq!(icons, ["search-google.svg", "search-duckduckgo.svg",
-                           "search-youtube.svg", "search-github.svg", "search-wikipedia.svg"]);
+        assert_eq!(icons, ["favicon:www.google.com", "favicon:duckduckgo.com",
+                           "favicon:www.youtube.com", "favicon:github.com", "favicon:en.wikipedia.org"]);
         // Seeded quicklink q0 is Google; template hosts map to tiles.
         assert_eq!(store.quicklinks[0].name, "Search Google");
-        assert_eq!(search_icon_for_template("https://github.com/search?q={query}"), "search-github.svg");
-        assert_eq!(search_icon_for_template("https://example.com/?q={query}"), "launcher-quicklink.svg");
+        assert_eq!(search_icon_for_template("https://github.com/search?q={query}"), "favicon:github.com");
+        assert_eq!(search_icon_for_template("https://example.com/?q={query}"), "favicon:example.com");
+        assert_eq!(search_icon_for_template("https://127.0.0.1/?q={query}"), "launcher-quicklink.svg");
+        assert!(favicon_url_for_template("https://localhost:8080/?q={query}").is_none());
         // Subdomains claim their provider tile (dot boundary only).
         for (tpl, icon) in [
-            ("https://scholar.google.com/scholar?q={query}", "search-google.svg"),
-            ("https://html.duckduckgo.com/html/?q={query}", "search-duckduckgo.svg"),
-            ("https://music.youtube.com/search?q={query}", "search-youtube.svg"),
-            ("https://gist.github.com/search?q={query}", "search-github.svg"),
-            ("https://de.wikipedia.org/w/index.php?search={query}", "search-wikipedia.svg"),
-            ("https://WWW.GOOGLE.COM.:443/search?q={query}", "search-google.svg"),
-            ("https://evilgoogle.com/?q={query}", "launcher-quicklink.svg"),
-            ("https://google.com.evil.example/?q={query}", "launcher-quicklink.svg"),
-            ("https://user@github.com@evil.example/?q={query}", "launcher-quicklink.svg"),
+            ("https://scholar.google.com/scholar?q={query}", "favicon:www.google.com"),
+            ("https://html.duckduckgo.com/html/?q={query}", "favicon:duckduckgo.com"),
+            ("https://music.youtube.com/search?q={query}", "favicon:www.youtube.com"),
+            ("https://gist.github.com/search?q={query}", "favicon:github.com"),
+            ("https://de.wikipedia.org/w/index.php?search={query}", "favicon:en.wikipedia.org"),
+            ("https://WWW.GOOGLE.COM.:443/search?q={query}", "favicon:www.google.com"),
+            ("https://evilgoogle.com/?q={query}", "favicon:evilgoogle.com"), // own favicon, never Google's
+            ("https://google.com.evil.example/?q={query}", "favicon:google.com.evil.example"),
+            ("https://user@github.com@evil.example/?q={query}", "favicon:evil.example"),
         ] {
             assert_eq!(search_icon_for_template(tpl), icon, "{tpl}");
         }
@@ -2002,6 +2122,6 @@ mod page_model_tests {
         assert_eq!(own_parsed.quicklinks.len(), 1);
         let qrows = rows_for(PageId::Quicklinks, "", "All", &store, &PageData::default(), today);
         let g = qrows.iter().find(|r| r.id == "quicklink:q0").unwrap();
-        assert_eq!(g.icon, "search-google.svg");
+        assert_eq!(g.icon, "favicon:www.google.com");
     }
 }

@@ -33,6 +33,17 @@ No GitHub remote yet: private repo creation waits on Brayan sign-in (passkey/1Pa
   (`MATCHA_WEATHER=off` disables), media via `playerctl`/MPRIS or
   honest Not Playing, owned SF-style status cluster in the menu bar
   (real SNI tray icons stay real; covered applets deduped)
+- Web search / quicklinks use real provider favicons (system theme
+  first, then HTTPS favicon cache `~/.cache/matcha/favicons`, 30d TTL,
+  24h negative cache, `MATCHA_FAVICONS=off` disables; no vendored or
+  redrawn brand assets). Notifications: daemon serves freedesktop
+  `org.freedesktop.Notifications` when the name is free (never steals
+  it; `MATCHA_NOTIFICATIONS_DBUS=off` disables) with banner stack +
+  rich history. Screenshot UI (`screenshot show`, launcher command):
+  Full Screen / Region / Window, Copy / Save / Copy + Save, delay,
+  via grim + wl-copy. Clipboard history holds text and images
+  (PNG/JPEG/WebP, 25MB cap, `~/.cache/matcha/clipboard` 0700/0600);
+  Ctrl+V pastes text into the query or an image into history.
 - `docs/CONTROLS.md` real brightness/volume/Wi-Fi/Bluetooth/Focus/dark/
   keyboard/LocalSend via brightnessctl/pactl/nmcli/rfkill/bluetoothctl/
   gsettings; dry-run unless `MATCHA_CONTROLS=live` (matcha autostart)
@@ -55,7 +66,7 @@ No GitHub remote yet: private repo creation waits on Brayan sign-in (passkey/1Pa
 - feature/swarm2-* (merged earlier); older feature/* are empty pointers
 
 ## Panel namespaces (Umbriel blur rule)
-`^matcha-(bar|dock|launcher|clipboard|control-center|notifications|settings|wallpaper|lock|app-grid|overview|session|menu|osd)$`
+`^matcha-(bar|dock|launcher|clipboard|control-center|notifications|settings|wallpaper|lock|app-grid|overview|session|menu|osd|screenshot)$`
 Panels (and `matcha-menu`) are Overlay, exclusive keyboard (except
 click-through tray tooltip pills, which use `KeyboardInteractivity::None`
 and an empty input region), created on show, destroyed on hide,
@@ -66,8 +77,10 @@ rule behavior on fullscreen catcher surfaces must be verified live on
 matcha before claiming panel-only blur.
 
 ## Menu bar / tray honest limits (Phase 3)
-- Overlay icons (`overlay_icon_name` / `overlay_pixmaps`) are not rendered
-  in the menu bar yet.
+- Overlay icons (`overlay_icon_name` / `overlay_pixmaps`) render as a
+  9px badge on the tray icon (2026-12-24). Tray pixmaps are untouched
+  (no desaturate/recolor, rest opacity 1.0); owned glyphs are only the
+  system status cluster.
 - Tray events are drained nonblocking in the main loop tick (`<=100ms`
   idle poll latency; no busy-spin).
 - No app-quit operation exists in the window protocol, so the App menu

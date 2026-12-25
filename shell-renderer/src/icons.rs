@@ -50,6 +50,14 @@ pub fn rasterize(path: &Path, px: u32) -> Result<RgbaImage, String> {
             let img = decode_png(path)?;
             Ok(resize_contain(&img, px))
         }
+        // Real provider favicons are usually .ico (PNG or DIB inside).
+        "ico" => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let img = decode_ico_bytes(&bytes)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(resize_contain(&img, px))
+        }
         other => Err(format!("unsupported icon format .{other}: {}", path.display())),
     }
 }
@@ -100,6 +108,158 @@ pub const MAX_FILE_PNG_DECODED_BYTES: usize = 16 * 1024 * 1024;
 /// (`MAX_PNG_DIM`, `MAX_PNG_DECODED_BYTES`) from the PNG header BEFORE allocating.
 pub fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
     decode_png_bytes_limited(bytes, MAX_PNG_DIM, MAX_PNG_DECODED_BYTES)
+}
+
+
+/// Sniff + decode a favicon/clipboard image byte slice (PNG or ICO).
+/// Used to validate fetched favicons before they enter the cache:
+/// HTML error pages and truncated bodies never become icons.
+pub fn decode_image_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
+    if bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        decode_png_bytes_limited(bytes, 1024, 4 * 1024 * 1024)
+    } else if bytes.len() >= 4 && bytes[0] == 0 && bytes[1] == 0
+        && (bytes[2] == 1 || bytes[2] == 2) && bytes[3] == 0 {
+        decode_ico_bytes(bytes)
+    } else {
+        Err("unrecognized image format (want PNG or ICO)".into())
+    }
+}
+
+/// Decode a Windows .ico: pick the largest entry (<=256px), PNG-in-ICO
+/// or BMP/DIB (32/24bpp direct, 8/4bpp paletted, AND-mask alpha).
+/// This is how real Google/GitHub/YouTube/Wikipedia favicons render
+/// untouched: no redraw, no recolor, aspect-contain only.
+pub fn decode_ico_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
+    let u16le = |o: usize| -> Result<u16, String> {
+        bytes.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .ok_or_else(|| "truncated ico".to_string())
+    };
+    let u32le = |o: usize| -> Result<u32, String> {
+        bytes.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or_else(|| "truncated ico".to_string())
+    };
+    if bytes.len() < 6 || u16le(0)? != 0 || !matches!(u16le(2)?, 1 | 2) {
+        return Err("not an ico file".into());
+    }
+    let count = u16le(4)? as usize;
+    if count == 0 || count > 64 { return Err("ico entry count out of range".into()); }
+    let mut best: Option<(u32, usize, usize)> = None; // (area, offset, len)
+    for i in 0..count {
+        let e = 6 + i * 16;
+        let w = if bytes.get(e).copied().unwrap_or(0) == 0 { 256 } else { bytes[e] as u32 };
+        let h = if bytes.get(e + 1).copied().unwrap_or(0) == 0 { 256 } else { bytes[e + 1] as u32 };
+        let len = u32le(e + 8)? as usize;
+        let off = u32le(e + 12)? as usize;
+        if len == 0 || off.checked_add(len).is_none_or(|end| end > bytes.len()) {
+            continue;
+        }
+        let area = w * h;
+        if best.is_none_or(|(a, _, _)| area > a) { best = Some((area, off, len)); }
+    }
+    let (_, off, len) = best.ok_or("ico has no usable entry")?;
+    let entry = &bytes[off..off + len];
+    if entry.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        return decode_png_bytes_limited(entry, 1024, 4 * 1024 * 1024);
+    }
+    decode_dib(entry)
+}
+
+fn decode_dib(dib: &[u8]) -> Result<RgbaImage, String> {
+    let u32le = |o: usize| -> Result<u32, String> {
+        dib.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or_else(|| "truncated dib".to_string())
+    };
+    let u16le = |o: usize| -> Result<u16, String> {
+        dib.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .ok_or_else(|| "truncated dib".to_string())
+    };
+    let header = u32le(0)? as usize;
+    if header < 40 { return Err("dib header too small".into()); }
+    let w = u32le(4)? as i32;
+    let h2 = u32le(8)? as i32; // XOR + AND mask heights stacked
+    let bpp = u16le(14)?;
+    let colors_used = u32le(32)? as usize;
+    if w <= 0 || w > 256 || h2 <= 0 || h2 % 2 != 0 || h2 / 2 > 256 {
+        return Err(format!("dib dimensions {w}x{h2} out of range"));
+    }
+    let (w, h) = (w as u32, (h2 / 2) as u32);
+    let palette_len = match bpp {
+        32 | 24 => 0,
+        8 => if colors_used == 0 { 256 } else { colors_used.min(256) },
+        4 => if colors_used == 0 { 16 } else { colors_used.min(16) },
+        1 => 2,
+        _ => return Err(format!("unsupported dib bpp {bpp}")),
+    };
+    let palette_off = header;
+    let xor_off = palette_off + palette_len * 4;
+    let row_bits = w as usize * bpp as usize;
+    let xor_stride = ((row_bits + 31) / 32) * 4;
+    let and_stride = (((w as usize) + 31) / 32) * 4;
+    let and_off = xor_off + xor_stride * h as usize;
+    if and_off + and_stride * h as usize > dib.len() && bpp == 32 {
+        // Some 32bpp icons omit a full AND mask; alpha channel rules.
+        if xor_off + xor_stride * h as usize > dib.len() {
+            return Err("truncated dib pixels".into());
+        }
+    } else if and_off + and_stride * h as usize > dib.len() {
+        return Err("truncated dib pixels".into());
+    }
+    let palette = |idx: usize| -> [u8; 4] {
+        let o = palette_off + idx * 4;
+        match dib.get(o..o + 4) {
+            Some(b) => [b[2], b[1], b[0], 255],
+            None => [0, 0, 0, 255],
+        }
+    };
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    let mut any_alpha = false;
+    for y in 0..h as usize {
+        let src_y = h as usize - 1 - y; // DIB rows are bottom-up
+        let row = xor_off + src_y * xor_stride;
+        for x in 0..w as usize {
+            let px: [u8; 4] = match bpp {
+                32 => {
+                    let o = row + x * 4;
+                    let b = dib.get(o..o + 4).ok_or("truncated dib")?;
+                    if b[3] != 0 { any_alpha = true; }
+                    [b[2], b[1], b[0], b[3]]
+                }
+                24 => {
+                    let o = row + x * 3;
+                    let b = dib.get(o..o + 3).ok_or("truncated dib")?;
+                    [b[2], b[1], b[0], 255]
+                }
+                8 => palette(dib.get(row + x).copied().unwrap_or(0) as usize),
+                4 => {
+                    let byte = dib.get(row + x / 2).copied().unwrap_or(0);
+                    palette(if x % 2 == 0 { byte >> 4 } else { byte & 0x0f } as usize)
+                }
+                _ => {
+                    let byte = dib.get(row + x / 8).copied().unwrap_or(0);
+                    palette(((byte >> (7 - x % 8)) & 1) as usize)
+                }
+            };
+            let o = (y * w as usize + x) * 4;
+            rgba[o..o + 4].copy_from_slice(&px);
+        }
+    }
+    // AND mask: 1 = transparent. Applies when the XOR alpha channel is
+    // absent (bpp < 32) or entirely zero (legacy icons).
+    if bpp < 32 || !any_alpha {
+        for y in 0..h as usize {
+            let src_y = h as usize - 1 - y;
+            let row = and_off + src_y * and_stride;
+            for x in 0..w as usize {
+                let byte = dib.get(row + x / 8).copied().unwrap_or(0);
+                if (byte >> (7 - x % 8)) & 1 == 1 {
+                    rgba[(y * w as usize + x) * 4 + 3] = 0;
+                } else if rgba[(y * w as usize + x) * 4 + 3] == 0 {
+                    rgba[(y * w as usize + x) * 4 + 3] = 255;
+                }
+            }
+        }
+    }
+    Ok(RgbaImage { w, h, rgba })
 }
 
 /// Decode a PNG byte slice with caller-specified pre-allocation dimension and byte limits.
@@ -443,6 +603,39 @@ mod tests {
         assert_eq!((img.w, img.h), (135, 135));
         let c = ((67 * 135 + 67) * 4) as usize;
         assert!(img.rgba[c] > 180 && img.rgba[c + 3] == 255, "center {:?}", &img.rgba[c..c + 4]);
+    }
+
+
+    #[test]
+    fn ico_dib_and_png_entries_decode_real_favicon_shape() {
+        // 2x2 32bpp DIB icon: red/green top, blue/transparent bottom.
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes());
+        dib.extend_from_slice(&2i32.to_le_bytes());
+        dib.extend_from_slice(&4i32.to_le_bytes()); // 2 XOR + 2 AND
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&32u16.to_le_bytes());
+        dib.extend_from_slice(&[0u8; 24]);
+        // bottom row first (BGRA): blue opaque, black transparent
+        dib.extend_from_slice(&[255, 0, 0, 255, 0, 0, 0, 0]);
+        // top row: red, green
+        dib.extend_from_slice(&[0, 0, 255, 255, 0, 255, 0, 255]);
+        dib.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]); // AND mask
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+        ico.extend_from_slice(&[2, 2, 0, 0]);
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&(dib.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&dib);
+        let img = decode_ico_bytes(&ico).unwrap();
+        assert_eq!((img.w, img.h), (2, 2));
+        assert_eq!(&img.rgba[0..4], &[255, 0, 0, 255], "top-left red");
+        assert_eq!(&img.rgba[8..12], &[0, 0, 255, 255], "bottom-left blue");
+        assert_eq!(img.rgba[15], 0, "bottom-right transparent");
+        assert!(decode_image_bytes(b"<html>404</html>").is_err());
+        assert!(decode_ico_bytes(&ico[..10]).is_err());
     }
 
     #[test]

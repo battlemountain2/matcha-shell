@@ -1,5 +1,8 @@
 //! macOS-style notification stacks: grouped by app, collapsed stack with
 //! peek layers, expandable, actions, Do Not Disturb (Focus) suppression.
+//! Freedesktop Notifications spec fields (app_icon, urgency, category,
+//! action key/label pairs, replaces_id, expire_timeout, resident /
+//! transient hints) live here; the D-Bus service is in the daemon.
 
 use crate::geometry::Rect;
 use crate::tokens::metric;
@@ -10,6 +13,30 @@ pub enum Action {
     Named(String),
     Dismiss,
     Snooze,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Urgency {
+    Low,
+    #[default]
+    Normal,
+    Critical,
+}
+impl Urgency {
+    pub fn from_hint(v: u8) -> Urgency {
+        match v { 0 => Urgency::Low, 2 => Urgency::Critical, _ => Urgency::Normal }
+    }
+    pub fn label(self) -> &'static str {
+        match self { Urgency::Low => "low", Urgency::Normal => "normal", Urgency::Critical => "critical" }
+    }
+}
+
+/// One freedesktop action: stable key sent back via ActionInvoked,
+/// label shown on the banner button. Key "default" = body click.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotifAction {
+    pub key: String,
+    pub label: String,
 }
 
 #[derive(Clone, Debug)]
@@ -24,6 +51,43 @@ pub struct Notification {
     /// Seconds after arrival when it leaves the banner stack (stays in
     /// history). None = sticky until acted on.
     pub expires_after: Option<i64>,
+    /// Freedesktop app_icon: theme name or absolute image path/URI.
+    pub app_icon: String,
+    pub urgency: Urgency,
+    pub category: String,
+    pub fd_actions: Vec<NotifAction>,
+    /// Hint `resident`: stays after an action is invoked.
+    pub resident: bool,
+    /// Hint `transient`: bypasses history persistence (banner only).
+    pub transient: bool,
+    /// True once the banner TTL passed (history keeps it, banner drops).
+    pub banner_expired: bool,
+}
+
+/// Freedesktop ingest payload (daemon D-Bus Notify arguments + hints).
+#[derive(Clone, Debug, Default)]
+pub struct FreedesktopPost {
+    pub app_name: String,
+    pub replaces_id: u32,
+    pub app_icon: String,
+    pub summary: String,
+    pub body: String,
+    pub actions: Vec<NotifAction>,
+    pub urgency: Urgency,
+    pub category: String,
+    pub resident: bool,
+    pub transient: bool,
+    /// Milliseconds: -1 = server default, 0 = never expire.
+    pub expire_timeout_ms: i32,
+}
+
+/// Why a notification closed (freedesktop NotificationClosed reasons).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseReason {
+    Expired = 1,
+    Dismissed = 2,
+    CloseNotification = 3,
+    Undefined = 4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +131,13 @@ impl NotificationCenter {
                 arrived_at: now,
                 actions,
                 expires_after: Some(8),
+                app_icon: String::new(),
+                urgency: Urgency::Normal,
+                category: String::new(),
+                fd_actions: Vec::new(),
+                resident: false,
+                transient: false,
+                banner_expired: false,
             },
         );
         let presentation = if self.do_not_disturb {
@@ -75,6 +146,109 @@ impl NotificationCenter {
             Presentation::Banner
         };
         (id, presentation)
+    }
+
+    /// Freedesktop Notify: replaces_id updates in place (same id,
+    /// fresh arrival, banner re-shows); otherwise a new id is minted.
+    /// Critical urgency banners even under DND (spec convention) and
+    /// never auto-expires unless the sender set an explicit timeout.
+    pub fn post_freedesktop(&mut self, post: FreedesktopPost, now: i64)
+        -> (u64, Presentation)
+    {
+        let expires_after = match post.expire_timeout_ms {
+            0 => None,
+            ms if ms > 0 => Some(((ms as i64) + 999) / 1000),
+            _ if post.urgency == Urgency::Critical => None,
+            _ => Some(8),
+        };
+        let presentation = if self.do_not_disturb && post.urgency != Urgency::Critical {
+            Presentation::Stored
+        } else {
+            Presentation::Banner
+        };
+        if post.replaces_id != 0 {
+            if let Some(item) = self.items.iter_mut()
+                .find(|n| n.id == post.replaces_id as u64)
+            {
+                item.app = post.app_name;
+                item.title = post.summary;
+                item.body = post.body;
+                item.app_icon = post.app_icon;
+                item.urgency = post.urgency;
+                item.category = post.category;
+                item.fd_actions = post.actions;
+                item.resident = post.resident;
+                item.transient = post.transient;
+                item.arrived_at = now;
+                item.expires_after = expires_after;
+                item.banner_expired = false;
+                let id = item.id;
+                // Replaced item becomes newest.
+                let pos = self.items.iter().position(|n| n.id == id).unwrap();
+                let item = self.items.remove(pos);
+                self.items.insert(0, item);
+                return (id, presentation);
+            }
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        self.items.insert(0, Notification {
+            id,
+            app: if post.app_name.is_empty() { "App".into() } else { post.app_name },
+            title: post.summary,
+            body: post.body,
+            arrived_at: now,
+            actions: Vec::new(),
+            expires_after,
+            app_icon: post.app_icon,
+            urgency: post.urgency,
+            category: post.category,
+            fd_actions: post.actions,
+            resident: post.resident,
+            transient: post.transient,
+            banner_expired: false,
+        });
+        (id, presentation)
+    }
+
+    /// Mark banners whose TTL passed; returns ids that newly expired
+    /// (daemon emits NotificationClosed reason 1 for transient ones
+    /// and removes them; history items stay, banner-hidden).
+    pub fn expire_banners(&mut self, now: i64) -> Vec<u64> {
+        let mut out = Vec::new();
+        for n in &mut self.items {
+            if !n.banner_expired {
+                if let Some(ttl) = n.expires_after {
+                    if now - n.arrived_at >= ttl {
+                        n.banner_expired = true;
+                        out.push(n.id);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Invoke a freedesktop action by key. Removes unless resident.
+    /// Returns true when the key exists on that notification.
+    pub fn invoke_fd_action(&mut self, id: u64, key: &str) -> bool {
+        let Some(pos) = self.items.iter().position(|n| n.id == id) else {
+            return false;
+        };
+        if !self.items[pos].fd_actions.iter().any(|a| a.key == key) {
+            return false;
+        }
+        if !self.items[pos].resident {
+            self.items.remove(pos);
+        } else {
+            self.items[pos].banner_expired = true;
+        }
+        true
+    }
+
+    pub fn remove(&mut self, id: u64) -> Option<Notification> {
+        let pos = self.items.iter().position(|n| n.id == id)?;
+        Some(self.items.remove(pos))
     }
 
     pub fn set_do_not_disturb(&mut self, on: bool) {
@@ -136,11 +310,10 @@ impl NotificationCenter {
 
     /// Banner-visible items at `now`: unexpired, and none while DND is on.
     pub fn banners(&self, now: i64) -> Vec<&Notification> {
-        if self.do_not_disturb {
-            return Vec::new();
-        }
         self.items
             .iter()
+            .filter(|n| !n.banner_expired)
+            .filter(|n| !self.do_not_disturb || n.urgency == Urgency::Critical)
             .filter(|n| match n.expires_after {
                 Some(ttl) => now - n.arrived_at < ttl,
                 None => true,
@@ -280,5 +453,46 @@ mod tests {
         for pair in rects.windows(2) {
             assert!(!pair[0].overlaps(&pair[1]));
         }
+    }
+
+    #[test]
+    fn freedesktop_replaces_urgency_expiry_and_actions() {
+        let mut nc = NotificationCenter::new();
+        nc.set_do_not_disturb(true);
+        let post = |summary: &str, replaces: u32, urgency: Urgency, timeout: i32| FreedesktopPost {
+            app_name: "Mail".into(), replaces_id: replaces,
+            app_icon: "mail".into(), summary: summary.into(), body: "b".into(),
+            actions: vec![NotifAction { key: "default".into(), label: "Open".into() },
+                          NotifAction { key: "reply".into(), label: "Reply".into() }],
+            urgency, category: "email.arrived".into(),
+            resident: false, transient: false, expire_timeout_ms: timeout,
+        };
+        // Normal under DND stores silently.
+        let (id, pres) = nc.post_freedesktop(post("hi", 0, Urgency::Normal, -1), 100);
+        assert_eq!(pres, Presentation::Stored);
+        assert!(nc.banners(100).is_empty());
+        // Critical breaks through DND and does not auto-expire.
+        let (cid, pres) = nc.post_freedesktop(post("alarm", 0, Urgency::Critical, -1), 100);
+        assert_eq!(pres, Presentation::Banner);
+        assert_eq!(nc.banners(10_000).len(), 1);
+        assert_eq!(nc.banners(10_000)[0].id, cid);
+        // replaces_id updates in place, same id, no duplicate.
+        let (id2, _) = nc.post_freedesktop(post("hi2", id as u32, Urgency::Normal, 3000), 200);
+        assert_eq!(id2, id);
+        assert_eq!(nc.count(), 2);
+        assert_eq!(nc.items()[0].title, "hi2");
+        assert_eq!(nc.items()[0].expires_after, Some(3));
+        // Expiry marks banner only; history remains.
+        nc.set_do_not_disturb(false);
+        assert_eq!(nc.expire_banners(203), vec![id]);
+        assert_eq!(nc.count(), 2);
+        assert!(nc.banners(203).iter().all(|n| n.id != id));
+        // Action invocation validates key and removes (non-resident).
+        assert!(!nc.invoke_fd_action(cid, "nope"));
+        assert!(nc.invoke_fd_action(cid, "reply"));
+        assert_eq!(nc.count(), 1);
+        // expire_timeout 0 = sticky.
+        let (sid, _) = nc.post_freedesktop(post("sticky", 0, Urgency::Normal, 0), 300);
+        assert!(nc.expire_banners(999_999).iter().all(|i| *i != sid));
     }
 }

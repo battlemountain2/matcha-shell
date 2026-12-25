@@ -9,6 +9,9 @@
 //! is the only blur region.
 
 pub mod animation;
+pub mod capture;
+pub mod favicon;
+pub mod notifications;
 pub mod live_data;
 pub mod menubar;
 

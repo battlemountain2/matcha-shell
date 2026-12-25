@@ -1393,10 +1393,19 @@ pub fn launcher_page_with_prompt(
                 s.quads.push(Quad::new(Rect::new(24.75, y + 6.75, 30.5, 30.5), 7.25,
                                        Color::hex(0x3a3d3a, 1.0), QuadKind::Solid));
                 s.icons.push(IconItem::new(Rect::new(30.0, y + 12.0, 20.0, 20.0),
-                                           owned_icon(&row.icon)).tinted(Color::hex(0xe6eae3, 1.0)).headroom(2.0));
+                                           matcha_shell_ui::favicon::row_icon_path(&row.icon)).tinted(Color::hex(0xe6eae3, 1.0)).headroom(2.0));
             } else {
-                s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 32.0, 32.0),
-                                           owned_icon(&row.icon)).headroom(2.0));
+                if row.icon.starts_with("favicon:") {
+                    // Real favicons untouched on a light plate so dark
+                    // marks (GitHub) stay legible on dark glass.
+                    s.quads.push(Quad::new(Rect::new(24.0, y + 6.0, 32.0, 32.0), 8.0,
+                                           Color::hex(0xf2f4ef, 0.92), QuadKind::Solid));
+                    s.icons.push(IconItem::new(Rect::new(27.0, y + 9.0, 26.0, 26.0),
+                                               matcha_shell_ui::favicon::row_icon_path(&row.icon)).headroom(2.0));
+                } else {
+                    s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 32.0, 32.0),
+                                               matcha_shell_ui::favicon::row_icon_path(&row.icon)).headroom(2.0));
+                }
             }
             let pin_reserve = if row.pinned { 16.0 } else { 0.0 };
             let content_right = if has_detail { 12.0 + list_w - 14.0 - pin_reserve } else { PAGE_W - 140.0 - pin_reserve };
@@ -1442,16 +1451,32 @@ pub fn launcher_page_with_prompt(
                     s.quads.push(Quad::new(Rect::new(dx + 1.0, PAGE_LIST_TOP + 1.0, 46.0, 46.0), 11.0,
                                            Color::hex(0x3a3d3a, 1.0), QuadKind::Solid));
                     s.icons.push(IconItem::new(Rect::new(dx + 10.0, PAGE_LIST_TOP + 10.0, 28.0, 28.0),
-                                               owned_icon(&row.icon)).tinted(Color::hex(0xe6eae3, 1.0)).headroom(2.0));
+                                               matcha_shell_ui::favicon::row_icon_path(&row.icon)).tinted(Color::hex(0xe6eae3, 1.0)).headroom(2.0));
+                } else if row.icon.starts_with("favicon:") {
+                    s.quads.push(Quad::new(Rect::new(dx, PAGE_LIST_TOP, 48.0, 48.0), 12.0,
+                                           Color::hex(0xf2f4ef, 0.92), QuadKind::Solid));
+                    s.icons.push(IconItem::new(Rect::new(dx + 5.0, PAGE_LIST_TOP + 5.0, 38.0, 38.0),
+                                               matcha_shell_ui::favicon::row_icon_path(&row.icon)).headroom(2.0));
                 } else {
                     s.icons.push(IconItem::new(Rect::new(dx, PAGE_LIST_TOP, 48.0, 48.0),
-                                               owned_icon(&row.icon)).headroom(2.0));
+                                               matcha_shell_ui::favicon::row_icon_path(&row.icon)).headroom(2.0));
                 }
                 let mut my = match page {
                     PageId::Calculator => {
                         s.texts.push(TextItem::new(dx, PAGE_LIST_TOP + 60.0, dw,
                             &trunc(&row.title, 22), 30.0, primary()).weight(600).mono());
                         PAGE_LIST_TOP + 118.0
+                    }
+                    PageId::Clipboard if row.icon.starts_with("image-file:") => {
+                        s.texts.push(TextItem::new(dx + 60.0, PAGE_LIST_TOP + 14.0, dw - 60.0,
+                            &trunc(&row.title, 30), 16.0, primary()).weight(600));
+                        // Real image preview, aspect-contained by renderer.
+                        let frame = Rect::new(dx, PAGE_LIST_TOP + 60.0, dw, 180.0);
+                        module_plain(&mut s, frame, 14.0);
+                        s.icons.push(IconItem::new(
+                            Rect::new(frame.x + 8.0, frame.y + 8.0, frame.w - 16.0, frame.h - 16.0),
+                            matcha_shell_ui::favicon::row_icon_path(&row.icon)).headroom(1.0));
+                        PAGE_LIST_TOP + 258.0
                     }
                     PageId::Clipboard => {
                         let preview = row.copy_text.as_deref().unwrap_or(&row.title);
@@ -1692,7 +1717,7 @@ pub fn calendar_page_with_empty(
                     Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA), QuadKind::Selection));
             }
             s.icons.push(IconItem::new(Rect::new(r.x + 12.0, r.y + 6.0, 32.0, 32.0),
-                                       owned_icon(&row.icon)).headroom(2.0));
+                                       matcha_shell_ui::favicon::row_icon_path(&row.icon)).headroom(2.0));
             s.texts.push(TextItem::new(r.x + 56.0, r.y + 6.0, r.w - 68.0,
                                        &trunc(&row.title, 36), 14.0, primary()).weight(500));
             s.texts.push(TextItem::new(r.x + 56.0, r.y + 25.0, r.w - 68.0,
@@ -1721,6 +1746,384 @@ pub fn calendar_page_with_empty(
     }
     matcha_render::scene::draw_footer_pill(&mut s, actions_rect, "Actions", "Mod+K", false);
     s
+}
+
+
+// ------------------------------------------------- notification banners
+use matcha_shell_ui::notifications::RichNotification;
+
+pub const BANNER_W: f32 = 380.0;
+pub const BANNER_CARD_H: f32 = 84.0;
+pub const BANNER_ACTION_H: f32 = 36.0;
+pub const BANNER_GAP: f32 = 10.0;
+pub const BANNER_MAX: usize = 3;
+
+pub fn banner_card_h(n: &RichNotification) -> f32 {
+    if n.buttons().is_empty() { BANNER_CARD_H } else { BANNER_CARD_H + BANNER_ACTION_H }
+}
+pub fn banner_stack_h(items: &[RichNotification]) -> f32 {
+    let shown = items.iter().take(BANNER_MAX);
+    let mut h = 0.0;
+    for (i, n) in shown.enumerate() {
+        if i > 0 { h += BANNER_GAP; }
+        h += banner_card_h(n);
+    }
+    h
+}
+pub fn banner_card_rect(items: &[RichNotification], idx: usize) -> Option<Rect> {
+    let mut y = 0.0;
+    for (i, n) in items.iter().take(BANNER_MAX).enumerate() {
+        let h = banner_card_h(n);
+        if i == idx {
+            return Some(Rect::new(0.0, y, BANNER_W, h));
+        }
+        y += h + BANNER_GAP;
+    }
+    None
+}
+/// Action button rects inside a banner card (right-aligned pills).
+pub fn banner_button_rects(n: &RichNotification, card: Rect) -> Vec<(String, Rect)> {
+    let buttons = n.buttons();
+    let mut widths: Vec<f32> = buttons.iter()
+        .map(|(_, label)| (label.chars().count() as f32 * 7.0 + 28.0).clamp(72.0, 150.0))
+        .collect();
+    let total: f32 = widths.iter().sum::<f32>()
+        + (widths.len().saturating_sub(1) as f32) * 8.0;
+    let mut x = card.right() - 16.0 - total;
+    let y = card.bottom() - BANNER_ACTION_H + 2.0;
+    buttons.iter().zip(widths.drain(..)).map(|((key, _), w)| {
+        let r = Rect::new(x, y, w, 28.0);
+        x += w + 8.0;
+        (key.clone(), r)
+    }).collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BannerHit {
+    Body(u64),
+    Action(u64, String),
+    Dismiss(u64),
+}
+pub fn banner_hit(items: &[RichNotification], x: f32, y: f32) -> Option<BannerHit> {
+    for (i, n) in items.iter().take(BANNER_MAX).enumerate() {
+        let card = banner_card_rect(items, i)?;
+        if x < card.x || x > card.right() || y < card.y || y > card.bottom() {
+            continue;
+        }
+        // Close button top-right 24px circle.
+        let close = Rect::new(card.right() - 36.0, card.y + 10.0, 24.0, 24.0);
+        if x >= close.x && x <= close.right() && y >= close.y && y <= close.bottom() {
+            return Some(BannerHit::Dismiss(n.id));
+        }
+        for (key, r) in banner_button_rects(n, card) {
+            if x >= r.x && x <= r.right() && y >= r.y && y <= r.bottom() {
+                return Some(BannerHit::Action(n.id, key));
+            }
+        }
+        return Some(BannerHit::Body(n.id));
+    }
+    None
+}
+
+/// Real app icon for a notification: absolute path / file URI as-is,
+/// theme name through the system icon roots, else neutral owned glyph.
+/// Never a redraw of the app's brand.
+pub fn notification_icon_path(app_icon: &str) -> PathBuf {
+    let icon = app_icon.trim();
+    if let Some(path) = icon.strip_prefix("file://") {
+        let p = PathBuf::from(path);
+        if p.is_file() { return p; }
+    }
+    if icon.starts_with('/') {
+        let p = PathBuf::from(icon);
+        if p.is_file() { return p; }
+    }
+    if !icon.is_empty() {
+        if let Some((p, _)) = matcha_shell_ui::menubar::resolve_themed_icon_in(
+            icon, "", &matcha_shell_ui::menubar::default_icon_roots())
+        {
+            return p;
+        }
+    }
+    owned_icon("settings-notifications.svg")
+}
+
+fn draw_notification_card(
+    s: &mut Surface,
+    n: &RichNotification,
+    card: Rect,
+    solid: bool,
+    selected: bool,
+) {
+    // Glass 0.68 slab per card (Raycast calibration), rim, shadow-ish
+    // contact quad below. Critical gets an accent edge, not a redraw.
+    s.quads.push(Quad::new(Rect::new(card.x, card.y + 2.0, card.w, card.h),
+                           20.0, Color::hex(0x000000, 0.28), QuadKind::Solid));
+    s.quads.push(Quad::new(card, 20.0, glass_color(solid), QuadKind::Glass));
+    s.quads.push(Quad::rim(card, 20.0, 1.0,
+        Color::hex(0xffffff, matcha_theme::PANEL_RIM_ALPHA)));
+    if selected {
+        s.quads.push(Quad::new(card, 20.0,
+            Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA),
+            QuadKind::Selection));
+    }
+    if n.is_critical() {
+        s.quads.push(Quad::new(Rect::new(card.x, card.y + 14.0, 3.0, card.h - 28.0),
+                               1.5, Color::hex(0xec877d, 0.95), QuadKind::Solid));
+    }
+    s.icons.push(IconItem::new(
+        Rect::new(card.x + 16.0, card.y + 16.0, 36.0, 36.0),
+        notification_icon_path(&n.app_icon)).headroom(2.0));
+    // App name + relative urgency label, symmetric 16px pads; close
+    // circle reserves the right 48px so text never runs under it.
+    let text_x = card.x + 64.0;
+    let text_w = card.w - 64.0 - 48.0;
+    s.texts.push(TextItem::new(text_x, card.y + 13.0, text_w,
+                               &trunc(&n.app, 34), 12.0, secondary()).weight(600));
+    s.texts.push(TextItem::new(text_x, card.y + 31.0, text_w,
+                               &trunc(&n.title, 40), 14.0, primary()).weight(600));
+    if !n.body.is_empty() {
+        let body = n.body.replace('\n', " ");
+        s.texts.push(TextItem::new(text_x, card.y + 52.0, text_w,
+                                   &trunc(&body, 46), 12.5, secondary()));
+    }
+    let close = Rect::new(card.right() - 36.0, card.y + 10.0, 24.0, 24.0);
+    s.quads.push(Quad::new(close, 12.0, Color::hex(0xffffff, 0.08), QuadKind::Dot));
+    s.texts.push(TextItem::new(close.x, close.y + 4.0, close.w, "\u{00d7}",
+                               14.0, secondary()).weight(600).center());
+    for ((_, label), (_, r)) in n.buttons().iter().zip(banner_button_rects(n, card)) {
+        matcha_render::scene::draw_footer_capsule(s, r, false);
+        s.texts.push(TextItem::new(r.x, r.y + 7.0, r.w, &trunc(label, 18),
+                                   12.0, primary()).weight(600).center());
+    }
+}
+
+/// Freedesktop banner stack (top-right layer surface in main.rs).
+/// Input regions are the cards only; the rest is click-through.
+pub fn notification_banners(items: &[RichNotification], solid: bool) -> Surface {
+    let h = banner_stack_h(items).max(1.0);
+    let mut s = Surface {
+        logical_size: (BANNER_W, h),
+        exclusive_zone: -1,
+        ..Default::default()
+    };
+    for (i, n) in items.iter().take(BANNER_MAX).enumerate() {
+        let card = banner_card_rect(items, i).unwrap();
+        if !solid {
+            s.blur_regions.push(card);
+        }
+        s.input_regions.push(card);
+        draw_notification_card(&mut s, n, card, solid, false);
+    }
+    s
+}
+
+/// Rich notifications panel: same cards in the 380x560 history panel,
+/// DND pill, footer pills (translucent capsules, symmetric pads).
+pub fn notifications_rich(
+    items: &[RichNotification],
+    dnd: bool,
+    selected: usize,
+    solid: bool,
+    prompt: Option<HeaderPrompt<'_>>,
+    status: Option<&str>,
+) -> Surface {
+    let (w, h) = (380.0, 560.0);
+    let mut s = panel_surface(w, h, solid, 24.0);
+    header(&mut s, "Notifications", w);
+    if dnd {
+        let pill = Rect::new(w - 92.0, 18.0, 68.0, 24.0);
+        s.quads.push(Quad::new(pill, 12.0, accent().with_alpha(0.85), QuadKind::Solid));
+        s.texts.push(TextItem::new(pill.x, pill.y + 5.0, pill.w, "Focus", 11.5,
+                                   Color::hex(0x1c2018, 1.0)).weight(600).center());
+    }
+    let mut y = 60.0;
+    if let Some(HeaderPrompt::Confirm(msg)) = prompt {
+        let box_r = Rect::new(16.0, y, w - 32.0, 62.0);
+        s.quads.push(Quad::new(box_r, 14.0, Color::hex(0xec877d, 0.16), QuadKind::Solid));
+        s.texts.push(TextItem::new(box_r.x + 14.0, box_r.y + 10.0, box_r.w - 28.0,
+                                   &trunc(msg, 42), 13.0, Color::hex(0xec877d, 1.0)).weight(600));
+        s.texts.push(TextItem::new(box_r.x + 14.0, box_r.y + 34.0, box_r.w - 28.0,
+                                   "Enter confirms · Esc cancels", 12.0, secondary()));
+        y += 74.0;
+    } else if let Some(msg) = status.filter(|m| !m.is_empty()) {
+        let box_r = Rect::new(16.0, y, w - 32.0, 34.0);
+        s.quads.push(Quad::new(box_r, 12.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+        s.texts.push(TextItem::new(box_r.x + 12.0, box_r.y + 9.0, box_r.w - 24.0,
+                                   &trunc(msg, 44), 12.0, primary().with_alpha(0.92)).weight(500));
+        y += 44.0;
+    }
+    if items.is_empty() {
+        s.texts.push(TextItem::new(24.0, y + 8.0, w - 48.0, "No notifications", 14.0, secondary()));
+        s.texts.push(TextItem::new(24.0, y + 32.0, w - 48.0,
+            if dnd { "Focus is on; new ones land here quietly" }
+            else { "New notifications land here" }, 12.5, secondary()));
+    }
+    for (i, n) in items.iter().enumerate() {
+        let card_h = banner_card_h(n);
+        if y + card_h > h - 56.0 { break; }
+        let card = Rect::new(16.0, y, w - 32.0, card_h);
+        draw_notification_card(&mut s, n, card, solid, i == selected);
+        y += card_h + 10.0;
+    }
+    // Footer translucent pills: menu mark left, actions right.
+    let fy = h - matcha_render::scene::FOOTER_BAR_H;
+    s.quads.push(Quad::new(Rect::new(0.0, fy, w, 1.0), 0.0,
+        edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
+    let (menu_btn, primary_rect, actions_rect) =
+        matcha_render::scene::footer_rects(h, "Dismiss");
+    // footer_rects is page-width based; re-anchor to this panel width.
+    let menu_btn = Rect::new(16.0, menu_btn.y, menu_btn.w, menu_btn.h);
+    let actions_rect = Rect::new(w - 16.0 - actions_rect.w, actions_rect.y,
+                                 actions_rect.w, actions_rect.h);
+    let primary_rect = Rect::new(actions_rect.x - 8.0 - primary_rect.w,
+                                 primary_rect.y, primary_rect.w, primary_rect.h);
+    matcha_render::scene::draw_footer_capsule(&mut s, menu_btn, false);
+    s.icons.push(IconItem::new(Rect::new(menu_btn.x + 7.0, menu_btn.y + 7.0, 14.0, 14.0),
+        owned_icon("cc-overview.svg")).tinted(primary().with_alpha(0.90)).headroom(2.0));
+    if !items.is_empty() {
+        matcha_render::scene::draw_footer_pill(&mut s, primary_rect, "Dismiss", "↵", true);
+    }
+    matcha_render::scene::draw_footer_pill(&mut s, actions_rect, "Actions", "Mod+K", false);
+    s
+}
+
+// ------------------------------------------------------ screenshot UI
+use surfaces_core::screenshot::{
+    toolbar_rect, toolbar_segments, CaptureDestination, CaptureMode,
+    CaptureOptions, Region,
+};
+fn rr(r: surfaces_core::geometry::Rect) -> Rect {
+    Rect::new(r.x, r.y, r.w, r.h)
+}
+
+/// Full-surface screenshot UI: dim + region selection + centered
+/// glass toolbar (0.68, footer-pill grammar, symmetric segments).
+pub fn screenshot_ui(
+    opts: &CaptureOptions,
+    region: Option<Region>,
+    surf_w: f32,
+    surf_h: f32,
+    solid: bool,
+    status: Option<&str>,
+) -> Surface {
+    let mut s = Surface {
+        logical_size: (surf_w, surf_h),
+        exclusive_zone: -1,
+        input_regions: vec![Rect::new(0.0, 0.0, surf_w, surf_h)],
+        ..Default::default()
+    };
+    let dim = Color::hex(0x000000, 0.38);
+    match region {
+        Some(r) => {
+            let r = r.clamp_to(surf_w, surf_h);
+            // Four dim rects around the selection (hole stays clear).
+            for q in [
+                Rect::new(0.0, 0.0, surf_w, r.y),
+                Rect::new(0.0, r.y + r.h, surf_w, surf_h - r.y - r.h),
+                Rect::new(0.0, r.y, r.x, r.h),
+                Rect::new(r.x + r.w, r.y, surf_w - r.x - r.w, r.h),
+            ] {
+                if q.w > 0.0 && q.h > 0.0 {
+                    s.quads.push(Quad::new(q, 0.0, dim, QuadKind::Solid));
+                }
+            }
+            s.quads.push(Quad::rim(rr(r.rect()), 2.0, 1.5, primary().with_alpha(0.95)));
+            for handle in r.handles() {
+                s.quads.push(Quad::new(rr(handle), 3.0, primary(), QuadKind::Solid));
+                s.quads.push(Quad::rim(rr(handle), 3.0, 1.0,
+                    Color::hex(0x000000, 0.35)));
+            }
+            // Size pill centered above the selection (below if no room).
+            let label = r.size_label();
+            let pw = label.chars().count() as f32 * 7.2 + 24.0;
+            let px = (r.x + r.w / 2.0 - pw / 2.0).clamp(8.0, (surf_w - pw - 8.0).max(8.0));
+            let py = if r.y >= 44.0 { r.y - 40.0 } else { r.y + r.h + 12.0 };
+            let pill = Rect::new(px, py, pw, 28.0);
+            s.quads.push(Quad::new(pill, 14.0, glass_color(solid), QuadKind::Glass));
+            s.quads.push(Quad::rim(pill, 14.0, 1.0,
+                Color::hex(0xffffff, matcha_theme::PANEL_RIM_ALPHA)));
+            s.texts.push(TextItem::new(pill.x, pill.y + 7.0, pill.w, &label,
+                                       12.0, primary()).weight(600).mono().center());
+        }
+        None => {
+            s.quads.push(Quad::new(Rect::new(0.0, 0.0, surf_w, surf_h),
+                                   0.0, dim, QuadKind::Solid));
+            if opts.mode == CaptureMode::Region {
+                let hint = "Drag to select a region";
+                let pw = hint.chars().count() as f32 * 7.4 + 32.0;
+                let pill = Rect::new((surf_w - pw) / 2.0, 48.0, pw, 32.0);
+                s.quads.push(Quad::new(pill, 16.0, glass_color(solid), QuadKind::Glass));
+                s.quads.push(Quad::rim(pill, 16.0, 1.0,
+                    Color::hex(0xffffff, matcha_theme::PANEL_RIM_ALPHA)));
+                s.texts.push(TextItem::new(pill.x, pill.y + 8.0, pill.w, hint,
+                                           13.0, primary()).weight(500).center());
+            }
+        }
+    }
+    // Toolbar.
+    let bar = toolbar_rect(surf_w, surf_h);
+    if !solid {
+        s.blur_regions.push(rr(bar));
+    }
+    s.quads.push(Quad::new(Rect::new(bar.x, bar.y + 2.0, bar.w, bar.h),
+                           22.0, Color::hex(0x000000, 0.30), QuadKind::Solid));
+    s.quads.push(Quad::new(rr(bar), 22.0, glass_color(solid), QuadKind::Glass));
+    s.quads.push(Quad::rim(rr(bar), 22.0, 1.0,
+        Color::hex(0xffffff, matcha_theme::PANEL_RIM_ALPHA)));
+    for (label, r) in toolbar_segments(bar) {
+        let r = rr(r);
+        let selected = match label {
+            "Full Screen" => opts.mode == CaptureMode::FullScreen,
+            "Region" => opts.mode == CaptureMode::Region,
+            "Window" => opts.mode == CaptureMode::Window,
+            "Copy" => opts.destination == CaptureDestination::Copy,
+            "Save" => opts.destination == CaptureDestination::Save,
+            "Copy + Save" => opts.destination == CaptureDestination::CopyAndSave,
+            "Delay" => opts.delay_secs > 0,
+            _ => false,
+        };
+        if label == "Capture" {
+            s.quads.push(Quad::new(r, 14.0, accent(), QuadKind::Solid));
+            s.texts.push(TextItem::new(r.x, r.y + 13.0, r.w, "Capture",
+                                       13.5, Color::hex(0x1c2018, 1.0))
+                         .weight(700).center());
+            continue;
+        }
+        if selected {
+            s.quads.push(Quad::new(r, 14.0,
+                Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA + 0.05),
+                QuadKind::Selection));
+        }
+        matcha_render::scene::draw_footer_capsule(&mut s, r, selected);
+        let text = if label == "Delay" { opts.delay_label() } else { label.to_string() };
+        s.texts.push(TextItem::new(r.x, r.y + 13.0, r.w, &text, 12.5,
+            if selected { primary() } else { secondary() }).weight(600).center());
+    }
+    if let Some(msg) = status.filter(|m| !m.is_empty()) {
+        let pw = (msg.chars().count() as f32 * 7.0 + 28.0).min(surf_w - 32.0);
+        let pill = Rect::new((surf_w - pw) / 2.0, bar.y - 44.0, pw, 30.0);
+        s.quads.push(Quad::new(pill, 15.0, glass_color(solid), QuadKind::Glass));
+        s.quads.push(Quad::rim(pill, 15.0, 1.0,
+            Color::hex(0xffffff, matcha_theme::PANEL_RIM_ALPHA)));
+        s.texts.push(TextItem::new(pill.x, pill.y + 8.0, pill.w,
+                                   &trunc(msg, 90), 12.0, primary())
+                     .weight(500).center());
+    }
+    s
+}
+
+/// Toolbar segment hit: label of the segment under the point.
+pub fn screenshot_toolbar_hit(
+    surf_w: f32,
+    surf_h: f32,
+    x: f32,
+    y: f32,
+) -> Option<&'static str> {
+    let bar = toolbar_rect(surf_w, surf_h);
+    toolbar_segments(bar).into_iter()
+        .find(|(_, r)| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
+        .map(|(label, _)| label)
 }
 
 #[cfg(test)]
@@ -1810,8 +2213,8 @@ mod page_scene_tests {
             "s1", "Sig", "sig", "Best", false));
         store.calc.record("2 x 2", "4");
         let data = PageData {
-            clipboard: vec![matcha_launcher_extras::pages::ClipEntry {
-                id: "1".into(), text: "hello".into(), pinned: false }],
+            clipboard: vec![matcha_launcher_extras::pages::ClipEntry::text(
+                "1".into(), "hello".into(), false)],
             windows: vec![matcha_launcher_extras::pages::WindowEntry {
                 handle_id: Some("w1".into()), app_id: "term".into(), title: "shell".into(),
                 minimized: false, activated: true, fullscreen: false }],

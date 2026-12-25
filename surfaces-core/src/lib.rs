@@ -16,6 +16,7 @@ pub mod osd;
 pub mod session;
 pub mod overview;
 pub mod probe;
+pub mod screenshot;
 pub mod slider_writer;
 pub mod sound;
 pub mod system_controls;

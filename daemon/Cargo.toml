@@ -4,5 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io"] }
+async-io = "2"
 surfaces-core = { path = "../surfaces-core" }
 matcha-settings-ui = { path = "../settings-ui" }

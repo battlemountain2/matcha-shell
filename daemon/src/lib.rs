@@ -1,6 +1,7 @@
 mod calc;
+pub mod notifications_dbus;
 mod state;
-pub use state::{State, COMMANDS, PANELS};
+pub use state::{NotifSignal, State, COMMANDS, PANELS};
 use std::{env, fs, io::{self, Read, Write, ErrorKind}, os::unix::{fs::{DirBuilderExt, PermissionsExt, FileTypeExt}, net::{UnixListener, UnixStream}}, path::{Path, PathBuf}, sync::{Arc, Condvar, Mutex}, thread, time::Duration};
 
 pub fn resolve(explicit: Option<PathBuf>, socket: Option<PathBuf>, runtime: Option<PathBuf>, uid: u32) -> PathBuf {
@@ -233,10 +234,42 @@ impl Shared {
     fn from_env() -> Self {
         Self { state: Mutex::new(State::from_env()), changed: Condvar::new() }
     }
+    fn mutate<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        let (out, changed) = {
+            let mut state = self.state.lock().expect("daemon state lock");
+            let before = state.revision();
+            let out = f(&mut state);
+            (out, state.revision() != before)
+        };
+        if changed {
+            self.changed.notify_all();
+        }
+        out
+    }
+    pub fn ingest_freedesktop(
+        &self,
+        post: surfaces_core::notifications::FreedesktopPost,
+    ) -> (u64, surfaces_core::notifications::Presentation) {
+        self.mutate(|s| s.ingest_freedesktop(post))
+    }
+    pub fn close_notification(
+        &self,
+        id: u64,
+        reason: surfaces_core::notifications::CloseReason,
+    ) -> bool {
+        self.mutate(|s| s.close_notification(id, reason))
+    }
+    pub fn expire_notifications(&self) -> bool {
+        self.mutate(|s| s.expire_notifications())
+    }
+    pub fn drain_notif_signals(&self) -> Vec<NotifSignal> {
+        self.mutate(|s| s.drain_notif_signals())
+    }
 }
 
 pub fn serve(listener: UnixListener) -> io::Result<()> {
     let state = Arc::new(Shared::from_env());
+    notifications_dbus::spawn(state.clone());
     for stream in listener.incoming() {
         // Transient accept/spawn errors (EMFILE, ECONNABORTED, ...) must not kill the daemon.
         let stream = match stream {
@@ -339,7 +372,7 @@ mod tests {
     fn registry() {
         let mut state = State::default();
         let mut verbs = vec![];
-        for line in ["ping", "status", "help", "commands list", "launcher toggle", "clipboard list", "control-center hide", "notifications clear", "wallpaper next", "dock show", "lock", "files open", "calculator query 1", "translate en-es hello", "panel-toggle launcher", "panel-show clipboard", "panel-hide wallpaper", "dock-toggle", "dock-show", "dock-hide", "wallpaper-next", "settings open", "app-grid toggle", "overview show", "session toggle", "osd show volume 50", "subscribe"] {
+        for line in ["ping", "status", "help", "commands list", "launcher toggle", "clipboard list", "control-center hide", "notifications clear", "wallpaper next", "dock show", "lock", "files open", "calculator query 1", "translate en-es hello", "panel-toggle launcher", "panel-show clipboard", "panel-hide wallpaper", "dock-toggle", "dock-show", "dock-hide", "wallpaper-next", "settings open", "app-grid toggle", "overview show", "session toggle", "screenshot show", "osd show volume 50", "subscribe"] {
             assert_eq!(send(&mut state, line)[2], "ok", "{line}");
             verbs.push(line.split_whitespace().next().unwrap())
         }

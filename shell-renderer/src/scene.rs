@@ -35,9 +35,9 @@ pub const BAR_PILL_H: f32 = 24.0;
 pub const BAR_PILL_RADIUS: f32 = 12.0; // capsule (h/2), macOS Tahoe hover pill
 pub const BAR_HOVER_ALPHA: f32 = 0.10;
 pub const BAR_OPEN_ALPHA: f32 = 0.16;
-/// Calm consistent rest opacity for harmonized third-party tray artwork
-/// (hover/open/attention use 1.0).
-pub const BAR_TRAY_OPACITY: f32 = 0.86;
+/// Third-party tray artwork renders at full opacity: the app's real
+/// icon, never desaturated/recolored to match owned glyphs.
+pub const BAR_TRAY_OPACITY: f32 = 1.0; // real app icons, untouched
 pub const BAR_PASSIVE_OPACITY: f32 = 0.50;
 pub const BAR_ATTENTION_DOT: f32 = 4.0;
 pub const BAR_ATTENTION_Y: f32 = 26.0;
@@ -160,6 +160,9 @@ impl BarIcon {
 pub struct BarTrayItem {
     pub key: String,
     pub icon: BarIcon,
+    /// Real SNI OverlayIcon (name/pixmap from the app), drawn as a
+    /// 9px badge at the icon's bottom-right. Never an owned redraw.
+    pub overlay: Option<BarIcon>,
     pub attention: bool,
     pub passive: bool,
 }
@@ -541,6 +544,14 @@ pub fn menu_bar_layout(
             icon = icon.opacity(BAR_TRAY_OPACITY);
         }
         s.icons.push(icon);
+        if let Some(overlay) = &item.overlay {
+            let badge = 9.0;
+            s.icons.push(overlay.to_icon_item(
+                Rect::new(tray_x + BAR_TRAY_ICON_SIZE - badge + 1.0,
+                          tray_y + BAR_TRAY_ICON_SIZE - badge + 1.0,
+                          badge, badge),
+                primary(), 1.4).z(1));
+        }
         if item.attention && !is_open {
             // Hide the attention dot while this item's menu is open so the
             // 4px dot (y=26..30) never straddles the open pill bottom (y=28);
@@ -1824,6 +1835,7 @@ mod tests {
                     symbolic: i % 2 == 1,
                 }
             },
+            overlay: None,
             attention: i == 1,
             passive: i == 2,
         }).collect()

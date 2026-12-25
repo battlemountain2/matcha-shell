@@ -198,8 +198,9 @@ fn paint_surface_pass(
     }
     // 2. Icons, smallest first so the magnified dock icon wins overlaps.
     let mut order: Vec<usize> = (0..surface.icons.len()).collect();
-    order.sort_by(|&a, &b| surface.icons[a].rect.w
-        .partial_cmp(&surface.icons[b].rect.w).unwrap_or(std::cmp::Ordering::Equal));
+    order.sort_by(|&a, &b| surface.icons[a].z.cmp(&surface.icons[b].z)
+        .then_with(|| surface.icons[a].rect.w
+            .partial_cmp(&surface.icons[b].rect.w).unwrap_or(std::cmp::Ordering::Equal)));
     for idx in order {
         let item = &surface.icons[idx];
         let key = IconKey::new(item.path.clone(), item.raster_px(scale));
