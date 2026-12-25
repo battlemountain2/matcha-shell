@@ -9,6 +9,7 @@
 //! "today" and own persistence, icons, and launching. Glass is 0.62 (Raycast calibration)
 //! ([`GLASS_OPACITY`]); type is Geist / Maple Mono by token, not by crate.
 
+pub mod ai;
 pub mod grid;
 pub mod pages;
 pub mod modk;

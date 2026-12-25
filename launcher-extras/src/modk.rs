@@ -146,6 +146,8 @@ pub fn actions_for(page: Page, ctx: &ActionContext) -> Vec<Action> {
                 ("page:extensions", "Extensions"),
                 ("page:tools", "Tools"),
                 ("page:functions", "Functions"),
+                ("page:internet-search", "Internet Search"),
+                ("page:default-apps", "Default Apps"),
                 ("settings", "Open Settings"),
             ];
             let mut first_sep = true;

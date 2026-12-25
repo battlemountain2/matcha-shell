@@ -2661,8 +2661,14 @@ impl App {
     }
 
     fn refresh_clipboard(&mut self) {
+        // wl-paste sync: current system clipboard joins history (deduped
+        // by daemon), so copies from any app appear here.
+        if let Some(text) = read_clipboard_paste(8192) {
+            let t = text.trim_end_matches('\n');
+            if !t.is_empty() { let _ = self.daemon(&["clipboard", "add", t]); }
+        }
         self.clipboard.clear();
-        if let Some(fields) = self.daemon(&["clipboard", "list", "0", "50"]) {
+        if let Some(fields) = self.daemon(&["clipboard", "list", "0", "200"]) {
             for f in fields {
                 let mut parts = f.splitn(3, ' ');
                 let id = parts.next().unwrap_or("").to_string();
@@ -3744,6 +3750,31 @@ impl App {
         }
         res
     }
+    fn default_apps(&self) -> Vec<(String,String,String,String)> {
+        use std::sync::OnceLock;
+        static CACHE: OnceLock<Vec<(String,String,String,String)>> = OnceLock::new();
+        // App names resolved against scanned apps at first use; desktop ids
+        // from xdg-mime are system truth, never guessed.
+        let raw = CACHE.get_or_init(|| {
+            let cats = [("Browser","x-scheme-handler/https","Web"),("Mail","x-scheme-handler/mailto","Web"),
+                ("Files","inode/directory","Documents"),("Text Editor","text/plain","Documents"),
+                ("PDF","application/pdf","Documents"),("Music","audio/mpeg","Media"),
+                ("Video","video/mp4","Media"),("Photos","image/png","Media"),("Archive","application/zip","Documents"),("Spreadsheet","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","Documents"),
+                ("Slides","application/vnd.openxmlformats-officedocument.presentationml.presentation","Documents"),
+                ("Calendar","text/calendar","Documents"),("Maps","x-scheme-handler/geo","Web"),
+                ("Torrent","x-scheme-handler/magnet","Web"),("Code","text/x-rust","Documents")];
+            cats.iter().filter_map(|(cat,mime,group)| {
+                let out = Command::new("xdg-mime").args(["query","default",mime]).output().ok()?;
+                let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if id.is_empty() { None } else { Some((cat.to_string(), id.clone(), id, group.to_string())) }
+            }).collect()
+        });
+        raw.iter().map(|(cat,id,desktop,group)| {
+            let name = self.apps.iter().find(|a| a.id == *desktop || format!("{}.desktop", a.id) == *desktop)
+                .map(|a| a.name.clone()).unwrap_or_else(|| id.clone());
+            (cat.clone(), name, desktop.clone(), group.clone())
+        }).collect()
+    }
     fn page_data(&self) -> PageData {
         let td = today_days();
         PageData {
@@ -3767,6 +3798,7 @@ impl App {
                     days_from_today: (e.start_days - td) as i32,
                 })
                 .collect(),
+            default_apps: if self.page == PageId::DefaultApps { self.default_apps() } else { Vec::new() },
             calendar_sources: vec![
                 ("Private ICS URL".into(), self.cal_private_state.label(now_unix())),
                 ("Local ICS".into(), if self.cal_files > 0 {
@@ -4268,7 +4300,7 @@ impl App {
                 b' ' => vec!['+'],
                 _ => format!("%{b:02X}").chars().collect(),
             }).collect();
-            let url = format!("https://duckduckgo.com/?q={encoded}");
+            let url = format!("https://www.google.com/search?q={encoded}");
             let _ = Command::new("xdg-open").arg(url).spawn();
             self.hide_panel(qh);
         } else if let Some(q) = id.strip_prefix("fallback:translate:") {
@@ -4290,6 +4322,18 @@ impl App {
                 CaptureKind::CreateQuicklinkTemplate(q.to_string()),
             ));
             self.mark_panel_dirty();
+        } else if id.starts_with("web:") {
+            if let Some(url) = &row.copy_text {
+                if self.state.query.trim().is_empty() {
+                    self.set_status("Type a search first");
+                } else {
+                    let _ = Command::new("xdg-open").arg(url).spawn();
+                    self.hide_panel(qh);
+                }
+            }
+        } else if let Some(desktop) = id.strip_prefix("default:") {
+            let _ = Command::new("gtk-launch").arg(desktop.trim_end_matches(".desktop")).spawn();
+            self.hide_panel(qh);
         } else if id.starts_with("window-ro:") {
             self.set_status("Window controls unavailable on ext-toplevel");
         }
@@ -4667,7 +4711,13 @@ impl App {
             }
             "copy-link" => {
                 if let Some(r) = &row {
-                    if let Some(qid) = r.id.strip_prefix("quicklink:") {
+                    if r.id.starts_with("web:") {
+                        if let Some(url) = &r.copy_text {
+                            if self.copy_text(url).delivered_to_clipboard() {
+                                self.hide_panel(qh);
+                            }
+                        }
+                    } else if let Some(qid) = r.id.strip_prefix("quicklink:") {
                         if let Some(q) = self.store.quicklink(qid).cloned() {
                             // Keep `{query}` template verbatim instead of empty replacement.
                             if self.copy_text(&q.template).delivered_to_clipboard() {
@@ -6742,6 +6792,9 @@ fn proof(dir: &std::path::Path) {
                 when_label: "Sun Dec 27 9:40 AM".into(), source: "ICS · travel".into(),
                 location: "ABQ".into(), days_from_today: 3 },
         ],
+        default_apps: vec![("Browser".into(),"Ardia".into(),"ardia.desktop".into(),"Web".into()),
+            ("Files".into(),"Hermes".into(),"hermes.desktop".into(),"Documents".into()),
+            ("PDF".into(),"PdfCraft".into(),"pdfcraft.desktop".into(),"Documents".into())],
         calendar_sources: vec![
             ("Private ICS URL".into(), "Not configured".into()),
             ("Local ICS".into(), "2 file(s) in ~/.config/matcha/calendar".into()),
@@ -8216,6 +8269,7 @@ mod interaction_regression_tests {
                 location: "Remote".into(),
                 days_from_today: 0,
             }],
+            default_apps: Vec::new(),
             calendar_sources: vec![
                 ("Private ICS URL".into(), "Connected (redacted) \u{b7} Updated 2m ago".into()),
                 ("Local ICS".into(), "No .ics files".into()),

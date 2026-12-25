@@ -107,6 +107,11 @@ fn module(s: &mut Surface, r: Rect, radius: f32) {
     s.quads.push(Quad::new(r, radius, Color::hex(0xffffff, matcha_theme::PANEL_CARD_ALPHA), QuadKind::Solid));
     s.quads.push(Quad::rim(r, radius, 1.0, Color::hex(0xffffff, matcha_theme::PANEL_CARD_BORDER_ALPHA)));
 }
+fn module_plain(s: &mut Surface, r: Rect, radius: f32) {
+    // Clipboard no-background grammar: content directly on panel glass,
+    // hollow rim only, zero interior fill stacking.
+    s.quads.push(Quad::rim(r, radius, 1.0, Color::hex(0xffffff, matcha_theme::PANEL_CARD_BORDER_ALPHA)));
+}
 fn glyph_circle_state(s: &mut Surface, cx: f32, cy: f32, d: f32, icon: &str, on: bool, enabled: bool) {
     let r = Rect::new(cx - d / 2.0, cy - d / 2.0, d, d);
     if on {
@@ -414,12 +419,10 @@ pub fn notifications_with_prompt(
     for (i, (_, app, title)) in items.iter().enumerate() {
         if y + 76.0 > h - 48.0 { break; }
         let card = Rect::new(16.0, y, w - 32.0, 76.0);
-        let fill = if i == selected {
-            Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA)
-        } else {
-            Color::hex(0xffffff, matcha_theme::PANEL_CARD_ALPHA)
-        };
-        s.quads.push(Quad::new(card, 18.0, fill, QuadKind::Solid));
+        if i == selected {
+            s.quads.push(Quad::new(card, 18.0, Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA), QuadKind::Selection));
+        }
+        s.quads.push(Quad::rim(card, 18.0, 1.0, Color::hex(0xffffff, matcha_theme::PANEL_CARD_BORDER_ALPHA)));
         s.icons.push(IconItem::new(Rect::new(card.x + 14.0, card.y + 14.0, 28.0, 28.0),
                                    owned_icon("settings-notifications.svg")).headroom(1.4));
         s.texts.push(TextItem::new(card.x + 54.0, card.y + 12.0, card.w - 70.0,
@@ -547,7 +550,6 @@ pub fn settings_with_state(
     let cx = SETTINGS_CX;
     let cw = SETTINGS_CW;
     let page_title = registry::page(win.page).map(|p| p.title).unwrap_or("Settings");
-    s.quads.push(Quad::new(Rect::new(cx - 12.0, 20.0, cw + 24.0, 118.0), 18.0, Color::hex(0xffffff, 0.045), QuadKind::Solid));
     s.icons.push(IconItem::new(Rect::new(cx + cw / 2.0 - 24.0, 32.0, 48.0, 48.0), owned_icon(match win.page { "appearance" => "settings-appearance.svg", "wallpaper" => "settings-displays.svg", "launcher" => "launcher.svg", _ => "settings.svg" })).headroom(2.0));
     s.texts.push(TextItem::new(cx, 86.0, cw, page_title, 22.0, primary()).weight(600).center());
     s.texts.push(TextItem::new(cx, 112.0, cw, "Matcha Shell settings, searchable and grouped", 12.5, secondary()).center());
@@ -807,12 +809,10 @@ pub fn overview(windows: &[WindowInfo], workspace: u32, source: &str,
         let x = 24.0 + col * (card_w + 16.0);
         let y = 112.0 + row * 128.0;
         let card = Rect::new(x, y, card_w, 112.0);
-        let fill = if i == selected {
-            Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA)
-        } else {
-            Color::hex(0xffffff, matcha_theme::PANEL_CARD_ALPHA)
-        };
-        s.quads.push(Quad::new(card, 16.0, fill, QuadKind::Solid));
+        if i == selected {
+            s.quads.push(Quad::new(card, 16.0, Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA), QuadKind::Selection));
+        }
+        s.quads.push(Quad::rim(card, 16.0, 1.0, Color::hex(0xffffff, matcha_theme::PANEL_CARD_BORDER_ALPHA)));
         s.texts.push(TextItem::new(x + 16.0, y + 14.0, card_w - 32.0,
                                    &trunc(&win.app_id, 30), 12.0, secondary()).weight(500));
         s.texts.push(TextItem::new(x + 16.0, y + 38.0, card_w - 32.0,
@@ -1383,7 +1383,7 @@ pub fn launcher_page_with_prompt(
     s.quads.push(Quad::new(Rect::new(0.0, fy, PAGE_W, 1.0), 0.0,
                            edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
     s.quads.push(Quad::new(menu_btn, 8.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
-    s.icons.push(IconItem::new(Rect::new(menu_btn.x + 6.0, menu_btn.y + 6.0, 14.0, 14.0),
+    s.icons.push(IconItem::new(Rect::new(menu_btn.x + 7.0, menu_btn.y + 7.0, 14.0, 14.0),
                                owned_icon("cc-overview.svg")).tinted(primary().with_alpha(0.90)).headroom(2.0));
     let can_act = rows.get(selected)
         .map(|r| page != PageId::Windows || r.controllable)
@@ -1393,22 +1393,14 @@ pub fn launcher_page_with_prompt(
         let max_w = right_edge - menu_btn.right() - 20.0;
         let tw = (msg.chars().count() as f32 * 6.8 + 20.0).clamp(100.0, max_w.max(100.0));
         let pill = Rect::new(menu_btn.right() + 10.0, menu_btn.y, tw, matcha_render::scene::FOOTER_PILL_H);
-        s.quads.push(Quad::new(pill, 7.0, Color::hex(0xffffff, 0.07), QuadKind::Solid));
-        s.texts.push(TextItem::new(pill.x + 10.0, pill.y + 5.5, pill.w - 20.0,
+        s.quads.push(Quad::new(pill, matcha_render::scene::FOOTER_PILL_RADIUS, Color::hex(0xffffff, 0.07), QuadKind::Solid));
+        s.texts.push(TextItem::new(pill.x + 10.0, pill.y + 7.0, pill.w - 20.0,
                                    msg, 11.5, primary().with_alpha(0.92)).weight(500));
     }
     if can_act {
-        s.quads.push(Quad::new(primary_rect, 7.0, Color::hex(0xffffff, 0.09), QuadKind::Solid));
-        s.texts.push(TextItem::new(primary_rect.x + 10.0, primary_rect.y + 5.5, primary_rect.w - 32.0,
-                                   sp.primary_action, 12.0, primary()).weight(500).right());
-        s.quads.push(Quad::new(Rect::new(primary_rect.right() - 21.0, primary_rect.y + 4.0, 17.0, 18.0), 4.0,
-                               Color::hex(0xffffff, 0.08), QuadKind::Solid));
-        s.texts.push(TextItem::new(primary_rect.right() - 21.0, primary_rect.y + 5.5, 17.0,
-                                   "↵", 11.5, secondary()).center());
+        matcha_render::scene::draw_footer_pill(&mut s, primary_rect, sp.primary_action, "↵", true);
     }
-    s.quads.push(Quad::new(actions_rect, 7.0, Color::hex(0xffffff, 0.06), QuadKind::Solid));
-    s.texts.push(TextItem::new(actions_rect.x + 6.0, actions_rect.y + 5.5, actions_rect.w - 12.0,
-                               "Actions Mod+K", 11.5, secondary().with_alpha(0.92)).weight(500).center());
+    matcha_render::scene::draw_footer_pill(&mut s, actions_rect, "Actions", "Mod+K", false);
     s
 }
 
@@ -1519,7 +1511,7 @@ pub fn calendar_page_with_empty(
                            edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
     // Month module.
     let module_rect = Rect::new(24.0, PAGE_LIST_TOP, 400.0, 336.0);
-    module(&mut s, module_rect, 18.0);
+    module_plain(&mut s, module_rect, 18.0);
     s.texts.push(TextItem::new(44.0, PAGE_LIST_TOP + 16.0, 300.0, month_label, 16.0, primary()).weight(600));
     s.texts.push(TextItem::new(44.0, PAGE_LIST_TOP + 42.0, 360.0, source_label, 12.0, secondary()));
     let grid_x = 44.0;
@@ -1582,29 +1574,21 @@ pub fn calendar_page_with_empty(
     s.quads.push(Quad::new(Rect::new(0.0, fy, PAGE_W, 1.0), 0.0,
                            edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
     s.quads.push(Quad::new(menu_btn, 8.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
-    s.icons.push(IconItem::new(Rect::new(menu_btn.x + 6.0, menu_btn.y + 6.0, 14.0, 14.0),
+    s.icons.push(IconItem::new(Rect::new(menu_btn.x + 7.0, menu_btn.y + 7.0, 14.0, 14.0),
                                owned_icon("cc-overview.svg")).tinted(primary().with_alpha(0.90)).headroom(2.0));
     if let Some(msg) = status.filter(|m| !m.is_empty()) {
         let right_edge = if rows.get(selected).is_some() { primary_rect.x } else { actions_rect.x };
         let max_w = right_edge - menu_btn.right() - 20.0;
         let tw = (msg.chars().count() as f32 * 6.8 + 20.0).clamp(100.0, max_w.max(100.0));
         let pill = Rect::new(menu_btn.right() + 10.0, menu_btn.y, tw, matcha_render::scene::FOOTER_PILL_H);
-        s.quads.push(Quad::new(pill, 7.0, Color::hex(0xffffff, 0.07), QuadKind::Solid));
-        s.texts.push(TextItem::new(pill.x + 10.0, pill.y + 5.5, pill.w - 20.0,
+        s.quads.push(Quad::new(pill, matcha_render::scene::FOOTER_PILL_RADIUS, Color::hex(0xffffff, 0.07), QuadKind::Solid));
+        s.texts.push(TextItem::new(pill.x + 10.0, pill.y + 7.0, pill.w - 20.0,
                                    &trunc(msg, 64), 11.5, primary().with_alpha(0.92)).weight(500));
     }
     if rows.get(selected).is_some() {
-        s.quads.push(Quad::new(primary_rect, 7.0, Color::hex(0xffffff, 0.09), QuadKind::Solid));
-        s.texts.push(TextItem::new(primary_rect.x + 10.0, primary_rect.y + 5.5, primary_rect.w - 32.0,
-                                   sp.primary_action, 12.0, primary()).weight(500).right());
-        s.quads.push(Quad::new(Rect::new(primary_rect.right() - 21.0, primary_rect.y + 4.0, 17.0, 18.0), 4.0,
-                               Color::hex(0xffffff, 0.08), QuadKind::Solid));
-        s.texts.push(TextItem::new(primary_rect.right() - 21.0, primary_rect.y + 5.5, 17.0,
-                                   "\u{21b5}", 11.5, secondary()).center());
+        matcha_render::scene::draw_footer_pill(&mut s, primary_rect, sp.primary_action, "↵", true);
     }
-    s.quads.push(Quad::new(actions_rect, 7.0, Color::hex(0xffffff, 0.06), QuadKind::Solid));
-    s.texts.push(TextItem::new(actions_rect.x + 6.0, actions_rect.y + 5.5, actions_rect.w - 12.0,
-                               "Actions Mod+K", 11.5, secondary().with_alpha(0.92)).weight(500).center());
+    matcha_render::scene::draw_footer_pill(&mut s, actions_rect, "Actions", "Mod+K", false);
     s
 }
 
@@ -1703,6 +1687,7 @@ mod page_scene_tests {
             calendar: vec![matcha_launcher_extras::pages::CalendarEntry {
                 id: "e1".into(), title: "Dentist".into(), when_label: "Today 2:00 PM".into(),
                 source: "Local ICS".into(), location: String::new(), days_from_today: 0 }],
+            default_apps: vec![("Browser".into(), "Ardia".into(), "ardia.desktop".into(), "Web".into())],
             ..Default::default()
         };
         let today = matcha_launcher_extras::rows::Today { year: 2026, month: 12, day: 24 };

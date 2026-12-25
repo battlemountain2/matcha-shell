@@ -1089,29 +1089,81 @@ pub struct RootLayout {
 }
 
 /// Shared slim Raycast footer geometry on launcher root and sub-pages.
+/// One engineered pill component: identical height, radius, outer padding,
+/// label-to-chip gap, chip height/radius/padding and text baseline for the
+/// primary action and Actions. Only label/chip content widths differ.
 pub const FOOTER_BAR_H: f32 = 40.0;
-pub const FOOTER_PILL_H: f32 = 26.0;
-pub const FOOTER_MENU_SIZE: f32 = 26.0;
-pub const FOOTER_ACTIONS_W: f32 = 108.0;
+pub const FOOTER_PILL_H: f32 = 28.0;
+pub const FOOTER_MENU_SIZE: f32 = 28.0;
 pub const FOOTER_PAD_X: f32 = 16.0;
+pub const FOOTER_PILL_PAD_X: f32 = 12.0;
+pub const FOOTER_PILL_GAP: f32 = 8.0;
+pub const FOOTER_PILL_RADIUS: f32 = 8.0;
+pub const FOOTER_CHIP_H: f32 = 20.0;
+pub const FOOTER_CHIP_PAD_X: f32 = 7.0;
+pub const FOOTER_CHIP_RADIUS: f32 = 6.0;
 pub const FOOTER_Y: f32 = LAUNCHER_H - FOOTER_BAR_H;
+
+fn footer_text_w(text: &str, size: f32) -> f32 {
+    // Deterministic Geist-width estimate shared by geometry and hit rects.
+    // Narrow/wide classes avoid the old chars*constant drift between pills.
+    text.chars().map(|c| match c {
+        ' ' => 0.30, 'i' | 'l' | 'j' | '|' => 0.28, 'm' | 'w' | 'M' | 'W' => 0.86,
+        '↵' => 0.92, '+' => 0.58, 'A'..='Z' => 0.68, '0'..='9' => 0.56,
+        _ => 0.54,
+    }).sum::<f32>() * size
+}
+pub fn footer_chip_w(chip: &str) -> f32 {
+    (footer_text_w(chip, 11.0) + FOOTER_CHIP_PAD_X * 2.0).ceil()
+}
+pub fn footer_pill_w(label: &str, chip: &str) -> f32 {
+    (FOOTER_PILL_PAD_X + footer_text_w(label, 12.0) + FOOTER_PILL_GAP
+        + footer_chip_w(chip) + FOOTER_PILL_PAD_X).ceil()
+}
+pub const FOOTER_ACTIONS_W: f32 = 126.0;
 pub const FOOTER_MENU_RECT: Rect = Rect { x: FOOTER_PAD_X, y: FOOTER_Y + (FOOTER_BAR_H - FOOTER_MENU_SIZE) * 0.5, w: FOOTER_MENU_SIZE, h: FOOTER_MENU_SIZE };
 pub const FOOTER_ACTIONS_RECT: Rect = Rect { x: LAUNCHER_W - FOOTER_PAD_X - FOOTER_ACTIONS_W, y: FOOTER_Y + (FOOTER_BAR_H - FOOTER_PILL_H) * 0.5, w: FOOTER_ACTIONS_W, h: FOOTER_PILL_H };
-pub const FOOTER_PRIMARY_RECT: Rect = Rect { x: LAUNCHER_W - FOOTER_PAD_X - FOOTER_ACTIONS_W - 8.0 - 92.0, y: FOOTER_Y + (FOOTER_BAR_H - FOOTER_PILL_H) * 0.5, w: 92.0, h: FOOTER_PILL_H };
+pub const FOOTER_PRIMARY_RECT: Rect = Rect { x: LAUNCHER_W - FOOTER_PAD_X - FOOTER_ACTIONS_W - FOOTER_PILL_GAP - 92.0, y: FOOTER_Y + (FOOTER_BAR_H - FOOTER_PILL_H) * 0.5, w: 92.0, h: FOOTER_PILL_H };
+
+/// Internal label/chip rects for a footer pill. Label is left-aligned at the
+/// shared padding; chip is right-aligned at the same padding, vertically
+/// centered. This is the symmetry contract every footer surface uses.
+pub fn footer_pill_parts(rect: Rect, chip: &str) -> (Rect, Rect) {
+    let chip_w = footer_chip_w(chip);
+    let chip_rect = Rect::new(rect.right() - FOOTER_PILL_PAD_X - chip_w,
+        rect.y + (rect.h - FOOTER_CHIP_H) * 0.5, chip_w, FOOTER_CHIP_H);
+    let label_rect = Rect::new(rect.x + FOOTER_PILL_PAD_X, rect.y,
+        chip_rect.x - FOOTER_PILL_GAP - (rect.x + FOOTER_PILL_PAD_X), rect.h);
+    (label_rect, chip_rect)
+}
+
+/// Draw one footer pill. `emphasis` only changes wash strength; geometry,
+/// typography and baseline are identical. Glass/transparency untouched.
+pub fn draw_footer_pill(s: &mut Surface, rect: Rect, label: &str, chip: &str, emphasis: bool) {
+    let (label_rect, chip_rect) = footer_pill_parts(rect, chip);
+    s.quads.push(Quad::new(rect, FOOTER_PILL_RADIUS,
+        Color::hex(0xffffff, if emphasis { 0.10 } else { 0.07 }), QuadKind::Solid));
+    s.quads.push(Quad::rim(rect, FOOTER_PILL_RADIUS, 1.0,
+        Color::hex(0xffffff, 0.055)));
+    // Same baseline for label and chip text (12px label, 11px chip).
+    s.texts.push(TextItem::new(label_rect.x, rect.y + 7.0, label_rect.w,
+        label, 12.0, if emphasis { primary() } else { secondary().with_alpha(0.95) }).weight(500));
+    s.quads.push(Quad::new(chip_rect, FOOTER_CHIP_RADIUS,
+        Color::hex(0xffffff, 0.09), QuadKind::Solid));
+    s.texts.push(TextItem::new(chip_rect.x, rect.y + 7.5, chip_rect.w,
+        chip, 11.0, secondary()).weight(500).center());
+}
 
 /// Compute `(menu_btn, primary_pill, actions_pill)` for a panel of height
-/// `panel_h` with a snugly sized primary action pill matching `label`.
+/// `panel_h`. Widths derive from the same pill formula for both actions.
 pub fn footer_rects(panel_h: f32, primary_label: &str) -> (Rect, Rect, Rect) {
     let fy = panel_h - FOOTER_BAR_H;
     let py = fy + (FOOTER_BAR_H - FOOTER_PILL_H) * 0.5;
     let menu_btn = Rect::new(FOOTER_PAD_X, fy + (FOOTER_BAR_H - FOOTER_MENU_SIZE) * 0.5, FOOTER_MENU_SIZE, FOOTER_MENU_SIZE);
-    let actions = Rect::new(LAUNCHER_W - FOOTER_PAD_X - FOOTER_ACTIONS_W, py, FOOTER_ACTIONS_W, FOOTER_PILL_H);
-    let pw = if primary_label.is_empty() {
-        0.0
-    } else {
-        (primary_label.chars().count() as f32 * 6.8 + 38.0).clamp(74.0, 152.0)
-    };
-    let primary = Rect::new(actions.x - 8.0 - pw, py, pw, FOOTER_PILL_H);
+    let aw = footer_pill_w("Actions", "Mod+K");
+    let actions = Rect::new(LAUNCHER_W - FOOTER_PAD_X - aw, py, aw, FOOTER_PILL_H);
+    let pw = if primary_label.is_empty() { 0.0 } else { footer_pill_w(primary_label, "↵") };
+    let primary = Rect::new(actions.x - FOOTER_PILL_GAP - pw, py, pw, FOOTER_PILL_H);
     (menu_btn, primary, actions)
 }
 
@@ -1311,8 +1363,7 @@ pub fn launcher_live_with_prompt(
             let mut next_x = |s: &mut Surface| {
                 let x = group_x + slot as f32 * (cw + gap);
                 slot += 1;
-                s.quads.push(Quad::new(Rect::new(x, y, cw, ch), 16.0,
-                                       Color::hex(0xffffff, matcha_theme::PANEL_CARD_ALPHA), QuadKind::Solid));
+                // Clipboard grammar: no background slab, rim only on glass.
                 s.quads.push(Quad::rim(Rect::new(x, y, cw, ch), 16.0, 1.0,
                                        Color::hex(0xffffff, matcha_theme::PANEL_CARD_BORDER_ALPHA)));
                 x
@@ -1457,9 +1508,8 @@ pub fn launcher_live_with_prompt(
     if let Some(row) = rows.first().filter(|_| selected == lay.fav_shown) {
         if row.action == "matcha-extra-row" {
             let card = Rect::new(556.0, lay.sugg_start_y, 300.0, 128.0);
-            s.quads.push(Quad::new(card, 16.0,
-                                   Color::hex(0xffffff, matcha_theme::PANEL_CARD_ALPHA),
-                                   QuadKind::Solid));
+            s.quads.push(Quad::rim(card, 16.0, 1.0,
+                                   Color::hex(0xffffff, matcha_theme::PANEL_CARD_BORDER_ALPHA)));
             let half = card.w / 2.0;
             s.quads.push(Quad::new(Rect::new(card.x + half, card.y + 16.0, 1.0, card.h - 32.0), 0.0,
                                    edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
@@ -1490,8 +1540,8 @@ pub fn launcher_live_with_prompt(
     let fy = panel_h - FOOTER_BAR_H;
     let (menu_rect, primary_rect, actions_rect) = footer_rects(panel_h, footer_action);
     s.quads.push(Quad::new(Rect::new(0.0, fy, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
-    s.quads.push(Quad::new(menu_rect, 8.0, Color::hex(0xffffff, 0.08), QuadKind::Solid));
-    s.icons.push(IconItem::new(Rect::new(menu_rect.x + 6.0, menu_rect.y + 6.0, 14.0, 14.0),
+    s.quads.push(Quad::new(menu_rect, FOOTER_PILL_RADIUS, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+    s.icons.push(IconItem::new(Rect::new(menu_rect.x + 7.0, menu_rect.y + 7.0, 14.0, 14.0),
                                owned_icon("cc-overview.svg")).tinted(primary().with_alpha(0.90)).headroom(2.0));
     s.input_regions.push(menu_rect);
     if let Some(msg) = status.filter(|m| !m.is_empty()) {
@@ -1499,28 +1549,15 @@ pub fn launcher_live_with_prompt(
         let max_w = right_edge - menu_rect.right() - 20.0;
         let tw = (msg.chars().count() as f32 * 6.8 + 20.0).clamp(100.0, max_w.max(100.0));
         let pill = Rect::new(menu_rect.right() + 10.0, menu_rect.y, tw, FOOTER_PILL_H);
-        s.quads.push(Quad::new(pill, 7.0, Color::hex(0xffffff, 0.07), QuadKind::Solid));
-        s.texts.push(TextItem::new(pill.x + 10.0, pill.y + 5.5, pill.w - 20.0,
+        s.quads.push(Quad::new(pill, FOOTER_PILL_RADIUS, Color::hex(0xffffff, 0.07), QuadKind::Solid));
+        s.texts.push(TextItem::new(pill.x + 10.0, pill.y + 7.0, pill.w - 20.0,
                                    msg, 11.5, primary().with_alpha(0.92)).weight(500));
     }
     if !footer_action.is_empty() {
-        s.quads.push(Quad::new(primary_rect, 7.0, Color::hex(0xffffff, 0.09), QuadKind::Solid));
-        s.texts.push(TextItem::new(primary_rect.x + 10.0, primary_rect.y + 5.5, primary_rect.w - 32.0,
-                                   footer_action, 12.0, primary()).weight(500).right());
-        s.quads.push(Quad::new(Rect::new(primary_rect.right() - 21.0, primary_rect.y + 4.0, 17.0, 18.0), 4.0,
-                               Color::hex(0xffffff, 0.08), QuadKind::Solid));
-        s.texts.push(TextItem::new(primary_rect.right() - 21.0, primary_rect.y + 5.5, 17.0,
-                                   "↵", 11.5, secondary()).center());
+        draw_footer_pill(&mut s, primary_rect, footer_action, "↵", true);
     }
-    if let Some(label) = modk_label {
-        s.quads.push(Quad::new(actions_rect, 7.0, Color::hex(0xffffff, 0.06), QuadKind::Solid));
-        let label = if label.contains("Actions") {
-            label.replace("  ", " ").to_string()
-        } else {
-            format!("Actions {label}")
-        };
-        s.texts.push(TextItem::new(actions_rect.x + 6.0, actions_rect.y + 5.5, actions_rect.w - 12.0,
-                                   &label, 11.5, secondary().with_alpha(0.92)).weight(500).center());
+    if modk_label.is_some() {
+        draw_footer_pill(&mut s, actions_rect, "Actions", "Mod+K", false);
     }
     let _ = first_screen;
     s
@@ -1564,11 +1601,13 @@ pub fn file_search(query: &str, files: &[(&str, &str)], selected: usize, solid: 
             my += 36.0;
         }
     }
-    let fy = LAUNCHER_H - 48.0;
-    s.quads.push(Quad::new(Rect::new(0.0, fy - 4.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
-    s.icons.push(IconItem::new(Rect::new(20.0, fy + 6.0, 22.0, 22.0), launcher_icon("search")).headroom(2.0));
-    s.texts.push(TextItem::new(50.0, fy + 9.0, 200.0, "Search Files", 13.0, secondary()));
-    s.texts.push(TextItem::new(LAUNCHER_W - 300.0, fy + 9.0, 276.0, "Open  \u{21b5}    Actions  Mod+K", 13.0, primary()).weight(500).right());
+    let fy = LAUNCHER_H - FOOTER_BAR_H;
+    s.quads.push(Quad::new(Rect::new(0.0, fy, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
+    let (menu_rect, primary_rect, actions_rect) = footer_rects(LAUNCHER_H, "Open");
+    s.quads.push(Quad::new(menu_rect, FOOTER_PILL_RADIUS, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+    s.icons.push(IconItem::new(Rect::new(menu_rect.x + 7.0, menu_rect.y + 7.0, 14.0, 14.0), owned_icon("cc-overview.svg")).tinted(primary().with_alpha(0.90)).headroom(2.0));
+    draw_footer_pill(&mut s, primary_rect, "Open", "↵", true);
+    draw_footer_pill(&mut s, actions_rect, "Actions", "Mod+K", false);
     s
 }
 
@@ -1620,19 +1659,39 @@ pub fn clipboard(entries: &[(String, bool)], selected: usize, solid: bool) -> Su
                                        &line, 14.0, primary()));
         }
     }
-    let fy = LAUNCHER_H - 40.0;
-    s.quads.push(Quad::new(Rect::new(0.0, fy - 8.0, LAUNCHER_W, 1.0), 0.0,
+    let fy = LAUNCHER_H - FOOTER_BAR_H;
+    s.quads.push(Quad::new(Rect::new(0.0, fy, LAUNCHER_W, 1.0), 0.0,
                            edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
-    s.texts.push(TextItem::new(24.0, fy + 3.0, 340.0, "Mod+K  Pin \u{b7} Remove \u{b7} Clear", 11.0,
-                               secondary().with_alpha(0.80)).mono());
-    s.texts.push(TextItem::new(LAUNCHER_W - 274.0, fy + 2.0, 250.0, "Paste  \u{21b5}", 13.0,
-                               primary()).weight(500).right());
+    let (menu_rect, primary_rect, actions_rect) = footer_rects(LAUNCHER_H, "Paste");
+    s.quads.push(Quad::new(menu_rect, FOOTER_PILL_RADIUS, Color::hex(0xffffff, 0.08), QuadKind::Solid));
+    s.icons.push(IconItem::new(Rect::new(menu_rect.x + 7.0, menu_rect.y + 7.0, 14.0, 14.0), owned_icon("cc-overview.svg")).tinted(primary().with_alpha(0.90)).headroom(2.0));
+    draw_footer_pill(&mut s, primary_rect, "Paste", "↵", true);
+    draw_footer_pill(&mut s, actions_rect, "Actions", "Mod+K", false);
     s
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn footer_pills_share_engineered_geometry() {
+        let (menu, primary, actions) = footer_rects(LAUNCHER_H, "Open");
+        assert_eq!(menu.h, primary.h); assert_eq!(primary.h, actions.h);
+        assert_eq!(menu.y, primary.y); assert_eq!(primary.y, actions.y);
+        assert_eq!(actions.right(), LAUNCHER_W - FOOTER_PAD_X);
+        assert_eq!(actions.x - primary.right(), FOOTER_PILL_GAP);
+        for (rect, chip) in [(primary, "↵"), (actions, "Mod+K")] {
+            let (label, chip_rect) = footer_pill_parts(rect, chip);
+            assert_eq!(label.x - rect.x, FOOTER_PILL_PAD_X);
+            assert_eq!(rect.right() - chip_rect.right(), FOOTER_PILL_PAD_X);
+            assert_eq!(chip_rect.x - label.right(), FOOTER_PILL_GAP);
+            assert_eq!(chip_rect.h, FOOTER_CHIP_H);
+            assert_eq!(chip_rect.y - rect.y, (FOOTER_PILL_H - FOOTER_CHIP_H) * 0.5);
+        }
+        // Long primary labels grow by same formula, never squeeze chip.
+        let (_, long, _) = footer_rects(LAUNCHER_H, "Open Link");
+        assert!(long.w > primary.w);
+    }
     #[test]
     fn default_bar_tinted_glass_real_text_and_tray() {
         let s = menu_bar(1920.0, false, false);
@@ -1846,7 +1905,7 @@ mod tests {
         let favs = proof_favorites();
         let first = launcher(&rows, 0, &favs, true, false);
         let deep = launcher(&rows, 0, &favs, false, false);
-        assert_eq!(first.texts.len(), deep.texts.len() + 1, "Mod+K hint first screen only");
+        assert_eq!(first.texts.len(), deep.texts.len() + 2, "Mod+K Actions label+chip first screen only");
         assert!(first.texts.iter().any(|t| t.text.contains("Mod+K")));
         assert!(!first.texts.iter().any(|t| t.text.contains("Ctrl")), "never Ctrl+K");
         let g = &first.quads[0];

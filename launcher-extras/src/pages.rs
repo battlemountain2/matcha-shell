@@ -20,6 +20,8 @@ pub enum PageId {
     Extensions,
     Tools,
     Functions,
+    InternetSearch,
+    DefaultApps,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +93,16 @@ pub const PAGES: &[PageSpec] = &[
         actions: &["Open", "Set Alias", "Reset Alias"],
         empty_title: "No tools match", empty_subtitle: "Built-in tools are listed here",
         detail: DetailKind::Metadata, root_cap: 0 },
+    PageSpec { id: PageId::InternetSearch, title: "Internet Search", placeholder: "Search the web",
+        primary_action: "Search", filters: &["All", "Web", "Video", "Code", "Reference"],
+        actions: &["Search", "Copy Search URL"],
+        empty_title: "Type a search", empty_subtitle: "Google by default, plus DuckDuckGo, YouTube, GitHub and Wikipedia",
+        detail: DetailKind::Preview, root_cap: 1 },
+    PageSpec { id: PageId::DefaultApps, title: "Default Apps", placeholder: "Search defaults",
+        primary_action: "Open App", filters: &["All", "Web", "Media", "Documents"],
+        actions: &["Open App", "Open Settings"],
+        empty_title: "No defaults reported", empty_subtitle: "Defaults come from xdg-mime on this system",
+        detail: DetailKind::Metadata, root_cap: 0 },
     PageSpec { id: PageId::Functions, title: "Functions", placeholder: "Search functions",
         primary_action: "Run", filters: &["All", "Panels", "System"],
         actions: &["Run", "Set Alias", "Disable", "Reset Alias"],
@@ -111,6 +123,7 @@ impl PageId {
             PageId::Snippets => "snippets", PageId::Quicklinks => "quicklinks",
             PageId::Windows => "windows", PageId::Calendar => "calendar", PageId::Extensions => "extensions",
             PageId::Tools => "tools", PageId::Functions => "functions",
+            PageId::InternetSearch => "internet-search", PageId::DefaultApps => "default-apps",
         }
     }
     pub fn from_slug(s: &str) -> Option<PageId> {
@@ -124,6 +137,7 @@ impl PageId {
             PageId::Snippets => "launcher-snippet.svg", PageId::Quicklinks => "launcher-quicklink.svg",
             PageId::Windows => "launcher-window.svg", PageId::Calendar => "launcher-calendar.svg", PageId::Extensions => "launcher-command.svg",
             PageId::Tools => "launcher-grid.svg", PageId::Functions => "launcher-command.svg",
+            PageId::InternetSearch => "launcher-search.svg", PageId::DefaultApps => "launcher-settings.svg",
         }
     }
 }
@@ -323,6 +337,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: "page:calendar", title: "Calendar", subtitle: "Agenda, month, private ICS URL", alias: "cal", keywords: "events schedule agenda ics webcal calendar month private", icon: "launcher-calendar.svg", opens: Some(PageId::Calendar), group: "Pages" },
     Command { id: "page:extensions", title: "Extensions", subtitle: "Aliases and enabled commands", alias: "ext", keywords: "configure alias disable", icon: "launcher-command.svg", opens: Some(PageId::Extensions), group: "Pages" },
     Command { id: "page:tools", title: "Tools", subtitle: "Built-in tools", alias: "tools", keywords: "utilities", icon: "launcher-grid.svg", opens: Some(PageId::Tools), group: "Pages" },
+    Command { id: "page:internet-search", title: "Internet Search", subtitle: "Search DuckDuckGo, Google, YouTube, GitHub", alias: "web", keywords: "internet google duckduckgo youtube github wikipedia search", icon: "launcher-search.svg", opens: Some(PageId::InternetSearch), group: "Pages" },
+    Command { id: "page:default-apps", title: "Default Apps", subtitle: "Browser, mail, files, media defaults", alias: "defaults", keywords: "default browser mail pdf editor mime xdg", icon: "launcher-settings.svg", opens: Some(PageId::DefaultApps), group: "Pages" },
     Command { id: "page:functions", title: "Functions", subtitle: "Shell functions", alias: "fn", keywords: "actions system", icon: "launcher-command.svg", opens: Some(PageId::Functions), group: "Pages" },
     Command { id: "tool:translate", title: "Translate", subtitle: "Spanish / English, offline", alias: "trans", keywords: "spanish english traduce", icon: "launcher-translate.svg", opens: None, group: "Panels" },
     Command { id: "tool:app-grid", title: "App Grid", subtitle: "All applications", alias: "apps", keywords: "grid launchpad applications", icon: "launcher-app-grid.svg", opens: None, group: "Panels" },
@@ -806,6 +822,8 @@ pub struct PageData {
     pub calendar: Vec<CalendarEntry>,
     /// (source label, honest redacted status) e.g. ("Private ICS URL", "Not configured").
     pub calendar_sources: Vec<(String, String)>,
+    /// (category, app name, desktop id, group) from xdg-mime, shell-injected.
+    pub default_apps: Vec<(String, String, String, String)>,
 }
 
 /// One rendered row on any page. `id` is the activation contract:
@@ -1145,6 +1163,39 @@ pub fn rows_for(page: PageId, query: &str, filter: &str,
             // Agenda order is chronological (shell-sorted); search re-ranks.
             if query.trim().is_empty() { return rows; }
         }
+        PageId::InternetSearch => {
+            let engines: &[(&str,&str,&str,&str)] = &[
+                ("Google","Web","https://www.google.com/search?q={query}","Default web search"),
+                ("DuckDuckGo","Web","https://duckduckgo.com/?q={query}","Private web search"),
+                ("YouTube","Video","https://www.youtube.com/results?search_query={query}","Video search"),
+                ("GitHub","Code","https://github.com/search?q={query}","Code and repositories"),
+                ("Wikipedia","Reference","https://en.wikipedia.org/w/index.php?search={query}","Reference search"),
+            ];
+            for (name, group, template, sub) in engines {
+                if filter != "All" && filter != *group { continue; }
+                let q = query.trim();
+                let title = if q.is_empty() { name.to_string() } else { format!("Search {name} for \"{q}\"") };
+                let mut row = PageRow::new(format!("web:{}", name.to_lowercase()), title,
+                    if q.is_empty() { sub.to_string() } else { expand_quicklink(template, q) },
+                    "Internet", "launcher-search.svg");
+                row.copy_text = Some(expand_quicklink(template, q));
+                row.detail = vec![("Engine".into(), name.to_string()), ("Group".into(), group.to_string())];
+                rows.push(row);
+            }
+            return rows;
+        }
+        PageId::DefaultApps => {
+            for (cat, app, desktop, group) in &data.default_apps {
+                if filter != "All" && filter != group { continue; }
+                let Some(sc) = score(query, cat, &format!("{app} {desktop}")) else { continue };
+                let mut row = PageRow::new(format!("default:{desktop}"), cat.clone(),
+                    app.clone(), "Default App", "launcher-settings.svg");
+                row.copy_text = Some(desktop.clone()); row.score = sc;
+                row.detail = vec![("Category".into(), cat.clone()), ("App".into(), app.clone()), ("Desktop ID".into(), desktop.clone())];
+                rows.push(row);
+            }
+            if query.trim().is_empty() { return rows; }
+        }
         PageId::Extensions => {
             for cmd in COMMANDS {
                 let enabled = store.is_enabled(cmd.id);
@@ -1217,6 +1268,8 @@ pub fn page_actions_with_usage(
                 ("page:extensions", "Extensions"),
                 ("page:tools", "Tools"),
                 ("page:functions", "Functions"),
+                ("page:internet-search", "Internet Search"),
+                ("page:default-apps", "Default Apps"),
                 ("fn:settings", "Open Settings"),
             ];
             out.extend(crate::modk::usage_actions(usage_enabled));
@@ -1321,6 +1374,18 @@ pub fn page_actions_with_usage(
                 out.push(Action::simple("open-ics-folder", "Open ICS Folder", None));
             }
         }
+        PageId::InternetSearch => {
+            if row.is_some() {
+                out.push(Action::simple("primary", "Search", Some("Enter")));
+                out.push(Action::simple("copy-link", "Copy Search URL", Some("Ctrl C")));
+            }
+        }
+        PageId::DefaultApps => {
+            if row.is_some() {
+                out.push(Action::simple("primary", "Open App", Some("Enter")));
+                out.push(Action::simple("fn:settings", "Open Settings", None));
+            }
+        }
         PageId::Extensions | PageId::Tools | PageId::Functions => {
             if let Some(r) = row {
                 if page == PageId::Extensions {
@@ -1347,7 +1412,7 @@ mod tests {
     use super::*;
     #[test]
     fn every_page_has_spec_actions_and_empty_state() {
-        assert_eq!(PAGES.len(), 11);
+        assert_eq!(PAGES.len(), 13);
         for p in PAGES {
             assert!(!p.primary_action.is_empty() && !p.actions.is_empty());
             assert!(!p.empty_title.is_empty());
@@ -1455,6 +1520,7 @@ mod page_model_tests {
             calendar: vec![CalendarEntry { id: "e1".into(), title: "Dentist".into(),
                 when_label: "Today 2:00 PM".into(), source: "Local ICS".into(),
                 location: String::new(), days_from_today: 0 }],
+            default_apps: vec![("Browser".into(),"Ardia".into(),"ardia.desktop".into(),"Web".into())],
             ..Default::default()
         };
         for spec in PAGES {

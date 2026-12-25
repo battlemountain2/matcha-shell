@@ -25,7 +25,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("help", "", "List commands", ""),
     ("commands", "list", "List actions", "Mod+K"),
     ("launcher", VIS, "Control launcher", "Mod+Space"),
-    ("clipboard", "toggle|show|hide|status|list [OFFSET] [LIMIT]|add TEXT|pin ID|unpin ID|remove ID|clear", "Manage history", "Super/Mod+V"),
+    ("clipboard", "toggle|show|hide|status|list [OFFSET] [LIMIT]|limit [N]|add TEXT|pin ID|unpin ID|remove ID|clear", "Manage history", "Super/Mod+V"),
     ("control-center", "toggle|show|hide|status|snapshot|tile TILE on|off|toggle|brightness PCT|volume PCT|mute on|off|toggle|keyboard cycle|PCT|localsend launch|status", "Control settings panel + real system controls", ""),
     ("notifications", "toggle|show|hide|status|clear|post TEXT|list [LIMIT]|dismiss ID|dnd on|off|toggle", "Manage notifications", ""),
     ("wallpaper", "toggle|show|hide|status|next|set ID_OR_PATH|list|tint", "Control wallpaper", ""),
@@ -73,6 +73,7 @@ pub struct State {
     controls: Controls,
     serial: u64,
     history: Vec<Entry>,
+    clipboard_limit: usize,
 }
 impl Default for State {
     fn default() -> Self {
@@ -82,6 +83,7 @@ impl Default for State {
             nc: NotificationCenter::new(),
             picker: Picker::default(), wallpaper_path: None, controls: Controls::dry_run(),
             wallpaper_counter: 0, workspace: 1, serial: 0, history: Vec::new(),
+            clipboard_limit: std::env::var("MATCHA_CLIPBOARD_LIMIT").ok().and_then(|v| v.parse().ok()).filter(|n| (10..=1000).contains(n)).unwrap_or(100),
         }
     }
 }
@@ -801,11 +803,22 @@ impl State {
             ["clipboard", "list", offset, limit] => {
                 let (offset, limit) = (number(offset).ok_or_else(bad)? as usize,
                                        number(limit).ok_or_else(bad)? as usize);
-                if limit == 0 || limit > 100 { return Err(bad()); }
+                if limit == 0 || limit > 1000 { return Err(bad()); }
                 Ok(self.history.iter().skip(offset).take(limit).map(|e| {
                     let label = if e.pinned { "pinned" } else { "unpinned" };
                     format!("{} {} {}", e.id, label, e.text)
                 }).collect())
+            }
+            ["clipboard", "limit"] => one(self.clipboard_limit),
+            ["clipboard", "limit", n] => {
+                let n = number(n).ok_or_else(bad)? as usize;
+                if !(10..=1000).contains(&n) { return Err(bad()); }
+                self.clipboard_limit = n;
+                while self.history.len() > n {
+                    let Some(i) = self.history.iter().rposition(|e| !e.pinned) else { break };
+                    self.history.remove(i);
+                }
+                self.bump(); one(n)
             }
             ["clipboard", "clear"] => {
                 let before = self.history.len();
@@ -817,7 +830,7 @@ impl State {
                 let entry = if let Some(i) = self.history.iter().position(|e| e.text == *text) {
                     self.history.remove(i)
                 } else {
-                    if self.history.len() == 100 {
+                    if self.history.len() >= self.clipboard_limit {
                         let i = self.history.iter().rposition(|e| !e.pinned)
                             .ok_or(("E_BAD_ARGS", "all entries pinned".into()))?;
                         self.history.remove(i);
