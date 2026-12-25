@@ -1,9 +1,17 @@
 //! Mirrored from crates/matcha-theme tokens (single source there).
 //! Duplicated as constants so this crate stays std-only and dependency-free;
-//! tests pin the locked values so drift fails loudly.
+//! tests pin the calibrated values so drift fails loudly.
+//! Brayan 2026-12-24: 0.88 too opaque vs Raycast; calibrated to 0.76 panel glass.
 
-pub const GLASS_OPACITY: f32 = 0.88;
-pub const GLASS_ALPHA: u8 = 224; // round(0.88 * 255)
+pub const GLASS_OPACITY: f32 = 0.76;
+pub const GLASS_ALPHA: u8 = 194; // round(0.76 * 255)
+pub const SOLID_OPACITY: f32 = 1.0;
+pub const PANEL_CARD_ALPHA: f32 = 0.05;
+pub const PANEL_CARD_BORDER_ALPHA: f32 = 0.10;
+pub const PANEL_SELECTION_ALPHA: f32 = 0.10;
+pub const PANEL_HAIRLINE_ALPHA: f32 = 0.18;
+pub const PANEL_SUBTLE_HAIRLINE_ALPHA: f32 = 0.14;
+pub const BAR_SCRIM_ALPHA: f32 = 0.32;
 pub const BLUR_PANEL_PX: f32 = 52.0; // compositor-side (Umbriel)
 pub const FONT_UI: &str = "Geist";
 pub const FONT_MONO: &str = "Maple Mono";

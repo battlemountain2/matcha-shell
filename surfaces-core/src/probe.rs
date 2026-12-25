@@ -93,6 +93,55 @@ pub fn wifi_up_in(root: &Path) -> Option<bool> {
     if found_wireless { Some(false) } else { None }
 }
 
+/// True if any physical, non-wireless, non-virtual network interface is up
+/// (e.g. wired ethernet); `None` if `/sys/class/net` cannot be read or has no
+/// physical ethernet interface.
+pub fn ethernet_up() -> Option<bool> {
+    ethernet_up_in(Path::new("/sys/class/net"))
+}
+
+fn is_virtual_net_name(name: &str) -> bool {
+    name == "lo"
+        || name.starts_with("docker")
+        || name.starts_with("veth")
+        || name.starts_with("br-")
+        || name.starts_with("virbr")
+        || name.starts_with("tun")
+        || name.starts_with("tap")
+        || name.starts_with("wg")
+        || name.starts_with("tailscale")
+        || name.starts_with("zt")
+        || name.starts_with("ppp")
+        || name.starts_with("dummy")
+}
+
+pub fn ethernet_up_in(root: &Path) -> Option<bool> {
+    let mut found = false;
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if is_virtual_net_name(&name) {
+            continue;
+        }
+        let dir = entry.path();
+        if dir.join("wireless").exists() || dir.join("phy80211").exists() {
+            continue;
+        }
+        // Require a backing physical `device` entry so virtual bridges/tunnels
+        // without an underlying NIC are never classified as wired ethernet.
+        if !dir.join("device").exists() {
+            continue;
+        }
+        if dir.join("operstate").exists() {
+            found = true;
+            if read_trim(&dir.join("operstate")).as_deref() == Some("up") {
+                return Some(true);
+            }
+        }
+    }
+    found.then_some(false)
+}
+
 fn pactl(args: &[&str]) -> Option<String> {
     // Guarded: missing pactl (no Pulse/PipeWire-pulse) is just None.
     let out = Command::new("pactl").args(args).output().ok()?;
@@ -153,6 +202,35 @@ mod tests {
         assert_eq!(wifi_up_in(&root), Some(false));
         fs::write(wlan.join("operstate"), "up\n").unwrap();
         assert_eq!(wifi_up_in(&root), Some(true));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ethernet_detection_fixture() {
+        let root = tempdir("eth");
+        fs::create_dir_all(root.join("lo")).unwrap();
+        fs::write(root.join("lo/operstate"), "unknown\n").unwrap();
+        let wlan = root.join("wlan0");
+        fs::create_dir_all(wlan.join("wireless")).unwrap();
+        fs::create_dir_all(wlan.join("device")).unwrap();
+        fs::write(wlan.join("operstate"), "up\n").unwrap();
+        // Virtual interfaces (missing `device`, or known virtual prefixes) must be ignored.
+        let tun = root.join("tun0");
+        fs::create_dir_all(&tun).unwrap();
+        fs::write(tun.join("operstate"), "up\n").unwrap();
+        let bridge = root.join("custombr0");
+        fs::create_dir_all(&bridge).unwrap();
+        fs::write(bridge.join("operstate"), "up\n").unwrap();
+        let wg = root.join("wg0");
+        fs::create_dir_all(wg.join("device")).unwrap();
+        fs::write(wg.join("operstate"), "up\n").unwrap();
+        assert_eq!(ethernet_up_in(&root), None, "loopback, wireless, and virtual ignored");
+        let eth = root.join("enp4s0");
+        fs::create_dir_all(eth.join("device")).unwrap();
+        fs::write(eth.join("operstate"), "down\n").unwrap();
+        assert_eq!(ethernet_up_in(&root), Some(false));
+        fs::write(eth.join("operstate"), "up\n").unwrap();
+        assert_eq!(ethernet_up_in(&root), Some(true));
         let _ = fs::remove_dir_all(&root);
     }
 

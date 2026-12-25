@@ -6,7 +6,7 @@
 //! and the CPU rasterizer mirrors the WGSL SDF math for pixel proofs on
 //! machines with no adapter (this VM has no /dev/dri).
 //!
-//! Locked decisions honored: frosted glass fixed 0.88 (solid toggle),
+//! Locked decisions honored: frosted glass calibrated 0.76 (solid 1.0 toggle),
 //! blur 52 is Umbriel's job (we publish blur regions, never blur in wgpu),
 //! dock magnification peak 1.4, clear menu bar default, Raycast launcher
 //! with subtle Mod+K on first screen only, existing apps keep real/Breeze
@@ -357,9 +357,10 @@ mod tests {
     use super::*;
     #[test]
     fn locked_tokens_flow_into_glass() {
-        assert_eq!(GLASS_OPACITY, 0.88);
-        assert_eq!(GLASS_ALPHA, 224);
-        assert!((glass_color(false).3 - 0.88).abs() < 1e-6);
+        // Brayan 2026-12-24: 0.88 too opaque vs Raycast; calibrated to 0.76.
+        assert_eq!(GLASS_OPACITY, 0.76);
+        assert_eq!(GLASS_ALPHA, 194);
+        assert!((glass_color(false).3 - GLASS_OPACITY).abs() < 1e-6);
         assert_eq!(glass_color(true).3, 1.0, "solid toggle");
         assert!((dock_scale(0.0) - 1.4).abs() < 1e-6);
     }

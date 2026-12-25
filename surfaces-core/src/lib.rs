@@ -5,8 +5,8 @@
 //! owns status, dock is pinned + window apps only).
 //!
 //! Std-only, no rendering, no IPC: state machines + layout geometry that
-//! shell-renderer draws and the daemon feeds. Locked tokens: glass
-//! opacity 0.88, Geist UI, Maple Mono numbers, control center 420px.
+//! shell-renderer draws and the daemon feeds. Calibrated tokens: glass
+//! opacity 0.76, Geist UI, Maple Mono numbers, control center 420px.
 
 pub mod calendar;
 pub mod control_center;
@@ -25,8 +25,13 @@ mod tests {
 
     #[test]
     fn locked_tokens() {
-        assert_eq!(GLASS_OPACITY, 0.88);
-        assert!((f32::from(GLASS_ALPHA) / 255.0 - 0.88).abs() < 0.002);
+        // Brayan 2026-12-24: 0.88 too opaque vs Raycast; mirrored at 0.76.
+        assert_eq!(GLASS_OPACITY, 0.76);
+        assert!((f32::from(GLASS_ALPHA) / 255.0 - 0.76).abs() < 0.002);
+        assert_eq!(SOLID_OPACITY, 1.0);
+        assert!(PANEL_CARD_ALPHA <= 0.06);
+        assert_eq!(PANEL_SELECTION_ALPHA, 0.10);
+        assert_eq!(BAR_SCRIM_ALPHA, 0.32);
         assert_eq!(FONT_UI, "Geist");
         assert_eq!(FONT_MONO, "Maple Mono");
         assert_eq!(metric::CONTROL_CENTER_WIDTH, 420.0);

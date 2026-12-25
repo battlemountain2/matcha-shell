@@ -726,9 +726,9 @@ mod tests {
         };
         let (s, hits, pw) = menu_panel(&view, false);
         assert!(pw >= MENU_MIN_W && pw <= MENU_MAX_W);
-        // Glass alpha 0.88, radius 12, blur region set, shadow behind.
+        // Calibrated glass alpha (Brayan 2026-12-24: 0.88 too opaque vs Raycast), radius 12, blur region set, shadow behind.
         let glass = s.quads.iter().find(|q| q.kind == QuadKind::Glass).unwrap();
-        assert!((glass.color.3 - 0.88).abs() < 1e-6);
+        assert!((glass.color.3 - matcha_theme::GLASS_OPACITY).abs() < 1e-6);
         assert_eq!(glass.radius, MENU_RADIUS);
         assert_eq!(s.blur_regions.len(), 1);
         assert!(s.quads.iter().any(|q| q.kind == QuadKind::Solid && q.color.3 == MENU_SHADOW_ALPHA && q.rect.bottom() > glass.rect.bottom()));
@@ -843,7 +843,8 @@ mod tests {
         assert!(s.logical_size.0 <= TOOLTIP_MAX_W + 2.0 * MENU_RIM);
         let glass = s.quads.iter().find(|q| q.kind == QuadKind::Glass).unwrap();
         assert_eq!(glass.radius, TOOLTIP_RADIUS);
-        assert!((glass.color.3 - 0.88).abs() < 1e-6);
+        // Brayan 2026-12-24: 0.88 too opaque vs Raycast; calibrated to GLASS_OPACITY (0.76).
+        assert!((glass.color.3 - matcha_theme::GLASS_OPACITY).abs() < 1e-6);
         assert_eq!(s.texts.len(), 2);
         assert_eq!(s.texts[0].weight, 600);
         assert_eq!(s.texts[0].size, TOOLTIP_TEXT_SIZE);

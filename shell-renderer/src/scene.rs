@@ -37,7 +37,7 @@ pub const BAR_OPEN_ALPHA: f32 = 0.16;
 pub const BAR_PASSIVE_OPACITY: f32 = 0.55;
 pub const BAR_ATTENTION_DOT: f32 = 4.0;
 pub const BAR_ATTENTION_Y: f32 = 26.0;
-pub const BAR_GLASS_SCRIM_ALPHA: f32 = 0.40;
+pub const BAR_GLASS_SCRIM_ALPHA: f32 = matcha_theme::BAR_SCRIM_ALPHA;
 pub const BAR_GLASS_TINTED_ALPHA: f32 = 0.58;
 pub const BAR_GLASS_SOLID_ALPHA: f32 = 0.96;
 pub const DOCK_ICON: f32 = 48.0;
@@ -93,8 +93,8 @@ fn primary() -> Color { Color::from_rgba(DARK.text_primary) }
 fn secondary() -> Color { Color::from_rgba(DARK.text_secondary) }
 fn accent() -> Color { Color::from_rgba(DARK.accent_sage) }
 
-/// Menu bar glass ladder (Brayan 2026-12-24 lock):
-/// scrim 0.40 (default), tinted 0.58, solid 0.96 (no blur).
+/// Menu bar glass ladder (Brayan 2026-12-24 calibration):
+/// scrim 0.32 (default), tinted 0.58, solid 0.96 (no blur).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarGlass { Scrim, Tinted, Solid }
 
@@ -262,7 +262,7 @@ pub fn proof_bar_tray_fixtures() -> Vec<BarTrayItem> {
 ///   excess items collapse into a single `TrayOverflow` chevron hit at
 ///   the left end of the tray group, inside the same slot budget so left
 ///   menus and right cluster never collide.
-/// - Glass: base slab (`QuadKind::Glass`) at the locked alpha (`0.40`
+/// - Glass: base slab (`QuadKind::Glass`) at the calibrated alpha (`0.32`
 ///   scrim / `0.58` tinted / `0.96` solid), subtle top-half vertical
 ///   light falloff (`+0.03` white), top specular hairline (`0.05`), and
 ///   bottom hairline (`0.09`). Blur region = full bar rect except
@@ -1068,13 +1068,13 @@ pub fn launcher_live_with_prompt(
         }
         None if query.is_empty() => {
             s.quads.push(Quad::new(Rect::new(68.0, 26.0, 2.0, 24.0), 1.0, accent(), QuadKind::Solid));
-            s.texts.push(TextItem::new(76.0, 27.0, 700.0, "Search for apps or commands...", 20.0, secondary().with_alpha(0.8)));
+            s.texts.push(TextItem::new(76.0, 27.0, 700.0, "Search for apps or commands...", 20.0, secondary().with_alpha(0.86)));
         }
         None => {
             s.texts.push(TextItem::new(68.0, 27.0, 760.0, query, 20.0, primary()).weight(500));
         }
     }
-    s.quads.push(Quad::new(Rect::new(0.0, 76.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
+    s.quads.push(Quad::new(Rect::new(0.0, 76.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
     let has_widgets = widgets.map(|w| w.any()).unwrap_or(false);
     let lay = root_layout(query_empty, has_widgets, favorites.len(), rows.len());
     // Widget cards only on root screen, only for present real sources (or proof fixtures).
@@ -1089,7 +1089,7 @@ pub fn launcher_live_with_prompt(
                 let x = 12.0 + slot as f32 * (cw + gap);
                 slot += 1;
                 s.quads.push(Quad::new(Rect::new(x, y, cw, ch), 16.0,
-                                       Color::hex(0xffffff, 0.045), QuadKind::Solid));
+                                       Color::hex(0xffffff, matcha_theme::PANEL_CARD_ALPHA), QuadKind::Solid));
                 x
             };
             if let Some(cpu) = &ws.cpu {
@@ -1112,7 +1112,7 @@ pub fn launcher_live_with_prompt(
                                            &cal.date_label, 13.0, secondary()));
                 if cal.events.is_empty() {
                     s.texts.push(TextItem::new(x + 14.0, y + 38.0, cw - 28.0,
-                                               "No calendar source", 12.5, secondary().with_alpha(0.75)));
+                                               "No calendar source", 12.5, secondary().with_alpha(0.85)));
                 } else {
                     for (r, (title, when)) in cal.events.iter().take(2).enumerate() {
                         let ry = y + 32.0 + r as f32 * 21.0;
@@ -1155,7 +1155,7 @@ pub fn launcher_live_with_prompt(
         for (name, icon) in favorites.iter().take(lay.fav_shown) {
             let r = Rect::new(12.0, y, LAUNCHER_W - 24.0, row_h);
             if idx == selected {
-                s.quads.push(Quad::new(r, 12.0, Color::hex(0xffffff, 0.11), QuadKind::Selection));
+                s.quads.push(Quad::new(r, 12.0, Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA), QuadKind::Selection));
             }
             s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 32.0, 32.0), icon.clone()).headroom(2.0));
             s.texts.push(TextItem::new(68.0, y + 13.0, 300.0, name, 14.0, primary()).weight(500));
@@ -1171,7 +1171,7 @@ pub fn launcher_live_with_prompt(
         let rw = if row.action == "matcha-extra-row" { 520.0 } else { LAUNCHER_W - 24.0 };
         let r = Rect::new(12.0, y, rw, row_h);
         if idx == selected {
-            s.quads.push(Quad::new(r, 12.0, Color::hex(0xffffff, 0.11), QuadKind::Selection));
+            s.quads.push(Quad::new(r, 12.0, Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA), QuadKind::Selection));
         }
         s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 32.0, 32.0), row.icon.clone()).headroom(2.0));
         let kind_reserve = if row.action == "matcha-extra-row" { 16.0 } else { 132.0 };
@@ -1212,7 +1212,7 @@ pub fn launcher_live_with_prompt(
             let card = Rect::new(556.0, 118.0, 300.0, 128.0);
             let half = card.w / 2.0;
             s.quads.push(Quad::new(Rect::new(card.x + half, card.y + 16.0, 1.0, card.h - 32.0), 0.0,
-                                   edge_color().with_alpha(0.35), QuadKind::Hairline));
+                                   edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
             let expr_size = if row.subtitle.chars().count() > 12 { 17.0 } else { 22.0 };
             let ans_size = if row.title.chars().count() > 10 { 22.0 } else { 30.0 };
             s.texts.push(TextItem::new(card.x + 12.0, card.y + 52.0 + (30.0 - expr_size), half - 24.0,
@@ -1220,16 +1220,16 @@ pub fn launcher_live_with_prompt(
             s.texts.push(TextItem::new(card.x + half + 12.0, card.y + 52.0 + (30.0 - ans_size), half - 24.0,
                                        &row.title, ans_size, primary()).weight(600).center());
             s.texts.push(TextItem::new(card.x + half - 10.0, card.y + 62.0, 20.0, "\u{2192}", 15.0,
-                                       secondary().with_alpha(0.7)).center());
+                                       secondary().with_alpha(0.84)).center());
             for (lx, label) in [(card.x, "Expression"), (card.x + half, "Result")] {
                 let pill = Rect::new(lx + half / 2.0 - 44.0, card.y + 96.0, 88.0, 22.0);
-                s.texts.push(TextItem::new(pill.x, pill.y + 4.5, pill.w, label, 11.0, secondary().with_alpha(0.75)).weight(500).center());
+                s.texts.push(TextItem::new(pill.x, pill.y + 4.5, pill.w, label, 11.0, secondary().with_alpha(0.85)).weight(500).center());
             }
         }
     }
     // Footer: circular Actions button left, optional status toast, split Primary + Actions pills right.
     let fy = FOOTER_Y;
-    s.quads.push(Quad::new(Rect::new(0.0, fy - 12.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
+    s.quads.push(Quad::new(Rect::new(0.0, fy - 12.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
     s.quads.push(Quad::new(FOOTER_MENU_RECT, 18.0,
                            Color::hex(0xffffff, 0.09), QuadKind::Dot));
     s.icons.push(IconItem::new(Rect::new(FOOTER_MENU_RECT.x + 9.0, fy + 9.0, 18.0, 18.0),
@@ -1272,15 +1272,15 @@ pub fn file_search(query: &str, files: &[(&str, &str)], selected: usize, solid: 
     s.quads.push(Quad::new(panel, 26.0, glass_color(solid), QuadKind::Glass));
     s.texts.push(TextItem::new(24.0, 24.0, 30.0, "\u{2190}", 18.0, secondary()).center());
     s.texts.push(TextItem::new(68.0, 27.0, 500.0, query, 20.0, primary()).weight(500));
-    s.quads.push(Quad::new(Rect::new(0.0, 76.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
+    s.quads.push(Quad::new(Rect::new(0.0, 76.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
     let list_w = 372.0;
-    s.quads.push(Quad::new(Rect::new(list_w, 76.0, 1.0, LAUNCHER_H - 128.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
+    s.quads.push(Quad::new(Rect::new(list_w, 76.0, 1.0, LAUNCHER_H - 128.0), 0.0, edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
     s.texts.push(TextItem::new(24.0, 92.0, 200.0, "Files", 12.0, secondary()).weight(600));
     let mut y = 118.0;
     for (i, (name, icon)) in files.iter().enumerate() {
         if i == selected {
             s.quads.push(Quad::new(Rect::new(12.0, y, 336.0, 44.0), 12.0,
-                                   Color::hex(0xffffff, 0.11), QuadKind::Selection));
+                                   Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA), QuadKind::Selection));
         }
         s.icons.push(IconItem::new(Rect::new(24.0, y + 6.0, 32.0, 32.0), launcher_icon(icon)).headroom(2.0));
         s.texts.push(TextItem::new(68.0, y + 13.0, 280.0, name, 14.0, primary()).weight(500));
@@ -1295,12 +1295,12 @@ pub fn file_search(query: &str, files: &[(&str, &str)], selected: usize, solid: 
         for (k, v) in meta {
             s.texts.push(TextItem::new(384.0, my, 120.0, k, 13.0, secondary()));
             s.texts.push(TextItem::new(556.0, my, 300.0, v, 13.0, primary()).right());
-            s.quads.push(Quad::new(Rect::new(384.0, my + 24.0, 472.0, 1.0), 0.0, edge_color().with_alpha(0.22), QuadKind::Hairline));
+            s.quads.push(Quad::new(Rect::new(384.0, my + 24.0, 472.0, 1.0), 0.0, edge_color().with_alpha(matcha_theme::PANEL_SUBTLE_HAIRLINE_ALPHA), QuadKind::Hairline));
             my += 36.0;
         }
     }
     let fy = LAUNCHER_H - 48.0;
-    s.quads.push(Quad::new(Rect::new(0.0, fy - 4.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(0.3), QuadKind::Hairline));
+    s.quads.push(Quad::new(Rect::new(0.0, fy - 4.0, LAUNCHER_W, 1.0), 0.0, edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
     s.icons.push(IconItem::new(Rect::new(20.0, fy + 6.0, 22.0, 22.0), launcher_icon("search")).headroom(2.0));
     s.texts.push(TextItem::new(50.0, fy + 9.0, 200.0, "Search Files", 13.0, secondary()));
     s.texts.push(TextItem::new(LAUNCHER_W - 300.0, fy + 9.0, 276.0, "Open  \u{21b5}    Actions  Mod+K", 13.0, primary()).weight(500).right());
@@ -1308,7 +1308,7 @@ pub fn file_search(query: &str, files: &[(&str, &str)], selected: usize, solid: 
 }
 
 /// Clipboard panel (Mod+V): entries left, preview right, Raycast shape.
-/// Frosted 0.88, Mod+K per-page actions label in footer.
+/// Frosted 0.76 (calibrated), Mod+K per-page actions label in footer.
 pub fn clipboard(entries: &[(String, bool)], selected: usize, solid: bool) -> Surface {
     let panel = Rect::new(0.0, 0.0, LAUNCHER_W, LAUNCHER_H);
     let mut s = Surface {
@@ -1326,7 +1326,7 @@ pub fn clipboard(entries: &[(String, bool)], selected: usize, solid: bool) -> Su
     s.texts.push(TextItem::new(chip.x, chip.y + 7.0, chip.w, "All Types  \u{2304}", 12.5, primary()).weight(500).center());
     let list_w = 416.0;
     s.quads.push(Quad::new(Rect::new(452.0, 72.0, 1.0, LAUNCHER_H - 136.0), 0.0,
-                           edge_color().with_alpha(0.35), QuadKind::Hairline));
+                           edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
     let mut y = 84.0;
     if entries.is_empty() {
         s.texts.push(TextItem::new(24.0, y + 8.0, 380.0, "No copies yet", 14.0, secondary()));
@@ -1336,7 +1336,7 @@ pub fn clipboard(entries: &[(String, bool)], selected: usize, solid: bool) -> Su
         if y + 56.0 > LAUNCHER_H - 64.0 { break; }
         if i == selected {
             s.quads.push(Quad::new(Rect::new(12.0, y, list_w, 56.0), 12.0,
-                                   Color::hex(0xffffff, 0.11), QuadKind::Selection));
+                                   Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA), QuadKind::Selection));
         }
         let title: String = text.chars().take(42).collect();
         s.texts.push(TextItem::new(24.0, y + 10.0, 390.0, &title, 14.0, primary()).weight(500));
@@ -1356,9 +1356,9 @@ pub fn clipboard(entries: &[(String, bool)], selected: usize, solid: bool) -> Su
     }
     let fy = LAUNCHER_H - 40.0;
     s.quads.push(Quad::new(Rect::new(0.0, fy - 8.0, LAUNCHER_W, 1.0), 0.0,
-                           edge_color().with_alpha(0.35), QuadKind::Hairline));
+                           edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
     s.texts.push(TextItem::new(24.0, fy + 3.0, 340.0, "Mod+K  Pin \u{b7} Remove \u{b7} Clear", 11.0,
-                               secondary().with_alpha(0.65)).mono());
+                               secondary().with_alpha(0.80)).mono());
     s.texts.push(TextItem::new(LAUNCHER_W - 274.0, fy + 2.0, 250.0, "Paste  \u{21b5}", 13.0,
                                primary()).weight(500).right());
     s
@@ -1371,7 +1371,9 @@ mod tests {
     fn default_bar_tinted_glass_real_text_and_tray() {
         let s = menu_bar(1920.0, false, false);
         let g = s.quads.iter().find(|q| q.kind == QuadKind::Glass).unwrap();
-        assert!((g.color.3 - 0.40).abs() < 1e-6, "default scrim alpha");
+        // Brayan 2026-12-24: calibrated from 0.40 down to 0.32 scrim.
+        assert!((g.color.3 - BAR_GLASS_SCRIM_ALPHA).abs() < 1e-6, "default scrim alpha");
+        assert!((g.color.3 - 0.32).abs() < 1e-6, "default scrim alpha 0.32");
         assert_eq!(s.blur_regions.len(), 1);
         assert_eq!(s.exclusive_zone, 32);
         let input_area: f32 = s.input_regions.iter().map(|r| r.w * r.h).sum();
@@ -1575,7 +1577,8 @@ mod tests {
         assert!(!first.texts.iter().any(|t| t.text.contains("Ctrl")), "never Ctrl+K");
         let g = &first.quads[0];
         assert_eq!(g.kind, QuadKind::Glass);
-        assert!((g.color.3 - 0.88).abs() < 1e-6);
+        // Brayan 2026-12-24: 0.88 too opaque vs Raycast; calibrated to GLASS_OPACITY (0.76).
+        assert!((g.color.3 - matcha_theme::GLASS_OPACITY).abs() < 1e-6);
         assert_eq!(g.radius, 24.0); // canonical panel radius, symmetry audit
         assert_eq!(first.exclusive_zone, -1);
         assert!(first.quads.iter().any(|q| q.kind == QuadKind::Selection));

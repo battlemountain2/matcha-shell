@@ -70,7 +70,7 @@ fn sd_ring(lx: f32, ly: f32, hw: f32, hh: f32, thickness: f32, progress: f32, is
 
 /// Deterministic wallpaper stand-in: diagonal gradient + soft bands.
 /// Sharp on purpose: blur 52 is Umbriel's, never faked here, so the proof
-/// shows exactly how much the 0.88 glass lets through unblurred.
+/// shows exactly how much the calibrated 0.76 glass lets through unblurred.
 fn wallpaper(x: u32, y: u32, w: u32, h: u32) -> [u8; 4] {
     let (u, v) = (x as f32 / w.max(1) as f32, y as f32 / h.max(1) as f32);
     let band = ((u * 3.0 + v * 2.0) * std::f32::consts::PI).sin() * 0.5 + 0.5;
@@ -285,13 +285,27 @@ mod tests {
     fn engines() -> (IconCache, TextEngine) { (IconCache::default(), TextEngine::new()) }
 
     #[test]
-    fn glass_pixel_is_088_blend() {
+    fn glass_pixel_is_calibrated_blend() {
         let s = launcher(&proof_launcher_rows(), 0, &proof_favorites(), false, false);
         let (mut cache, mut text) = engines();
         assert!(prewarm_surface(&s, 1.0, &mut cache).is_empty());
         let img = render(&s, 1.0, &mut cache, &mut text);
-        let p = img.pixel(440, 520);
-        assert!(p[0] < 80 && p[1] < 85 && p[2] < 95, "glass pixel {p:?}");
+        let (x, y) = (440, 520);
+        let p = img.pixel(x, y);
+        let bg = wallpaper(x, y, img.w, img.h);
+        let glass = [0x23u8, 0x25, 0x29];
+        let blend_ch = |g: u8, b: u8, a: f32| -> i32 {
+            (g as f32 * a + b as f32 * (1.0 - a)).round() as i32
+        };
+        for ch in 0..3 {
+            let expected_76 = blend_ch(glass[ch], bg[ch], matcha_theme::GLASS_OPACITY);
+            let old_88 = blend_ch(glass[ch], bg[ch], 0.88);
+            assert!((p[ch] as i32 - expected_76).abs() <= 1,
+                    "ch {ch}: got {}, expected {expected_76} (bg={}, pixel={p:?})",
+                    p[ch], bg[ch]);
+            assert!((p[ch] as i32 - old_88).abs() >= 3,
+                    "ch {ch}: pixel {p:?} must be distinct from old 0.88 ({old_88})");
+        }
         let c = img.pixel(2, 2);
         assert!(c[2] > 90, "corner should show wallpaper {c:?}");
     }

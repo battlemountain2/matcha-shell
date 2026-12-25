@@ -54,7 +54,7 @@ use matcha_tray::{ClickKind, TrayCommand, TrayEvent, TrayHandle, TrayItem};
 use smithay_client_toolkit::foreign_toplevel_list::{
     ForeignToplevelList, ForeignToplevelListHandler,
 };
-use surfaces_core::control_center::{ControlCenter, KeyboardState, Tile};
+use surfaces_core::control_center::{ControlCenter, KeyboardState, NetworkState, Tile};
 use wayland_client::backend::ObjectId;
 use wayland_client::Dispatch;
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
@@ -1667,32 +1667,44 @@ impl App {
             Panel::Clipboard => self.enter_page(PageId::Clipboard),
             Panel::Notifications => self.refresh_notifications(),
             Panel::ControlCenter => {
-                // Real system state on show: daemon snapshot (live
-                // probes there), local probes if the daemon is down.
-                if let Some(fields) = self.daemon(&["control-center", "snapshot"]) {
-                    self.apply_cc_fields(&fields);
-                } else {
-                    let snap = surfaces_core::system_controls::Controls::from_env()
-                        .snapshot();
-                    if let Some(b) = snap.brightness { self.cc.brightness = b; }
-                    if let Some(v) = snap.volume { self.cc.volume = v; }
-                    if let Some(m) = snap.muted { self.cc.muted = m; }
-                    if let Some(w) = snap.wifi { self.cc.wifi = w; }
-                    if let Some(b) = snap.bluetooth { self.cc.bluetooth = b; }
-                    if let Some(d) = snap.dark { self.cc.dark = d; }
-                    if let Some(k) = snap.keyboard {
-                        self.cc.keyboard_backlight = Some(k);
-                        self.cc.keyboard_state = KeyboardState::Known;
-                    } else if snap.keyboard_absent {
-                        self.cc.keyboard_backlight = None;
-                        self.cc.keyboard_state = KeyboardState::Absent;
-                    } else {
-                        self.cc.keyboard_backlight = None;
-                        self.cc.keyboard_state = KeyboardState::Unknown;
+                // Real system state on show: daemon snapshot first.
+                // Never repeat an indeterminate daemon snapshot locally.
+                match self.daemon_control(&["control-center", "snapshot"]) {
+                    DaemonControl::Ok(fields) => self.apply_cc_fields(&fields),
+                    DaemonControl::NotConnected => {
+                        let mut controls =
+                            surfaces_core::system_controls::Controls::from_env();
+                        let snap = controls.snapshot();
+                        self.cc.controls_live = Some(controls.is_live());
+                        self.cc.brightness_known = snap.brightness.is_some();
+                        if let Some(b) = snap.brightness { self.cc.brightness = b; }
+                        self.cc.volume_known = snap.volume.is_some();
+                        if let Some(v) = snap.volume { self.cc.volume = v; }
+                        self.cc.muted_known = snap.muted.is_some();
+                        if let Some(m) = snap.muted { self.cc.muted = m; }
+                        self.cc.wifi_known = snap.wifi.is_some();
+                        if let Some(w) = snap.wifi { self.cc.wifi = w; }
+                        self.cc.network_state = snap.network_state;
+                        self.cc.bluetooth_known = snap.bluetooth.is_some();
+                        if let Some(b) = snap.bluetooth { self.cc.bluetooth = b; }
+                        self.cc.dark_known = snap.dark.is_some();
+                        if let Some(d) = snap.dark { self.cc.dark = d; }
+                        if let Some(k) = snap.keyboard {
+                            self.cc.keyboard_backlight = Some(k);
+                            self.cc.keyboard_state = KeyboardState::Known;
+                        } else if snap.keyboard_absent {
+                            self.cc.keyboard_backlight = None;
+                            self.cc.keyboard_state = KeyboardState::Absent;
+                        } else {
+                            self.cc.keyboard_backlight = None;
+                            self.cc.keyboard_state = KeyboardState::Unknown;
+                        }
+                        self.cc.localsend_known = snap.localsend_known;
+                        if snap.localsend_known {
+                            self.cc.localsend_available = snap.localsend_available;
+                        }
                     }
-                    if snap.localsend_known {
-                        self.cc.localsend_available = snap.localsend_available;
-                    }
+                    DaemonControl::Refused | DaemonControl::Indeterminate => {}
                 }
             }
             Panel::Launcher => {
@@ -1806,13 +1818,41 @@ impl App {
                 }
             }
         }
+        if let Some(v) = get("network_state=") {
+            self.cc.network_state = match v {
+                "wifi_connected" => NetworkState::WifiConnected,
+                "wifi_disconnected" => NetworkState::WifiDisconnected,
+                "ethernet" => NetworkState::Ethernet,
+                "off" => NetworkState::Off,
+                "unavailable" => NetworkState::Unavailable,
+                _ => NetworkState::Unknown,
+            };
+        }
+        if let Some(v) = get("controls_live=") {
+            self.cc.controls_live = Some(v == "1");
+        }
+        if let Some(v) = get("wifi_known=") { self.cc.wifi_known = v == "1"; }
+        if let Some(v) = get("bluetooth_known=") { self.cc.bluetooth_known = v == "1"; }
+        if let Some(v) = get("dark_known=") { self.cc.dark_known = v == "1"; }
+        if let Some(v) = get("brightness_known=") { self.cc.brightness_known = v == "1"; }
+        if let Some(v) = get("volume_known=") { self.cc.volume_known = v == "1"; }
+        if let Some(v) = get("muted_known=") { self.cc.muted_known = v == "1"; }
+        if let Some(v) = get("localsend_known=") { self.cc.localsend_known = v == "1"; }
         if let Some(v) = get("brightness=").and_then(|v| v.parse::<f32>().ok()) {
-            self.cc.brightness = (v / 100.0).clamp(0.0, 1.0);
+            if self.cc.brightness_known || get("brightness_known=").is_none() {
+                self.cc.brightness = (v / 100.0).clamp(0.0, 1.0);
+            }
         }
         if let Some(v) = get("volume=").and_then(|v| v.parse::<f32>().ok()) {
-            self.cc.volume = (v / 100.0).clamp(0.0, 1.0);
+            if self.cc.volume_known || get("volume_known=").is_none() {
+                self.cc.volume = (v / 100.0).clamp(0.0, 1.0);
+            }
         }
-        if let Some(v) = get("muted=") { self.cc.muted = v == "1"; }
+        if let Some(v) = get("muted=") {
+            if self.cc.muted_known || get("muted_known=").is_none() {
+                self.cc.muted = v == "1";
+            }
+        }
         if let Some(v) = get("keyboard=") {
             self.cc.keyboard_backlight =
                 v.parse::<f32>().ok().map(|n| (n / 100.0).clamp(0.0, 1.0));
@@ -1831,7 +1871,9 @@ impl App {
             };
         }
         if let Some(v) = get("localsend=") {
-            self.cc.localsend_available = v == "1";
+            if self.cc.localsend_known || get("localsend_known=").is_none() {
+                self.cc.localsend_available = v == "1";
+            }
         }
         for (key, is_wifi) in [
             ("airplane_wifi_before=", true),
@@ -4271,12 +4313,16 @@ impl KeyboardHandler for App {
                     self.activate_selected(qh); return;
                 }
                 Keysym::plus | Keysym::equal => {
-                    let v = self.cc.volume + 0.05;
-                    self.apply_slider(false, v);
+                    if self.cc.volume_known {
+                        let v = self.cc.volume + 0.05;
+                        self.apply_slider(false, v);
+                    }
                 }
                 Keysym::minus => {
-                    let v = self.cc.volume - 0.05;
-                    self.apply_slider(false, v);
+                    if self.cc.volume_known {
+                        let v = self.cc.volume - 0.05;
+                        self.apply_slider(false, v);
+                    }
                 }
                 Keysym::m => self.toggle_mute(),
                 _ => {}
@@ -4839,12 +4885,18 @@ impl App {
                         return;
                     }
                 }
-                // Slider cards: click sets value and applies it to
-                // the real display/sink (daemon verb, local fallback).
+                // Slider cards: ignore unavailable controls; otherwise click
+                // sets value and applies it to the real display/sink.
                 for (card, is_brightness) in
                     [(layout.brightness_card, true), (layout.volume_card, false)] {
                     if lx >= card.x && lx < card.x + card.w
                         && ly >= card.y && ly < card.y + card.h {
+                        let known = if is_brightness {
+                            self.cc.brightness_known
+                        } else {
+                            self.cc.volume_known
+                        };
+                        if !known { return; }
                         let v = ((lx - card.x - 16.0) / (card.w - 32.0)).clamp(0.0, 1.0); // capsule track
                         self.apply_slider(is_brightness, v);
                         return;

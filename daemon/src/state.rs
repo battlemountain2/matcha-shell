@@ -9,7 +9,7 @@
 
 use crate::error;
 use matcha_settings_ui::{registry, wallpaper, Picker};
-use surfaces_core::control_center::{ControlCenter, KeyboardState, Tile};
+use surfaces_core::control_center::{ControlCenter, KeyboardState, NetworkState, Tile};
 use surfaces_core::notifications::{Action, NotificationCenter};
 use surfaces_core::system_controls::{ControlError, Controls, RadioOp, RadioState};
 
@@ -178,6 +178,7 @@ impl State {
             if let Some(w) = snap.wifi { self.cc.wifi = w; }
             if let Some(b) = snap.bluetooth { self.cc.bluetooth = b; }
         }
+        self.cc.network_state = snap.network_state;
         self.known.wifi = snap.wifi.is_some();
         self.known.bluetooth = snap.bluetooth.is_some();
         if let Some(d) = snap.dark { self.cc.dark = d; }
@@ -246,6 +247,14 @@ impl State {
             format!("muted={}", self.cc.muted as u8),
             format!("muted_known={}", self.known.muted as u8),
             format!("wifi_known={}", self.known.wifi as u8),
+            format!("network_state={}", match self.cc.network_state {
+                NetworkState::Unknown => "unknown",
+                NetworkState::WifiConnected => "wifi_connected",
+                NetworkState::WifiDisconnected => "wifi_disconnected",
+                NetworkState::Ethernet => "ethernet",
+                NetworkState::Off => "off",
+                NetworkState::Unavailable => "unavailable",
+            }),
             format!("bluetooth_known={}", self.known.bluetooth as u8),
             format!("dark_known={}", self.known.dark as u8),
             format!("keyboard={}", self.cc.keyboard_backlight
@@ -469,7 +478,11 @@ impl State {
                             .map_err(control_err)?;
                         executed = outcome.executed;
                         match tile {
-                            Tile::Wifi => { self.cc.wifi = want; self.known.wifi = true; }
+                            Tile::Wifi => {
+                                self.cc.wifi = want;
+                                self.known.wifi = true;
+                                self.cc.network_state = self.controls.network_state(Some(want));
+                            }
                             Tile::Bluetooth => { self.cc.bluetooth = want; self.known.bluetooth = true; }
                             Tile::Dark => { self.cc.dark = want; self.known.dark = true; }
                             Tile::Focus | Tile::Airplane => {}
@@ -486,6 +499,17 @@ impl State {
                                 .map_err(control_err)?;
                             executed = outcome.executed;
                             self.cc.toggle(tile);
+                            if tile == Tile::Wifi && self.cc.network_state != NetworkState::Ethernet {
+                                self.cc.network_state = if want {
+                                    if self.cc.network_state == NetworkState::Unavailable {
+                                        NetworkState::Unavailable
+                                    } else {
+                                        NetworkState::WifiDisconnected
+                                    }
+                                } else {
+                                    NetworkState::Off
+                                };
+                            }
                             self.bump();
                         }
                     }

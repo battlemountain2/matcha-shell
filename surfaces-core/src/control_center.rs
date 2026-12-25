@@ -95,9 +95,25 @@ pub enum Surface {
     Closed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NetworkState {
+    #[default]
+    Unknown,
+    WifiConnected,
+    /// Wi-Fi radio is on, but not connected to any wireless network.
+    WifiDisconnected,
+    /// Wired ethernet is connected while Wi-Fi is off/unavailable/disconnected.
+    Ethernet,
+    /// Wi-Fi radio is off and ethernet is not connected.
+    Off,
+    /// No Wi-Fi device is available and ethernet is not connected.
+    Unavailable,
+}
+
 #[derive(Clone, Debug)]
 pub struct ControlCenter {
     pub wifi: bool,
+    pub network_state: NetworkState,
     pub bluetooth: bool,
     /// Focus == Do Not Disturb. Notifications read this same flag.
     pub focus: bool,
@@ -108,13 +124,23 @@ pub struct ControlCenter {
     wifi_before_airplane: Option<bool>,
     bluetooth_before_airplane: Option<bool>,
     pub brightness: f32, // 0..=1
+    pub brightness_known: bool,
     pub volume: f32,     // 0..=1
+    pub volume_known: bool,
     pub muted: bool,
+    pub muted_known: bool,
+    pub wifi_known: bool,
+    pub bluetooth_known: bool,
+    pub dark_known: bool,
     pub sound_output_name: String,
     /// Keyboard backlight 0..=1; None = unknown or absent (check `keyboard_state`).
     pub keyboard_backlight: Option<f32>,
     pub keyboard_state: KeyboardState,
     pub localsend_available: bool,
+    pub localsend_known: bool,
+    /// Whether hardware setters execute live (`Some(true)`), run in dry-run
+    /// (`Some(false)`), or have not been reported yet (`None`).
+    pub controls_live: Option<bool>,
     pub surface: Surface,
 }
 
@@ -132,6 +158,7 @@ impl Default for ControlCenter {
     fn default() -> Self {
         Self {
             wifi: true,
+            network_state: NetworkState::Unknown,
             bluetooth: true,
             focus: false,
             dark: true,
@@ -139,18 +166,46 @@ impl Default for ControlCenter {
             wifi_before_airplane: None,
             bluetooth_before_airplane: None,
             brightness: 0.72,
+            brightness_known: false,
             volume: 0.55,
+            volume_known: false,
             muted: false,
+            muted_known: false,
+            wifi_known: false,
+            bluetooth_known: false,
+            dark_known: false,
             sound_output_name: "Built-in Output".to_string(),
             keyboard_backlight: None,
             keyboard_state: KeyboardState::Unknown,
             localsend_available: false,
+            localsend_known: false,
+            controls_live: None,
             surface: Surface::Closed,
         }
     }
 }
 
 impl ControlCenter {
+    /// Honest subtitle for the Wi-Fi tile so wired ethernet or an
+    /// unavailable/unknown/disconnected radio never masquerades as "Connected"
+    /// or "On". Wired ethernet persists even when the Wi-Fi radio is off.
+    pub fn wifi_subtitle(&self) -> &'static str {
+        if self.network_state == NetworkState::Ethernet {
+            return "Ethernet";
+        }
+        if self.airplane {
+            return "Off";
+        }
+        match self.network_state {
+            NetworkState::WifiConnected => "Connected",
+            NetworkState::WifiDisconnected => "Not connected",
+            NetworkState::Ethernet => "Ethernet",
+            NetworkState::Off => "Off",
+            NetworkState::Unavailable => "Unavailable",
+            NetworkState::Unknown => "Unknown",
+        }
+    }
+
     pub fn is_on(&self, tile: Tile) -> bool {
         match tile {
             Tile::Wifi => self.wifi && !self.airplane,

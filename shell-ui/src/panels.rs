@@ -5,7 +5,7 @@
 //! (surfaces-core / settings-ui / launcher-extras) and emits a
 //! renderer `Surface` at the panel's logical size. main.rs offsets
 //! it inside the fullscreen catcher surface; blur region is the
-//! panel rect only, never the catcher. Glass 0.88, Geist/Maple by
+//! panel rect only, never the catcher. Calibrated glass 0.76, Geist/Maple by
 //! token, Matcha-owned icons only for shell surfaces.
 
 use matcha_launcher_extras::grid::AppGrid;
@@ -77,20 +77,44 @@ fn tile_icon(tile: Tile) -> PathBuf {
 }
 fn tile_state(cc: &ControlCenter, tile: Tile) -> &'static str {
     match tile {
-        Tile::Wifi => if cc.is_on(tile) { "Connected" } else { "Off" },
-        Tile::Bluetooth => if cc.is_on(tile) { "On" } else { "Off" },
+        Tile::Wifi => cc.wifi_subtitle(),
+        Tile::Bluetooth => {
+            if !cc.bluetooth_known { "Unknown" }
+            else if cc.is_on(tile) { "On" }
+            else { "Off" }
+        }
         Tile::Focus => if cc.is_on(tile) { "Personal" } else { "Off" },
-        Tile::Dark => if cc.is_on(tile) { "On" } else { "Off" },
+        Tile::Dark => {
+            if !cc.dark_known { "Unknown" }
+            else if cc.is_on(tile) { "On" }
+            else { "Off" }
+        }
         Tile::Airplane => if cc.is_on(tile) { "On" } else { "Off" },
     }
 }
+fn tile_visual_on(cc: &ControlCenter, tile: Tile) -> bool {
+    match tile {
+        Tile::Wifi => cc.wifi_known && cc.is_on(tile),
+        Tile::Bluetooth => cc.bluetooth_known && cc.is_on(tile),
+        Tile::Dark => cc.dark_known && cc.is_on(tile),
+        Tile::Focus | Tile::Airplane => cc.is_on(tile),
+    }
+}
 fn module(s: &mut Surface, r: Rect, radius: f32) {
-    // Elevation: soft shadow, 1px specular rim, translucent fill.
-    // Glass levels (Brayan: CC had no opacity feel): panel 0.70,
-    // modules white 0.10 over it, rim white 0.10.
-    s.quads.push(Quad::new(Rect::new(r.x, r.y + 2.0, r.w, r.h), radius, Color::hex(0x000000, 0.20), QuadKind::Solid));
-    s.quads.push(Quad::new(r, radius, Color::hex(0xffffff, 0.10), QuadKind::Solid));
-    s.quads.push(Quad::new(r.inset(1.0), radius - 1.0, Color::hex(0xffffff, 0.085), QuadKind::Solid));
+    // Airy card elevation: single subtle white wash (<=0.06, no full-interior
+    // black shadow) + top-edge specular hairline so cumulative glass opacity
+    // stays light over the panel blur.
+    s.quads.push(Quad::new(r, radius, Color::hex(0xffffff, matcha_theme::PANEL_CARD_ALPHA), QuadKind::Solid));
+    let rim_x = r.x + radius.min(r.w * 0.45);
+    let rim_w = (r.w - 2.0 * radius.min(r.w * 0.45)).max(0.0);
+    if rim_w > 2.0 {
+        s.quads.push(Quad::new(
+            Rect::new(rim_x, r.y + 0.5, rim_w, 1.0),
+            0.0,
+            Color::hex(0xffffff, matcha_theme::PANEL_CARD_BORDER_ALPHA),
+            QuadKind::Hairline,
+        ));
+    }
 }
 fn glyph_circle(s: &mut Surface, cx: f32, cy: f32, d: f32, icon: &str, on: bool) {
     let r = Rect::new(cx - d / 2.0, cy - d / 2.0, d, d);
@@ -104,23 +128,21 @@ fn glyph_circle(s: &mut Surface, cx: f32, cy: f32, d: f32, icon: &str, on: bool)
 }
 
 /// Control center 420x510: macOS pill modules at compact scale,
-/// translucent panel glass (0.70 + Umbriel blur) so wallpaper tint
-/// actually reads, capsule sliders, media card, Edit Controls.
+/// calibrated panel glass (0.76 + Umbriel blur, solid 1.0 toggle) with
+/// non-stacked translucent cards, capsule sliders, media card, Edit Controls.
 pub fn control_center(cc: &ControlCenter, solid: bool) -> Surface {
     let l = layout();
-    // Custom panel glass: rim + 0.70 alpha (0.88 read as opaque slab).
+    // Single panel glass slab (no underlying solid white sheet so glass
+    // stays genuinely translucent like launcher/clipboard/Raycast refs).
     let panel = Rect::new(0.0, 0.0, l.panel.w, l.panel.h);
     let mut s = Surface { logical_size: (l.panel.w, l.panel.h),
         exclusive_zone: -1, input_regions: vec![panel], ..Default::default() };
     if !solid { s.blur_regions.push(panel.inset(3.0)); }
-    s.quads.push(Quad::new(panel, 28.0, Color::hex(0xffffff, 0.14), QuadKind::Solid));
-    let mut glass = glass_color(solid);
-    if !solid { glass.3 = 0.70; }
-    s.quads.push(Quad::new(panel.inset(1.0), 27.0, glass, QuadKind::Glass));
+    s.quads.push(Quad::new(panel, 28.0, glass_color(solid), QuadKind::Glass));
     for (tile, gr) in &l.tiles {
         let r = Rect::new(gr.x, gr.y, gr.w, gr.h);
         module(&mut s, r, 32.0);
-        let on = cc.is_on(*tile);
+        let on = tile_visual_on(cc, *tile);
         glyph_circle(&mut s, r.x + 32.0, r.y + 32.0, 42.0,
                      tile_icon(*tile).file_name().unwrap().to_str().unwrap(), on);
         s.texts.push(TextItem::new(r.x + 64.0, r.y + 14.0, r.w - 72.0, tile.label(), 13.5, primary()).weight(600));
@@ -140,27 +162,38 @@ pub fn control_center(cc: &ControlCenter, solid: bool) -> Surface {
         else { s.icons.push(IconItem::new(Rect::new(cx - 11.0, m.y + 91.0, 22.0, 22.0), owned_icon(icon)).tinted(secondary()).headroom(2.0)); }
     }
     // Capsule sliders (macOS): label row, 26px capsule, fill + icon
-    // inside left, percent inside right. No skinny wire track.
+    // inside left, percent inside right. Unavailable sliders render
+    // distinctly disabled with no fake level fill.
     let slider = |s: &mut Surface, card: surfaces_core::geometry::Rect,
-                  track: surfaces_core::geometry::Rect, label: &str, icon: &str, value: f32| {
+                  track: surfaces_core::geometry::Rect, label: &str, icon: &str,
+                  value: f32, known: bool| {
         let card = Rect::new(card.x, card.y, card.w, card.h);
         module(s, card, 24.0);
-        s.texts.push(TextItem::new(card.x + 18.0, card.y + 8.0, 160.0, label, 13.5, primary()).weight(600));
+        let label_color = if known { primary() } else { secondary().with_alpha(0.70) };
+        s.texts.push(TextItem::new(card.x + 18.0, card.y + 8.0, 160.0, label, 13.5, label_color).weight(600));
         let track = Rect::new(track.x, track.y, track.w, track.h);
-        s.quads.push(Quad::new(track, 13.0, Color::hex(0x000000, 0.28), QuadKind::Solid));
-        let fill = slider_fill(surfaces_core::geometry::Rect::new(track.x, track.y, track.w, track.h), value);
-        if fill.w > 26.0 {
-            s.quads.push(Quad::new(Rect::new(fill.x, fill.y, fill.w, fill.h), 13.0,
-                                   Color::hex(0xdfe8d2, 0.95), QuadKind::Solid));
+        let track_alpha = if known { 0.28 } else { 0.16 };
+        s.quads.push(Quad::new(track, 13.0, Color::hex(0x000000, track_alpha), QuadKind::Solid));
+        if known {
+            let fill = slider_fill(surfaces_core::geometry::Rect::new(track.x, track.y, track.w, track.h), value);
+            if fill.w > 26.0 {
+                s.quads.push(Quad::new(Rect::new(fill.x, fill.y, fill.w, fill.h), 13.0,
+                                       Color::hex(0xdfe8d2, 0.95), QuadKind::Solid));
+            }
+            let icon_tint = if value > 0.08 { Color::hex(0x2a3324, 1.0) } else { primary() };
+            s.icons.push(IconItem::new(Rect::new(track.x + 10.0, track.y + 4.0, 18.0, 18.0), owned_icon(icon)).tinted(icon_tint).headroom(2.0));
+            let pct = format!("{}%", (value * 100.0).round() as i32);
+            let pct_color = if value > 0.88 { Color::hex(0x2a3324, 1.0) } else { secondary() };
+            s.texts.push(TextItem::new(track.right() - 56.0, track.y + 6.0, 44.0, &pct, 12.0, pct_color).weight(500).right());
+        } else {
+            s.icons.push(IconItem::new(Rect::new(track.x + 10.0, track.y + 4.0, 18.0, 18.0), owned_icon(icon)).tinted(secondary().with_alpha(0.55)).headroom(2.0));
+            s.texts.push(TextItem::new(track.right() - 96.0, track.y + 6.0, 84.0, "Unavailable", 11.5, secondary().with_alpha(0.75)).weight(500).right());
         }
-        let icon_tint = if value > 0.08 { Color::hex(0x2a3324, 1.0) } else { primary() };
-        s.icons.push(IconItem::new(Rect::new(track.x + 10.0, track.y + 4.0, 18.0, 18.0), owned_icon(icon)).tinted(icon_tint).headroom(2.0));
-        let pct = format!("{}%", (value * 100.0).round() as i32);
-        let pct_color = if value > 0.88 { Color::hex(0x2a3324, 1.0) } else { secondary() };
-        s.texts.push(TextItem::new(track.right() - 56.0, track.y + 6.0, 44.0, &pct, 12.0, pct_color).weight(500).right());
     };
-    slider(&mut s, l.brightness_card, l.brightness_track, "Display", "cc-display.svg", cc.brightness);
-    slider(&mut s, l.volume_card, l.volume_track, "Sound", "cc-sound.svg", cc.effective_volume());
+    slider(&mut s, l.brightness_card, l.brightness_track, "Display", "cc-display.svg",
+           cc.brightness, cc.brightness_known);
+    slider(&mut s, l.volume_card, l.volume_track, "Sound", "cc-sound.svg",
+           cc.effective_volume(), cc.volume_known);
     // Keyboard + LocalSend pills, same grammar as tiles. Subtitles
     // are real state: backlight level / hardware absence, LocalSend
     // installed or not.
@@ -171,16 +204,18 @@ pub fn control_center(cc: &ControlCenter, solid: bool) -> Surface {
         (KeyboardState::Absent, _) => "No backlight".to_string(),
         (KeyboardState::Unknown, _) | (KeyboardState::Known, None) => "Unknown".to_string(),
     };
-    let localsend_sub = if cc.localsend_available {
+    let localsend_sub = if !cc.localsend_known {
+        "Unknown"
+    } else if cc.localsend_available {
         "Share nearby"
     } else {
         "Not installed"
     };
     for (card, icon, title, sub, on) in [
         (l.keyboard_card, "cc-keyboard.svg", "Keyboard", keyboard_sub.as_str(),
-         cc.keyboard_backlight.is_some_and(|v| v > 0.0)),
+         cc.keyboard_state == KeyboardState::Known && cc.keyboard_backlight.is_some_and(|v| v > 0.0)),
         (l.localsend_card, "cc-localsend.svg", "LocalSend", localsend_sub,
-         cc.localsend_available),
+         cc.localsend_known && cc.localsend_available),
     ] {
         let r = Rect::new(card.x, card.y, card.w, card.h);
         module(&mut s, r, 32.0);
@@ -191,6 +226,10 @@ pub fn control_center(cc: &ControlCenter, solid: bool) -> Surface {
     let e = Rect::new(l.edit_pill.x, l.edit_pill.y, l.edit_pill.w, l.edit_pill.h);
     module(&mut s, e, 17.0);
     s.texts.push(TextItem::new(e.x, e.y + 9.0, e.w, "Edit Controls", 12.5, secondary()).weight(500).center());
+    if cc.controls_live == Some(false) {
+        s.texts.push(TextItem::new(16.0, e.y + 10.0, e.x - 24.0, "Dry-run", 11.0,
+                                   secondary().with_alpha(0.72)).mono());
+    }
     s
 }
 
@@ -243,9 +282,9 @@ pub fn notifications_with_prompt(
         if y + 76.0 > h - 48.0 { break; }
         let card = Rect::new(16.0, y, w - 32.0, 76.0);
         let fill = if i == selected {
-            Color::hex(0xffffff, 0.11)
+            Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA)
         } else {
-            Color::hex(0xffffff, 0.06)
+            Color::hex(0xffffff, matcha_theme::PANEL_CARD_ALPHA)
         };
         s.quads.push(Quad::new(card, 18.0, fill, QuadKind::Solid));
         s.icons.push(IconItem::new(Rect::new(card.x + 14.0, card.y + 14.0, 28.0, 28.0),
@@ -258,7 +297,7 @@ pub fn notifications_with_prompt(
     }
     s.texts.push(TextItem::new(24.0, h - 34.0, w - 48.0,
                                "Mod+K  Copy \u{b7} Dismiss \u{b7} Clear", 11.0,
-                               secondary().with_alpha(0.65)).mono());
+                               secondary().with_alpha(0.80)).mono());
     s
 }
 
@@ -545,9 +584,9 @@ pub fn overview(windows: &[WindowInfo], workspace: u32, source: &str,
         let y = 112.0 + row * 128.0;
         let card = Rect::new(x, y, card_w, 112.0);
         let fill = if i == selected {
-            Color::hex(0xffffff, 0.11)
+            Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA)
         } else {
-            Color::hex(0xffffff, 0.06)
+            Color::hex(0xffffff, matcha_theme::PANEL_CARD_ALPHA)
         };
         s.quads.push(Quad::new(card, 16.0, fill, QuadKind::Solid));
         s.texts.push(TextItem::new(x + 16.0, y + 14.0, card_w - 32.0,
@@ -565,7 +604,7 @@ pub fn overview(windows: &[WindowInfo], workspace: u32, source: &str,
     }
     s.texts.push(TextItem::new(24.0, h - 34.0, 500.0,
                                &format!("windows: {source}"), 11.0,
-                               secondary().with_alpha(0.65)).mono());
+                               secondary().with_alpha(0.80)).mono());
     s
 }
 
@@ -694,12 +733,12 @@ pub fn modk_menu_titled(actions: &[Action], selected: usize, panel_w: f32, panel
     let lay = modk_layout(actions, selected, panel_w, panel_h);
     let Rect { x: dx, y: dy, w, h } = lay.rect;
     let mut s = panel_surface(w, h, solid, 20.0);
-    if let Some(g) = s.quads.first_mut() { g.color.3 = if solid { 1.0 } else { 0.97 }; }
+    // Keep Mod+K in the same glass material family as panels (GLASS_OPACITY / solid 1.0).
     s.logical_size = (panel_w, panel_h);
     s.offset(dx, dy);
     s.input_regions = vec![lay.rect];
     s.blur_regions = if solid { vec![] } else { vec![lay.rect.inset(3.0)] };
-    s.quads.push(Quad::new(lay.rect, 20.0, Color::hex(0xffffff, 0.045), QuadKind::Solid));
+    s.quads.push(Quad::new(lay.rect, 20.0, Color::hex(0xffffff, matcha_theme::PANEL_CARD_ALPHA), QuadKind::Solid));
     let title = heading.filter(|t| !t.is_empty()).unwrap_or("Actions");
     s.texts.push(TextItem::new(dx + 24.0, dy + 16.0, w - 120.0, &trunc(title, 30), 12.0, secondary()).weight(600));
     if lay.can_scroll_up || lay.can_scroll_down {
@@ -715,14 +754,14 @@ pub fn modk_menu_titled(actions: &[Action], selected: usize, panel_w: f32, panel
         let y = row_rect.y;
         if a.separator_before && *i > lay.start {
             s.quads.push(Quad::new(Rect::new(dx + 16.0, y - 2.0, w - 32.0, 1.0), 0.0,
-                                   edge_color().with_alpha(0.3), QuadKind::Hairline));
+                                   edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
         }
         let is_danger = is_destructive_action(a);
         if *i == selected {
             let fill = if is_danger {
                 Color::hex(0xec877d, 0.16)
             } else {
-                Color::hex(0xffffff, 0.11)
+                Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA)
             };
             s.quads.push(Quad::new(*row_rect, 12.0, fill, QuadKind::Selection));
         }
@@ -744,14 +783,14 @@ pub fn modk_menu_titled(actions: &[Action], selected: usize, panel_w: f32, panel
         }
     }
     s.quads.push(Quad::new(Rect::new(dx, dy + h - 48.0, w, 1.0), 0.0,
-                           edge_color().with_alpha(0.3), QuadKind::Hairline));
+                           edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
     let hint = if lay.can_scroll_down {
         "Type to jump · Scroll for more"
     } else {
         "Type a letter to jump"
     };
     s.texts.push(TextItem::new(dx + 24.0, dy + h - 34.0, w - 48.0,
-                               hint, 12.5, secondary().with_alpha(0.8)));
+                               hint, 12.5, secondary().with_alpha(0.86)));
     s
 }
 
@@ -761,7 +800,7 @@ pub fn modk_menu_titled(actions: &[Action], selected: usize, panel_w: f32, panel
 /// footer primary pill. One geometry for every page so symmetry and
 /// typography cannot drift per page: 24px side pads both sides,
 /// chips end flush at x=856, list text at x=68 like root rows,
-/// title 14/500 + subtitle 13 secondary on one baseline, glass 0.88.
+/// title 14/500 + subtitle 13 secondary on one baseline, glass 0.76.
 /// Widgets stay root-only; sub-pages are list + detail, no cards.
 pub const PAGE_W: f32 = 880.0;
 pub const PAGE_H: f32 = 560.0;
@@ -949,19 +988,19 @@ pub fn launcher_page_with_prompt(
             s.quads.push(Quad::new(Rect::new(72.0, 78.0, 2.0, 24.0), 1.0,
                                    accent(), QuadKind::Solid));
             s.texts.push(TextItem::new(82.0, 80.0, 700.0, sp.placeholder, 16.0,
-                                       secondary().with_alpha(0.8)));
+                                       secondary().with_alpha(0.86)));
         }
         None => {
             s.texts.push(TextItem::new(72.0, 80.0, 760.0, query, 16.0, primary()).weight(500));
         }
     }
     s.quads.push(Quad::new(Rect::new(0.0, 128.0, PAGE_W, 1.0), 0.0,
-                           edge_color().with_alpha(0.3), QuadKind::Hairline));
+                           edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
 
     let has_detail = page_has_detail(page);
     if has_detail {
         s.quads.push(Quad::new(Rect::new(536.0, 128.0, 1.0, PAGE_FOOTER_Y - 140.0), 0.0,
-                               edge_color().with_alpha(0.3), QuadKind::Hairline));
+                               edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
     }
     if rows.is_empty() {
         // Empty state optically centered in the content area.
@@ -977,7 +1016,7 @@ pub fn launcher_page_with_prompt(
             let i = start + vi;
             let cell = emoji_cell_rect(vi);
             if i == selected {
-                s.quads.push(Quad::new(cell, 14.0, Color::hex(0xffffff, 0.11),
+                s.quads.push(Quad::new(cell, 14.0, Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA),
                                        QuadKind::Selection));
             }
             let glyph = row.copy_text.as_deref().unwrap_or("");
@@ -1010,7 +1049,7 @@ pub fn launcher_page_with_prompt(
             let y = row_rect.y;
             if i == selected {
                 s.quads.push(Quad::new(row_rect, 12.0,
-                                       Color::hex(0xffffff, 0.11), QuadKind::Selection));
+                                       Color::hex(0xffffff, matcha_theme::PANEL_SELECTION_ALPHA), QuadKind::Selection));
             }
             if row.icon.starts_with("cc-") {
                 s.quads.push(Quad::new(Rect::new(24.0, y + 6.0, 32.0, 32.0), 8.0,
@@ -1126,7 +1165,7 @@ pub fn launcher_page_with_prompt(
                     s.texts.push(TextItem::new(dx + 108.0, my, dw - 108.0,
                         &trunc(v, 24), 13.0, primary()).right());
                     s.quads.push(Quad::new(Rect::new(dx, my + 24.0, dw, 1.0), 0.0,
-                        edge_color().with_alpha(0.22), QuadKind::Hairline));
+                        edge_color().with_alpha(matcha_theme::PANEL_SUBTLE_HAIRLINE_ALPHA), QuadKind::Hairline));
                     my += 36.0;
                 }
             }
@@ -1135,7 +1174,7 @@ pub fn launcher_page_with_prompt(
     // Footer: circular Actions button left, optional status pill, split Primary + Actions pills right.
     let fy = PAGE_FOOTER_Y;
     s.quads.push(Quad::new(Rect::new(0.0, fy - 12.0, PAGE_W, 1.0), 0.0,
-                           edge_color().with_alpha(0.3), QuadKind::Hairline));
+                           edge_color().with_alpha(matcha_theme::PANEL_HAIRLINE_ALPHA), QuadKind::Hairline));
     let menu_btn = matcha_render::scene::FOOTER_MENU_RECT;
     s.quads.push(Quad::new(menu_btn, 18.0,
                            Color::hex(0xffffff, 0.09), QuadKind::Dot));
@@ -1269,7 +1308,9 @@ mod page_scene_tests {
             let s = launcher_page(sp.id, &rows, 0, "", 0, false, None);
             let glass = &s.quads[0];
             assert_eq!(glass.kind, QuadKind::Glass, "{}", sp.title);
-            assert!((glass.color.3 - 0.88).abs() < 1e-6, "{} glass 0.88", sp.title);
+            // Brayan 2026-12-24: 0.88 too opaque vs Raycast; calibrated to GLASS_OPACITY (0.76).
+            assert!((glass.color.3 - matcha_theme::GLASS_OPACITY).abs() < 1e-6,
+                    "{} glass {}", sp.title, matcha_theme::GLASS_OPACITY);
             assert_eq!(glass.radius, 24.0);
             assert_eq!(s.blur_regions.len(), 1);
             // Chips flush to the right 24px pad; footer pill matches root.
@@ -1350,5 +1391,44 @@ mod page_scene_tests {
         for r in &pill_rights {
             assert!((r - pill_rights[0]).abs() < 0.01, "alias badges misaligned: {pill_rights:?}");
         }
+    }
+
+    #[test]
+    fn control_center_wifi_ethernet_and_keyboard_absent_labels() {
+        let mut cc = ControlCenter::default();
+        cc.wifi = false;
+        cc.wifi_known = true;
+        cc.network_state = surfaces_core::control_center::NetworkState::Ethernet;
+        cc.keyboard_backlight = None;
+        cc.keyboard_state = KeyboardState::Absent;
+        cc.controls_live = Some(false);
+        let s = control_center(&cc, false);
+        assert!(s.texts.iter().any(|t| t.text == "Ethernet"), "must surface Ethernet");
+        assert!(!s.texts.iter().any(|t| t.text == "Connected"), "must not fake Wi-Fi Connected");
+        assert!(s.texts.iter().any(|t| t.text == "No backlight"), "must surface absent keyboard");
+        assert!(s.texts.iter().any(|t| t.text == "Dry-run"), "must surface dry-run mode");
+        // Unknown brightness/volume must render Unavailable, never fake 72%/55%.
+        assert!(s.texts.iter().filter(|t| t.text == "Unavailable").count() >= 2,
+                "unknown sliders must render Unavailable");
+        assert!(!s.texts.iter().any(|t| t.text == "72%" || t.text == "55%"),
+                "defaults must not masquerade as live readings");
+        // Single calibrated panel glass slab (no stacked white slab or full-interior black shadow).
+        assert_eq!(s.quads[0].kind, QuadKind::Glass);
+        assert!((s.quads[0].color.3 - matcha_theme::GLASS_OPACITY).abs() < 1e-6);
+        assert!(!s.quads.iter().any(|q| q.kind == QuadKind::Solid
+            && q.color.0 == 0.0 && q.color.1 == 0.0 && q.color.2 == 0.0
+            && (q.color.3 - 0.16).abs() < 1e-4
+            && q.rect.h > 26.0),
+            "must not darken card interiors with full-size 0.16 black shadow");
+        assert_eq!(control_center(&cc, true).quads[0].color.3, 1.0, "solid toggle 1.0");
+
+        // Unknown Wi-Fi renders "Unknown" rather than "On"/"Off".
+        let unknown_cc = ControlCenter::default();
+        let su = control_center(&unknown_cc, false);
+        assert!(su.texts.iter().any(|t| t.text == "Unknown"));
+        assert!(!su.texts.iter().any(|t| t.text == "On"));
+        // Mod+K uses the same GLASS_OPACITY material family.
+        let mk = modk_menu(&[], 0, PAGE_W, PAGE_H, false);
+        assert!((mk.quads[0].color.3 - matcha_theme::GLASS_OPACITY).abs() < 1e-6);
     }
 }

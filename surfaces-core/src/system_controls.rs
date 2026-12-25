@@ -9,22 +9,32 @@
 //! also be read through the xdg-desktop-portal Settings D-Bus API
 //! (`busctl --user`) when gsettings is absent.
 //!
-//! Safety gate: nothing executes unless the process opted in with
-//! `MATCHA_CONTROLS=live` (set by the matcha autostart, never on the
-//! VM) or a test injected a mock runner. The default is dry-run:
-//! setters report the argv they *would* run and touch nothing, so the
-//! VM, tests, and proof renders can never change a live system.
+//! Safety gate (dry-run contract):
+//! - Mutating commands (`Runner::run`, `Runner::spawn_detached`) NEVER
+//!   execute unless the process opted in with exact `MATCHA_CONTROLS=live`
+//!   (set by the matcha autostart, never on the VM) or a test injected a
+//!   mock runner. In dry-run mode, setters return the argv plan untouched.
+//! - Read-only snapshot probes (`Runner::run_readonly`) are permitted in
+//!   dry-run mode so Control Center reflects real hardware state instead of
+//!   defaults, **but only** for a closed allowlist of exact probe programs
+//!   and validated argument patterns enforced inside `SystemRunner`. Any
+//!   other program or argument list is rejected unconditionally.
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::control_center::Tile;
+use crate::control_center::{NetworkState, Tile};
 use crate::geometry::clamp01;
 
 pub const LIVE_ENV: &str = "MATCHA_CONTROLS";
 const TIMEOUT: Duration = Duration::from_secs(3);
+const DDC_TIMEOUT: Duration = Duration::from_millis(1200);
+const DDC_DEADLINE_BUDGET: Duration = Duration::from_millis(2400);
+const DDC_DETECT_TTL: Duration = Duration::from_secs(60);
+const DDC_ABSENT_TTL: Duration = Duration::from_secs(10);
+const SNAPSHOT_BUDGET: Duration = Duration::from_millis(2500);
 
 /// Exact live-gate predicate: only `Some("live")` enables real execution.
 pub fn is_live_env_value(val: Option<&str>) -> bool {
@@ -68,12 +78,105 @@ pub struct Output {
 /// to record calls without touching the machine.
 pub trait Runner: Send {
     fn run(&mut self, program: &str, args: &[&str]) -> Result<Output>;
+    fn run_with_timeout(&mut self, program: &str, args: &[&str], _timeout: Duration) -> Result<Output> {
+        self.run(program, args)
+    }
+    /// Execute a strictly read-only probe command. Unlike `run()`, the real
+    /// system runner permits allowlisted probe patterns even when
+    /// `MATCHA_CONTROLS!=live` so the control-center snapshot reflects real
+    /// hardware state in dry-run mode. Non-allowlisted commands are rejected
+    /// unconditionally by `SystemRunner`. Test runners default to `run()`.
+    fn run_readonly(&mut self, program: &str, args: &[&str]) -> Result<Output> {
+        self.run(program, args)
+    }
+    fn run_readonly_with_timeout(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        _timeout: Duration,
+    ) -> Result<Output> {
+        self.run_readonly(program, args)
+    }
     fn spawn_detached(&mut self, program: &str, args: &[&str]) -> Result<()>;
     fn which(&mut self, program: &str) -> bool;
     /// Only the real system runner may fall back to reading real hardware
     /// state from sysfs (`crate::probe`); injected test runners must stay
     /// hermetic so tests never observe the host machine.
     fn reads_real_hardware(&self) -> bool { false }
+}
+
+/// Validate a positive decimal display number for `ddcutil --display <N>`.
+fn is_valid_display_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u32>().is_ok_and(|n| n > 0)
+}
+
+/// Validate a backlight/LED device identifier for `brightnessctl -d <dev>`.
+fn is_valid_device_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+/// Closed allowlist of strictly read-only probe commands permitted via
+/// `SystemRunner::run_readonly` regardless of `MATCHA_CONTROLS`.
+fn is_allowed_readonly(program: &str, args: &[&str]) -> bool {
+    match (program, args) {
+        ("brightnessctl", ["-c", "backlight", "-m", "info"]) => true,
+        ("brightnessctl", ["-c", "backlight", "--list", "-m"]) => true,
+        ("brightnessctl", ["--list", "-m"]) => true,
+        ("brightnessctl", ["-d", dev, "-m", "info"]) => is_valid_device_id(dev),
+        ("ddcutil", ["detect"]) => true,
+        ("ddcutil", ["--display", disp, "getvcp", "10"]) => is_valid_display_id(disp),
+        ("pactl", ["get-sink-mute", "@DEFAULT_SINK@"]) => true,
+        ("pactl", ["get-sink-volume", "@DEFAULT_SINK@"]) => true,
+        ("nmcli", ["radio", "wifi"]) => true,
+        ("nmcli", ["-t", "-f", "TYPE,STATE", "device", "status"]) => true,
+        ("rfkill", ["list", "wlan"]) => true,
+        ("bluetoothctl", ["show"]) => true,
+        ("gsettings", ["get", "org.gnome.desktop.interface", "color-scheme"]) => true,
+        (
+            "busctl",
+            [
+                "--user",
+                "call",
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.Settings",
+                "ReadOne",
+                "ss",
+                "org.freedesktop.appearance",
+                "color-scheme",
+            ],
+        ) => true,
+        ("flatpak", ["list", "--app", "--columns=application"]) => true,
+        _ => false,
+    }
+}
+
+fn remaining_budget(deadline: Instant, cap: Duration) -> Result<Duration> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(ControlError::Failed("deadline budget exceeded".into()));
+    }
+    Ok(rem.min(cap))
+}
+
+fn is_no_backlight_error(err: &ControlError) -> bool {
+    match err {
+        ControlError::Unavailable(_) => true,
+        ControlError::Failed(msg) => {
+            let low = msg.to_lowercase();
+            low.contains("no devices")
+                || low.contains("no backlight")
+                || low.contains("not found")
+                || low.contains("can't find")
+                || low.contains("no such device")
+        }
+        ControlError::Parse(_) => false,
+    }
 }
 
 struct SystemRunner;
@@ -87,10 +190,6 @@ fn build_command(program: &str, args: &[&str]) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
-}
-
-fn wait_timeout(child: Child, program: &str) -> Result<Output> {
-    wait_timeout_with(child, program, TIMEOUT)
 }
 
 fn wait_timeout_with(mut child: Child, program: &str, timeout: Duration) -> Result<Output> {
@@ -146,6 +245,9 @@ fn wait_timeout_with(mut child: Child, program: &str, timeout: Duration) -> Resu
 impl Runner for SystemRunner {
     fn reads_real_hardware(&self) -> bool { true }
     fn run(&mut self, program: &str, args: &[&str]) -> Result<Output> {
+        self.run_with_timeout(program, args, TIMEOUT)
+    }
+    fn run_with_timeout(&mut self, program: &str, args: &[&str], timeout: Duration) -> Result<Output> {
         if !env_is_live() {
             return Err(ControlError::Unavailable(
                 "live controls disabled (MATCHA_CONTROLS!=live)".into()));
@@ -153,7 +255,27 @@ impl Runner for SystemRunner {
         let child = build_command(program, args)
             .spawn()
             .map_err(|e| ControlError::Unavailable(format!("{program}: {e}")))?;
-        wait_timeout(child, program)
+        wait_timeout_with(child, program, timeout)
+    }
+    fn run_readonly(&mut self, program: &str, args: &[&str]) -> Result<Output> {
+        self.run_readonly_with_timeout(program, args, TIMEOUT)
+    }
+    fn run_readonly_with_timeout(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<Output> {
+        if !is_allowed_readonly(program, args) {
+            return Err(ControlError::Unavailable(format!(
+                "readonly allowlist rejected: {}",
+                argv_string(program, args)
+            )));
+        }
+        let child = build_command(program, args)
+            .spawn()
+            .map_err(|e| ControlError::Unavailable(format!("{program}: {e}")))?;
+        wait_timeout_with(child, program, timeout)
     }
     fn spawn_detached(&mut self, program: &str, args: &[&str]) -> Result<()> {
         if !env_is_live() {
@@ -326,6 +448,7 @@ pub struct Snapshot {
     pub volume: Option<f32>,
     pub muted: Option<bool>,
     pub wifi: Option<bool>,
+    pub network_state: NetworkState,
     pub bluetooth: Option<bool>,
     pub dark: Option<bool>,
     pub keyboard: Option<f32>,
@@ -338,10 +461,26 @@ pub struct Snapshot {
     pub localsend_known: bool,
 }
 
+#[derive(Clone, Debug)]
+enum DdcCache {
+    Unknown,
+    Absent { probed_at: Instant },
+    Present { ids: Vec<u32>, probed_at: Instant },
+}
+
 pub struct Controls {
     runner: Box<dyn Runner>,
     live: bool,
     keyboard_device: Option<Option<String>>,
+    /// Cached `ddcutil detect` display numbers with freshness TTL.
+    ddc_displays: DdcCache,
+    /// Cached max value from `getvcp 10` per DDC/CI display number.
+    ddc_max: HashMap<u32, u32>,
+    /// Last snapshot returned (used for remaining fields when a snapshot
+    /// hits `SNAPSHOT_BUDGET`).
+    last_snapshot: Option<Snapshot>,
+    /// Active shared deadline while executing `snapshot_with_budget`.
+    snapshot_deadline: Option<Instant>,
 }
 
 impl Default for Controls {
@@ -349,12 +488,29 @@ impl Default for Controls {
 }
 
 impl Controls {
-    /// Safe default: plan only, execute nothing.
+    /// Safe default: plan only, execute nothing (allowlisted read-only probes
+    /// still run during snapshot).
     pub fn dry_run() -> Self {
-        Self { runner: Box::new(SystemRunner), live: false, keyboard_device: None }
+        Self {
+            runner: Box::new(SystemRunner),
+            live: false,
+            keyboard_device: None,
+            ddc_displays: DdcCache::Unknown,
+            ddc_max: HashMap::new(),
+            last_snapshot: None,
+            snapshot_deadline: None,
+        }
     }
     fn live() -> Self {
-        Self { runner: Box::new(SystemRunner), live: true, keyboard_device: None }
+        Self {
+            runner: Box::new(SystemRunner),
+            live: true,
+            keyboard_device: None,
+            ddc_displays: DdcCache::Unknown,
+            ddc_max: HashMap::new(),
+            last_snapshot: None,
+            snapshot_deadline: None,
+        }
     }
     /// Live only when the autostart opted in with exact `MATCHA_CONTROLS=live`.
     pub fn from_env() -> Self {
@@ -371,12 +527,79 @@ impl Controls {
     /// Inject a runner (tests). `SystemRunner` is crate-private, so external
     /// callers cannot bypass `MATCHA_CONTROLS=live`.
     pub fn with_runner(runner: Box<dyn Runner>, live: bool) -> Self {
-        Self { runner, live, keyboard_device: None }
+        Self {
+            runner,
+            live,
+            keyboard_device: None,
+            ddc_displays: DdcCache::Unknown,
+            ddc_max: HashMap::new(),
+            last_snapshot: None,
+            snapshot_deadline: None,
+        }
     }
     pub fn is_live(&self) -> bool { self.live }
 
     fn run_ok(&mut self, program: &str, args: &[&str]) -> Result<Output> {
         let out = self.runner.run(program, args)?;
+        if out.success {
+            Ok(out)
+        } else {
+            let msg = out.stderr.trim();
+            let msg: String = msg.chars().take(200).collect();
+            Err(ControlError::Failed(format!(
+                "{}: {}", argv_string(program, args),
+                if msg.is_empty() { "exit failure" } else { &msg })))
+        }
+    }
+
+    fn run_ok_with_deadline(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        deadline: Instant,
+        cap: Duration,
+    ) -> Result<Output> {
+        let timeout = remaining_budget(deadline, cap)?;
+        let out = self.runner.run_with_timeout(program, args, timeout)?;
+        if out.success {
+            Ok(out)
+        } else {
+            let msg = out.stderr.trim();
+            let msg: String = msg.chars().take(200).collect();
+            Err(ControlError::Failed(format!(
+                "{}: {}", argv_string(program, args),
+                if msg.is_empty() { "exit failure" } else { &msg })))
+        }
+    }
+
+    fn run_readonly_ok(&mut self, program: &str, args: &[&str]) -> Result<Output> {
+        let out = if let Some(deadline) = self.snapshot_deadline {
+            let cap = if program == "ddcutil" { DDC_TIMEOUT } else { TIMEOUT };
+            let timeout = remaining_budget(deadline, cap)?;
+            self.runner.run_readonly_with_timeout(program, args, timeout)?
+        } else {
+            self.runner.run_readonly(program, args)?
+        };
+        if out.success {
+            Ok(out)
+        } else {
+            let msg = out.stderr.trim();
+            let msg: String = msg.chars().take(200).collect();
+            Err(ControlError::Failed(format!(
+                "{}: {}", argv_string(program, args),
+                if msg.is_empty() { "exit failure" } else { &msg })))
+        }
+    }
+
+    fn run_readonly_ok_with_deadline(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        deadline: Instant,
+        cap: Duration,
+    ) -> Result<Output> {
+        let timeout = remaining_budget(deadline, cap)?;
+        let out = self.runner.run_readonly_with_timeout(program, args, timeout)?;
         if out.success {
             Ok(out)
         } else {
@@ -425,51 +648,235 @@ impl Controls {
         crate::probe::wifi_rfkill()
             .ok_or_else(|| ControlError::Unavailable("no wireless".into()))
     }
+    fn probe_ethernet_up(&self) -> Option<bool> {
+        if !self.runner.reads_real_hardware() {
+            return None;
+        }
+        crate::probe::ethernet_up()
+    }
 
     // ------------------------------------------------------------ display
-    pub fn brightness(&mut self) -> Result<f32> {
-        if !self.live {
-            return self.probe_brightness();
-        }
-        match self.run_ok("brightnessctl", &["-c", "backlight", "-m", "info"]) {
-            Ok(out) if parse_backlight_device(&out.stdout).is_some() => {
-                parse_brightnessctl_percent(&out.stdout)
+    fn invalidate_ddc_cache(&mut self) {
+        self.ddc_displays = DdcCache::Unknown;
+        self.ddc_max.clear();
+    }
+
+    fn ddc_displays(&mut self, deadline: Instant) -> Result<Vec<u32>> {
+        match &self.ddc_displays {
+            DdcCache::Present { ids, probed_at } if probed_at.elapsed() < DDC_DETECT_TTL => {
+                return Ok(ids.clone());
             }
-            // Read-only sysfs probe still works without brightnessctl (backlight class only).
-            _ => self.probe_brightness(),
+            DdcCache::Absent { probed_at } if probed_at.elapsed() < DDC_ABSENT_TTL => {
+                return Err(ControlError::Unavailable("no DDC/CI display".into()));
+            }
+            _ => {}
         }
+        if !self.runner.which("ddcutil") {
+            self.ddc_displays = DdcCache::Absent { probed_at: Instant::now() };
+            return Err(ControlError::Unavailable("no backlight device or ddcutil".into()));
+        }
+        let out = match self.run_readonly_ok_with_deadline("ddcutil", &["detect"], deadline, DDC_TIMEOUT) {
+            Ok(out) => out,
+            Err(e) => {
+                self.invalidate_ddc_cache();
+                return Err(e);
+            }
+        };
+        let found = parse_ddcutil_displays(&out.stdout);
+        if found.is_empty() {
+            self.ddc_displays = DdcCache::Absent { probed_at: Instant::now() };
+            self.ddc_max.clear();
+            Err(ControlError::Unavailable("no DDC/CI display".into()))
+        } else {
+            self.ddc_max.retain(|k, _| found.contains(k));
+            self.ddc_displays = DdcCache::Present { ids: found.clone(), probed_at: Instant::now() };
+            Ok(found)
+        }
+    }
+
+    fn ddc_get_vcp(&mut self, disp: u32, deadline: Instant) -> Result<(u32, u32)> {
+        let disp_arg = disp.to_string();
+        let out = self.run_readonly_ok_with_deadline(
+            "ddcutil",
+            &["--display", &disp_arg, "getvcp", "10"],
+            deadline,
+            DDC_TIMEOUT,
+        ).map_err(|e| {
+            self.ddc_max.remove(&disp);
+            e
+        })?;
+        let (cur, max) = parse_ddcutil_vcp_brightness(&out.stdout).map_err(|e| {
+            self.ddc_max.remove(&disp);
+            e
+        })?;
+        self.ddc_max.insert(disp, max);
+        Ok((cur, max))
+    }
+
+    fn ddc_brightness_with_deadline(&mut self, deadline: Instant) -> Result<f32> {
+        let displays = self.ddc_displays(deadline)?;
+        let primary = displays[0];
+        let (cur, max) = match self.ddc_get_vcp(primary, deadline) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.invalidate_ddc_cache();
+                return Err(e);
+            }
+        };
+        Ok(clamp01(cur as f32 / max as f32))
+    }
+
+    fn ddc_brightness(&mut self) -> Result<f32> {
+        let deadline = Instant::now() + DDC_DEADLINE_BUDGET;
+        self.ddc_brightness_with_deadline(deadline)
+    }
+
+    fn set_ddc_brightness(&mut self, v: f32) -> Result<Outcome> {
+        let deadline = Instant::now() + DDC_DEADLINE_BUDGET;
+        let displays = self.ddc_displays(deadline)?;
+        let clamped = clamp01(v).max(0.05);
+        let mut plan = Vec::new();
+        let mut failures = Vec::new();
+        for &disp in &displays {
+            // Ensure each target display has its own known VCP max before writing.
+            let max = match self.ddc_max.get(&disp).copied() {
+                Some(m) if m > 0 => m,
+                _ => match self.ddc_get_vcp(disp, deadline) {
+                    Ok((_, m)) => m,
+                    Err(e) => {
+                        failures.push(format!("display {disp}: {e}"));
+                        continue;
+                    }
+                },
+            };
+            let raw = ((clamped * max as f32).round() as u32).clamp(1, max);
+            let disp_arg = disp.to_string();
+            let raw_arg = raw.to_string();
+            let args = ["--display", disp_arg.as_str(), "setvcp", "10", raw_arg.as_str()];
+            match self.run_ok_with_deadline("ddcutil", &args, deadline, DDC_TIMEOUT) {
+                Ok(_) => plan.push(argv_string("ddcutil", &args)),
+                Err(e) => {
+                    self.ddc_max.remove(&disp);
+                    failures.push(format!("display {disp}: {e}"));
+                }
+            }
+        }
+        if !failures.is_empty() {
+            // Invalidate cached detection so stale display numbers are re-probed.
+            self.invalidate_ddc_cache();
+            let prefix = if plan.is_empty() {
+                "ddc brightness failed".to_string()
+            } else {
+                format!("partial ddc brightness (succeeded: {})", plan.join(", "))
+            };
+            return Err(ControlError::Failed(format!(
+                "{prefix}; failed: {}",
+                failures.join("; ")
+            )));
+        }
+        Ok(Outcome::ran(plan))
+    }
+
+    fn brightness_with_deadline(&mut self, deadline: Option<Instant>) -> Result<f32> {
+        let mut confirmed_no_backlight = !self.runner.which("brightnessctl");
+        if !confirmed_no_backlight {
+            let info_res = match deadline {
+                Some(d) => self.run_readonly_ok_with_deadline(
+                    "brightnessctl",
+                    &["-c", "backlight", "-m", "info"],
+                    d,
+                    TIMEOUT,
+                ),
+                None => self.run_readonly_ok("brightnessctl", &["-c", "backlight", "-m", "info"]),
+            };
+            match info_res {
+                Ok(out) => {
+                    if parse_backlight_device(&out.stdout).is_some() {
+                        return parse_brightnessctl_percent(&out.stdout);
+                    }
+                    confirmed_no_backlight = true;
+                }
+                Err(e) => {
+                    if is_no_backlight_error(&e) {
+                        confirmed_no_backlight = true;
+                    } else if let Ok(v) = self.probe_brightness() {
+                        return Ok(v);
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        // Read-only sysfs probe works without brightnessctl (backlight class only).
+        if let Ok(v) = self.probe_brightness() {
+            return Ok(v);
+        }
+        if !confirmed_no_backlight {
+            return Err(ControlError::Unavailable("backlight probe failed".into()));
+        }
+        // Confirmed no /sys/class/backlight device (or brightnessctl missing): fall back to DDC/CI.
+        match deadline {
+            Some(d) => self.ddc_brightness_with_deadline(d.min(Instant::now() + DDC_DEADLINE_BUDGET)),
+            None => self.ddc_brightness(),
+        }
+    }
+
+    pub fn brightness(&mut self) -> Result<f32> {
+        self.brightness_with_deadline(None)
     }
     pub fn set_brightness(&mut self, v: f32) -> Result<Outcome> {
         // 5% floor mirrors the model: never black out the panel in use.
-        let pct = format!("{}%", (clamp01(v).max(0.05) * 100.0).round() as u32);
+        let clamped = clamp01(v).max(0.05);
+        let pct = format!("{}%", (clamped * 100.0).round() as u32);
         if !self.live {
+            if let DdcCache::Present { ids, .. } = &self.ddc_displays {
+                let mut plan = Vec::new();
+                for &disp in ids {
+                    if let Some(&max) = self.ddc_max.get(&disp) {
+                        let raw = ((clamped * max as f32).round() as u32).clamp(1, max);
+                        plan.push(format!("ddcutil --display {disp} setvcp 10 {raw}"));
+                    } else {
+                        plan.push(format!("ddcutil --display {disp} setvcp 10 <{pct} of max>"));
+                    }
+                }
+                return Ok(Outcome::dry(plan));
+            }
             return Ok(Outcome::dry(vec![
                 argv_string("brightnessctl", &["-c", "backlight", "set", &pct])
             ]));
         }
         // Explicitly verify a backlight-class device exists so an LED-only
         // machine never changes a keyboard/indicator LED as the display.
-        let list = self.run_ok("brightnessctl", &["-c", "backlight", "--list", "-m"])?;
-        if parse_backlight_device(&list.stdout).is_none() {
-            return Err(ControlError::Unavailable("no backlight device".into()));
+        // Only fall back to external DDC/CI monitors on confirmed absence or
+        // missing brightnessctl — never on a transient probe error.
+        if self.runner.which("brightnessctl") {
+            match self.run_ok("brightnessctl", &["-c", "backlight", "--list", "-m"]) {
+                Ok(list) => {
+                    if parse_backlight_device(&list.stdout).is_some() {
+                        return self.apply(("brightnessctl", vec!["-c", "backlight", "set", &pct]), None);
+                    }
+                    // Listing succeeded with no backlight device: confirmed absence.
+                }
+                Err(e) if is_no_backlight_error(&e) => {
+                    // Confirmed no backlight device or brightnessctl unavailable.
+                }
+                Err(e) => {
+                    // Transient probe error: do not redirect writes to external DDC monitors.
+                    return Err(e);
+                }
+            }
         }
-        self.apply(("brightnessctl", vec!["-c", "backlight", "set", &pct]), None)
+        self.set_ddc_brightness(v)
     }
 
     // -------------------------------------------------------------- audio
     pub fn muted(&mut self) -> Result<bool> {
-        if !self.live {
-            return Err(ControlError::Unavailable("dry-run".into()));
-        }
-        let mute = self.run_ok("pactl", &["get-sink-mute", "@DEFAULT_SINK@"])?;
+        let mute = self.run_readonly_ok("pactl", &["get-sink-mute", "@DEFAULT_SINK@"])?;
         parse_pactl_mute(&mute.stdout)
     }
     pub fn volume(&mut self) -> Result<(f32, bool)> {
-        if !self.live {
-            return Err(ControlError::Unavailable("dry-run".into()));
-        }
-        let vol = self.run_ok("pactl", &["get-sink-volume", "@DEFAULT_SINK@"])?;
-        let mute = self.run_ok("pactl", &["get-sink-mute", "@DEFAULT_SINK@"])?;
+        let vol = self.run_readonly_ok("pactl", &["get-sink-volume", "@DEFAULT_SINK@"])?;
+        let mute = self.run_readonly_ok("pactl", &["get-sink-mute", "@DEFAULT_SINK@"])?;
         Ok((parse_pactl_percent(&vol.stdout)?, parse_pactl_mute(&mute.stdout)?))
     }
     pub fn set_volume(&mut self, v: f32) -> Result<Outcome> {
@@ -497,15 +904,44 @@ impl Controls {
 
     // ------------------------------------------------------------- radios
     pub fn wifi(&mut self) -> Result<bool> {
-        if !self.live {
-            return self.probe_wifi();
-        }
-        match self.run_ok("nmcli", &["radio", "wifi"]) {
+        match self.run_readonly_ok("nmcli", &["radio", "wifi"]) {
             Ok(out) => parse_nmcli_radio(&out.stdout),
-            Err(_) => match self.run_ok("rfkill", &["list", "wlan"]) {
+            Err(_) => match self.run_readonly_ok("rfkill", &["list", "wlan"]) {
                 Ok(out) => parse_rfkill_wlan_unblocked(&out.stdout),
                 Err(_) => self.probe_wifi(),
             },
+        }
+    }
+    pub fn network_state(&mut self, wifi_radio: Option<bool>) -> NetworkState {
+        let dev = self
+            .run_readonly_ok("nmcli", &["-t", "-f", "TYPE,STATE", "device", "status"])
+            .ok()
+            .and_then(|out| parse_nmcli_device_status(&out.stdout));
+        let sysfs_eth_up = self.probe_ethernet_up() == Some(true);
+        let Some(dev) = dev else {
+            // Device status query failed or unparseable: preserve uncertainty
+            // rather than claiming Wi-Fi is disconnected without evidence.
+            return if sysfs_eth_up {
+                NetworkState::Ethernet
+            } else if wifi_radio == Some(false) {
+                NetworkState::Off
+            } else {
+                NetworkState::Unknown
+            };
+        };
+        let eth_up = dev.ethernet_connected || sysfs_eth_up;
+        if dev.wifi_connected && wifi_radio != Some(false) {
+            NetworkState::WifiConnected
+        } else if eth_up {
+            NetworkState::Ethernet
+        } else if dev.wifi_unavailable || !dev.wifi_present {
+            NetworkState::Unavailable
+        } else if wifi_radio == Some(true) {
+            NetworkState::WifiDisconnected
+        } else if wifi_radio == Some(false) {
+            NetworkState::Off
+        } else {
+            NetworkState::Unknown
         }
     }
     pub fn set_wifi(&mut self, on: bool) -> Result<Outcome> {
@@ -514,10 +950,7 @@ impl Controls {
             Some(("rfkill", vec![if on { "unblock" } else { "block" }, "wlan"])))
     }
     pub fn bluetooth(&mut self) -> Result<bool> {
-        if !self.live {
-            return Err(ControlError::Unavailable("dry-run".into()));
-        }
-        let out = self.run_ok("bluetoothctl", &["show"])?;
+        let out = self.run_readonly_ok("bluetoothctl", &["show"])?;
         parse_bluetooth_powered(&out.stdout)
     }
     pub fn set_bluetooth(&mut self, on: bool) -> Result<Outcome> {
@@ -755,11 +1188,8 @@ impl Controls {
 
     // ------------------------------------------------------- dark / focus
     pub fn dark(&mut self) -> Result<bool> {
-        if !self.live {
-            return Err(ControlError::Unavailable("dry-run".into()));
-        }
         if self.runner.which("gsettings") {
-            if let Ok(out) = self.run_ok("gsettings",
+            if let Ok(out) = self.run_readonly_ok("gsettings",
                 &["get", "org.gnome.desktop.interface", "color-scheme"]) {
                 if let Ok(dark) = parse_color_scheme(&out.stdout) {
                     return Ok(dark);
@@ -767,7 +1197,7 @@ impl Controls {
             }
         }
         // xdg-desktop-portal Settings over D-Bus: 1=dark, 2=light, 0=none.
-        let out = self.run_ok("busctl", &["--user", "call",
+        let out = self.run_readonly_ok("busctl", &["--user", "call",
             "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
             "org.freedesktop.portal.Settings", "ReadOne", "ss",
             "org.freedesktop.appearance", "color-scheme"])?;
@@ -858,10 +1288,7 @@ impl Controls {
                 ControlError::Unavailable("no keyboard backlight".into())
             });
         }
-        if !self.live {
-            return Err(ControlError::Unavailable("no keyboard backlight".into()));
-        }
-        let out = self.run_ok("brightnessctl", &["--list", "-m"])?;
+        let out = self.run_readonly_ok("brightnessctl", &["--list", "-m"])?;
         let found = parse_keyboard_device(&out.stdout);
         // Only cache after a successful listing so a transient error
         // does not permanently disable keyboard backlight control.
@@ -870,7 +1297,7 @@ impl Controls {
     }
     pub fn keyboard_backlight(&mut self) -> Result<f32> {
         let dev = self.keyboard_device()?;
-        let out = self.run_ok("brightnessctl", &["-d", &dev, "-m", "info"])?;
+        let out = self.run_readonly_ok("brightnessctl", &["-d", &dev, "-m", "info"])?;
         parse_brightnessctl_percent(&out.stdout)
     }
     pub fn set_keyboard_backlight(&mut self, v: f32) -> Result<Outcome> {
@@ -901,19 +1328,16 @@ impl Controls {
     }
 
     // ----------------------------------------------------------- LocalSend
-    /// Distinguishes confirmed available/absent from unknown (dry-run or
-    /// failed flatpak listing).
+    /// Distinguishes confirmed available/absent from unknown (failed
+    /// flatpak listing). Read-only so it populates snapshot in dry-run too.
     pub fn localsend_status(&mut self) -> Result<bool> {
         if self.runner.which("localsend") || self.runner.which("localsend_app") {
             return Ok(true);
         }
-        if !self.live {
-            return Err(ControlError::Unavailable("dry-run".into()));
-        }
         if !self.runner.which("flatpak") {
             return Ok(false);
         }
-        let out = self.run_ok("flatpak", &["list", "--app", "--columns=application"])?;
+        let out = self.run_readonly_ok("flatpak", &["list", "--app", "--columns=application"])?;
         Ok(out.stdout.lines().any(|l| l.trim() == "org.localsend.localsend_app"))
     }
     pub fn localsend_available(&mut self) -> bool {
@@ -941,35 +1365,77 @@ impl Controls {
         Err(ControlError::Unavailable("LocalSend not installed".into()))
     }
 
-    /// Panel-show refresh. Each probe fails independently to `None`.
+    /// Panel-show refresh bounded by `SNAPSHOT_BUDGET`. Each probe fails
+    /// independently to `None`; if the shared budget expires, remaining
+    /// controls keep their cached snapshot value (or `None`/unknown if never
+    /// probed) instead of stacking sequential timeouts.
     pub fn snapshot(&mut self) -> Snapshot {
+        self.snapshot_with_budget(SNAPSHOT_BUDGET)
+    }
+
+    fn snapshot_with_budget(&mut self, budget: Duration) -> Snapshot {
+        let deadline = Instant::now() + budget;
+        let cached = self.last_snapshot.clone().unwrap_or_default();
+        self.snapshot_deadline = Some(deadline);
         // Re-probe confirmed keyboard absence on snapshot so newly exposed
         // `*kbd*` LEDs are discovered without restarting the daemon.
         if matches!(self.keyboard_device, Some(None)) {
             self.keyboard_device = None;
         }
-        let (volume, muted) = match self.volume() {
-            Ok((v, m)) => (Some(v), Some(m)),
-            Err(_) => (None, None),
+        let has_time = || Instant::now() < deadline;
+
+        let (volume, muted) = if has_time() {
+            match self.volume() {
+                Ok((v, m)) => (Some(v), Some(m)),
+                Err(_) => (None, None),
+            }
+        } else {
+            (cached.volume, cached.muted)
         };
-        let keyboard = self.keyboard_backlight().ok();
-        let keyboard_absent = keyboard.is_none() && self.keyboard_confirmed_absent();
-        let (localsend_available, localsend_known) = match self.localsend_status() {
-            Ok(avail) => (avail, true),
-            Err(_) => (false, false),
+        let wifi = if has_time() { self.wifi().ok() } else { cached.wifi };
+        let network_state = if has_time() {
+            self.network_state(wifi)
+        } else {
+            cached.network_state
         };
-        Snapshot {
-            brightness: self.brightness().ok(),
+        let (keyboard, keyboard_absent) = if has_time() {
+            let k = self.keyboard_backlight().ok();
+            let absent = k.is_none() && self.keyboard_confirmed_absent();
+            (k, absent)
+        } else {
+            (cached.keyboard, cached.keyboard_absent)
+        };
+        let (localsend_available, localsend_known) = if has_time() {
+            match self.localsend_status() {
+                Ok(avail) => (avail, true),
+                Err(_) => (false, false),
+            }
+        } else {
+            (cached.localsend_available, cached.localsend_known)
+        };
+        let bluetooth = if has_time() { self.bluetooth().ok() } else { cached.bluetooth };
+        let dark = if has_time() { self.dark().ok() } else { cached.dark };
+        let brightness = if has_time() {
+            self.brightness_with_deadline(Some(deadline)).ok()
+        } else {
+            cached.brightness
+        };
+        self.snapshot_deadline = None;
+        let snap = Snapshot {
+            brightness,
             volume,
             muted,
-            wifi: self.wifi().ok(),
-            bluetooth: self.bluetooth().ok(),
-            dark: self.dark().ok(),
+            wifi,
+            network_state,
+            bluetooth,
+            dark,
             keyboard,
             keyboard_absent,
             localsend_available,
             localsend_known,
-        }
+        };
+        self.last_snapshot = Some(snap.clone());
+        snap
     }
 }
 
@@ -996,6 +1462,104 @@ pub fn parse_backlight_device(text: &str) -> Option<String> {
         (fields.len() >= 2 && fields[1] == "backlight")
             .then(|| fields[0].to_string())
     })
+}
+
+/// Valid display numbers from `ddcutil detect` (standard or `--brief`).
+/// Skips `Invalid display` sections and non-numeric headers.
+pub fn parse_ddcutil_displays(text: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Display ") {
+            if let Some(tok) = rest.split_whitespace().next() {
+                if let Ok(n) = tok.parse::<u32>() {
+                    if n > 0 && !out.contains(&n) {
+                        out.push(n);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse `ddcutil getvcp 10` (both verbose and `--brief`) into `(current, max)`.
+pub fn parse_ddcutil_vcp_brightness(text: &str) -> Result<(u32, u32)> {
+    for line in text.lines() {
+        let t = line.trim();
+        // Brief format: `VCP 10 C 45 100`
+        let parts: Vec<&str> = t.split_whitespace().collect();
+        if parts.len() >= 5
+            && parts[0] == "VCP"
+            && parts[1].eq_ignore_ascii_case("10")
+            && parts[2] == "C"
+        {
+            if let (Ok(cur), Ok(max)) = (parts[3].parse::<u32>(), parts[4].parse::<u32>()) {
+                if max > 0 {
+                    return Ok((cur.min(max), max));
+                }
+                return Err(ControlError::Parse(format!("ddcutil max=0: {text:?}")));
+            }
+        }
+        // Verbose format: `VCP code 0x10 (...): current value =   45, max value =  100`
+        if let (Some(ci), Some(mi)) = (t.find("current value ="), t.find("max value =")) {
+            let cur_s = t[ci + "current value =".len()..]
+                .split(',')
+                .next()
+                .map(str::trim)
+                .unwrap_or("");
+            let max_s = t[mi + "max value =".len()..]
+                .split(',')
+                .next()
+                .map(str::trim)
+                .unwrap_or("");
+            if let (Ok(cur), Ok(max)) = (cur_s.parse::<u32>(), max_s.parse::<u32>()) {
+                if max > 0 {
+                    return Ok((cur.min(max), max));
+                }
+                return Err(ControlError::Parse(format!("ddcutil max=0: {text:?}")));
+            }
+        }
+    }
+    Err(ControlError::Parse(format!("ddcutil getvcp 10: {text:?}")))
+}
+
+/// Summary of `nmcli -t -f TYPE,STATE device status`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NmcliDevices {
+    pub wifi_present: bool,
+    pub wifi_connected: bool,
+    pub wifi_unavailable: bool,
+    pub ethernet_connected: bool,
+}
+
+/// Parse `nmcli -t -f TYPE,STATE device status` (C locale).
+/// Returns `None` when no valid `type:state` lines are present.
+pub fn parse_nmcli_device_status(text: &str) -> Option<NmcliDevices> {
+    let mut info = NmcliDevices::default();
+    let mut any = false;
+    for line in text.lines() {
+        let Some((ty, state)) = line.trim().split_once(':') else { continue };
+        let state = state.trim();
+        any = true;
+        match ty.trim() {
+            "wifi" => {
+                info.wifi_present = true;
+                if state == "connected" {
+                    info.wifi_connected = true;
+                } else if state == "unavailable" {
+                    info.wifi_unavailable = true;
+                }
+            }
+            "ethernet" => {
+                if state == "connected" {
+                    info.ethernet_connected = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    any.then_some(info)
 }
 
 /// Parse `rfkill list wlan` (C locale): `Ok(true)` if at least one wlan
@@ -1660,5 +2224,277 @@ mod tests {
         let mut c = live(mock);
         assert!(matches!(c.keyboard_backlight(), Err(ControlError::Failed(_))));
         assert!(c.keyboard_device.is_none());
+    }
+
+    #[test]
+    fn ddcutil_parsers_verbose_brief_and_invalid() {
+        let detect = "\
+Display 1\n\
+   I2C bus:  /dev/i2c-4\n\
+   DRM connector:           card1-DP-4\n\
+   EDID synopsis:\n\
+      Mfg id:               AOC\n\
+\n\
+Invalid display\n\
+   I2C bus:  /dev/i2c-9\n\
+\n\
+Display 2\n\
+   I2C bus:  /dev/i2c-5\n\
+   DRM connector:           card1-DP-5\n\
+   Monitor:                 GSM:LG:1234\n";
+        assert_eq!(parse_ddcutil_displays(detect), vec![1, 2]);
+        assert!(parse_ddcutil_displays("Invalid display\n   I2C bus: /dev/i2c-1\n").is_empty());
+
+        // Verbose output matching matcha facts (AOC 45/100, LG 100/100).
+        assert_eq!(
+            parse_ddcutil_vcp_brightness(
+                "VCP code 0x10 (Brightness                    ): current value =    45, max value =   100\n"
+            ).unwrap(),
+            (45, 100)
+        );
+        assert_eq!(
+            parse_ddcutil_vcp_brightness(
+                "VCP code 0x10 (Brightness                    ): current value =   100, max value =   100\n"
+            ).unwrap(),
+            (100, 100)
+        );
+        // Brief format + non-100 max.
+        assert_eq!(parse_ddcutil_vcp_brightness("VCP 10 C 64 200\n").unwrap(), (64, 200));
+        assert!(parse_ddcutil_vcp_brightness("VCP 10 C 0 0\n").is_err());
+        assert!(parse_ddcutil_vcp_brightness("Unsupported feature code\n").is_err());
+    }
+
+    #[test]
+    fn ddcutil_fallback_reads_each_max_caches_detect_and_reports_partial_failure() {
+        let detect_out = "Display 1\n   DRM connector: card1-DP-4\nDisplay 2\n   DRM connector: card1-DP-5\n";
+        let mock = MockRunner::new()
+            .available("ddcutil")
+            .available("brightnessctl")
+            .on_fail("brightnessctl -c backlight -m info", "No devices")
+            .on_fail("brightnessctl -c backlight --list -m", "No devices")
+            .on("ddcutil detect", detect_out)
+            .on("ddcutil --display 1 getvcp 10",
+                "VCP code 0x10 (Brightness): current value =    45, max value =   100\n")
+            .on("ddcutil --display 2 getvcp 10",
+                "VCP code 0x10 (Brightness): current value =   128, max value =   255\n");
+        let mut c = live(mock.clone());
+        assert!((c.brightness().unwrap() - 0.45).abs() < 1e-6);
+        // Second read reuses cached display detection (no second `ddcutil detect`).
+        assert!((c.brightness().unwrap() - 0.45).abs() < 1e-6);
+        assert_eq!(mock.calls().iter().filter(|x| x.as_str() == "ddcutil detect").count(), 1);
+
+        // Write reads display 2's max (255) before writing and scales each display independently.
+        let out = c.set_brightness(0.0).unwrap();
+        assert!(out.executed);
+        assert_eq!(out.plan, [
+            "ddcutil --display 1 setvcp 10 5",   // 5% of 100
+            "ddcutil --display 2 setvcp 10 13",  // round(0.05 * 255) = 13
+        ]);
+        let out = c.set_brightness(0.75).unwrap();
+        assert_eq!(out.plan, [
+            "ddcutil --display 1 setvcp 10 75",  // 75% of 100
+            "ddcutil --display 2 setvcp 10 191", // round(0.75 * 255) = 191
+        ]);
+        assert_eq!(
+            mock.calls().iter().filter(|x| x.as_str() == "ddcutil --display 2 getvcp 10").count(),
+            1,
+            "display 2 max must be fetched once and cached"
+        );
+
+        // Partial failure on display 2 returns Err naming display 2 and invalidates cache.
+        let mock = MockRunner::new()
+            .available("ddcutil")
+            .available("brightnessctl")
+            .on_fail("brightnessctl -c backlight --list -m", "No devices")
+            .on("ddcutil detect", detect_out)
+            .on("ddcutil --display 1 getvcp 10", "VCP 10 C 45 100\n")
+            .on("ddcutil --display 2 getvcp 10", "VCP 10 C 128 255\n")
+            .on_fail("ddcutil --display 2 setvcp 10 128", "I2C NAK");
+        let mut c = live(mock);
+        let err = c.set_brightness(0.5).unwrap_err();
+        assert!(err.to_string().contains("display 2"), "{err}");
+        assert!(err.to_string().contains("partial"), "{err}");
+        assert!(matches!(c.ddc_displays, DdcCache::Unknown), "cache must invalidate on failure");
+
+        // Transient brightnessctl probe failure must NOT redirect writes to DDC monitors.
+        let mock = MockRunner::new()
+            .available("ddcutil")
+            .available("brightnessctl")
+            .on_fail("brightnessctl -c backlight --list -m", "permission denied")
+            .on("ddcutil detect", detect_out);
+        let mut c = live(mock.clone());
+        let err = c.set_brightness(0.5).unwrap_err();
+        assert!(err.to_string().contains("permission denied"), "{err}");
+        assert!(mock.calls().iter().all(|x| !x.starts_with("ddcutil")),
+                "must not fall back to DDC on probe error: {:?}", mock.calls());
+
+        // Missing ddcutil + no backlight -> honest Unavailable.
+        let mock = MockRunner::new()
+            .on_fail("brightnessctl -c backlight -m info", "No devices")
+            .on_fail("brightnessctl -c backlight --list -m", "No devices");
+        let mut c = live(mock);
+        assert!(matches!(c.brightness(), Err(ControlError::Unavailable(_))));
+        assert!(matches!(c.set_brightness(0.5), Err(ControlError::Unavailable(_))));
+    }
+
+    #[test]
+    fn readonly_allowlist_rejects_mutating_and_invalid_commands() {
+        let mut sys = SystemRunner;
+        let rejected: &[(&str, &[&str])] = &[
+            ("brightnessctl", &["-c", "backlight", "set", "50%"]),
+            ("brightnessctl", &["-d", "tpacpi::kbd_backlight", "set", "50%"]),
+            ("brightnessctl", &["-d", "--bad", "-m", "info"]),
+            ("brightnessctl", &["-d", "../etc/passwd", "-m", "info"]),
+            ("ddcutil", &["--display", "1", "setvcp", "10", "50"]),
+            ("ddcutil", &["--display", "0", "getvcp", "10"]),
+            ("ddcutil", &["--display", "1;id", "getvcp", "10"]),
+            ("ddcutil", &["--display", "1", "getvcp", "12"]),
+            ("pactl", &["set-sink-volume", "@DEFAULT_SINK@", "50%"]),
+            ("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "1"]),
+            ("nmcli", &["radio", "wifi", "off"]),
+            ("nmcli", &["device", "disconnect", "wlan0"]),
+            ("rfkill", &["block", "wlan"]),
+            ("rfkill", &["unblock", "all"]),
+            ("bluetoothctl", &["power", "off"]),
+            ("gsettings", &["set", "org.gnome.desktop.interface", "color-scheme", "prefer-dark"]),
+            ("flatpak", &["run", "org.localsend.localsend_app"]),
+            ("sh", &["-c", "echo hi"]),
+        ];
+        for (prog, args) in rejected {
+            assert!(!is_allowed_readonly(prog, args), "must disallow {prog} {args:?}");
+            let err = sys.run_readonly(prog, args).unwrap_err();
+            assert!(err.to_string().contains("readonly allowlist rejected"), "{err}");
+        }
+        // Allowed probe patterns pass validation.
+        for (prog, args) in [
+            ("brightnessctl", &["-c", "backlight", "-m", "info"][..]),
+            ("brightnessctl", &["-c", "backlight", "--list", "-m"][..]),
+            ("brightnessctl", &["--list", "-m"][..]),
+            ("brightnessctl", &["-d", "tpacpi::kbd_backlight", "-m", "info"][..]),
+            ("ddcutil", &["detect"][..]),
+            ("ddcutil", &["--display", "1", "getvcp", "10"][..]),
+            ("pactl", &["get-sink-mute", "@DEFAULT_SINK@"][..]),
+            ("pactl", &["get-sink-volume", "@DEFAULT_SINK@"][..]),
+            ("nmcli", &["radio", "wifi"][..]),
+            ("nmcli", &["-t", "-f", "TYPE,STATE", "device", "status"][..]),
+            ("rfkill", &["list", "wlan"][..]),
+            ("bluetoothctl", &["show"][..]),
+            ("gsettings", &["get", "org.gnome.desktop.interface", "color-scheme"][..]),
+            ("flatpak", &["list", "--app", "--columns=application"][..]),
+        ] {
+            assert!(is_allowed_readonly(prog, args), "must allow {prog} {args:?}");
+        }
+    }
+
+    #[test]
+    fn snapshot_budget_returns_cached_without_stacking_timeouts() {
+        let mock = MockRunner::new()
+            .on("pactl get-sink-volume @DEFAULT_SINK@",
+                "Volume: front-left: 1 / 40% / -1 dB\n")
+            .on("pactl get-sink-mute @DEFAULT_SINK@", "Mute: no\n")
+            .on("nmcli radio wifi", "enabled\n")
+            .on("nmcli -t -f TYPE,STATE device status", "wifi:connected\n")
+            .on("brightnessctl -c backlight -m info", "intel_backlight,backlight,720,72%,1000\n");
+        let mut c = live(mock.clone());
+        let first = c.snapshot();
+        assert_eq!(first.volume, Some(0.40));
+        assert_eq!(first.brightness, Some(0.72));
+
+        let calls_before = mock.calls().len();
+        // Zero budget must skip further subprocess probes and reuse cached snapshot.
+        let cached = c.snapshot_with_budget(Duration::from_millis(0));
+        assert_eq!(cached.volume, Some(0.40));
+        assert_eq!(cached.brightness, Some(0.72));
+        assert_eq!(mock.calls().len(), calls_before, "zero budget must invoke no commands");
+    }
+
+    #[test]
+    fn nmcli_device_status_and_ethernet_wifi_state() {
+        let matcha = "ethernet:connected\nwifi:unavailable\nloopback:connected (externally)\n";
+        let dev = parse_nmcli_device_status(matcha).unwrap();
+        assert!(dev.ethernet_connected && dev.wifi_present && dev.wifi_unavailable && !dev.wifi_connected);
+        assert_eq!(parse_nmcli_device_status(""), None);
+
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "disabled\n")
+            .on("nmcli -t -f TYPE,STATE device status", matcha);
+        let mut c = live(mock);
+        let s = c.snapshot();
+        assert_eq!(s.wifi, Some(false));
+        assert_eq!(s.network_state, NetworkState::Ethernet);
+
+        // Connected Wi-Fi wins.
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "enabled\n")
+            .on("nmcli -t -f TYPE,STATE device status", "wifi:connected\nethernet:unavailable\n");
+        let mut c = live(mock);
+        let s = c.snapshot();
+        assert_eq!(s.wifi, Some(true));
+        assert_eq!(s.network_state, NetworkState::WifiConnected);
+
+        // Enabled but disconnected Wi-Fi without ethernet -> WifiDisconnected.
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "enabled\n")
+            .on("nmcli -t -f TYPE,STATE device status", "wifi:disconnected\nethernet:unavailable\n");
+        let mut c = live(mock);
+        let s = c.snapshot();
+        assert_eq!(s.wifi, Some(true));
+        assert_eq!(s.network_state, NetworkState::WifiDisconnected);
+
+        // Radio enabled but no Wi-Fi adapter / unavailable -> Unavailable (not Not connected).
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "enabled\n")
+            .on("nmcli -t -f TYPE,STATE device status", "ethernet:unavailable\n");
+        let mut c = live(mock);
+        assert_eq!(c.snapshot().network_state, NetworkState::Unavailable);
+
+        // Failed device status query while radio enabled -> Unknown (not WifiDisconnected).
+        let mock = MockRunner::new()
+            .on("nmcli radio wifi", "enabled\n")
+            .on_fail("nmcli -t -f TYPE,STATE device status", "nm unavailable");
+        let mut c = live(mock);
+        assert_eq!(c.snapshot().network_state, NetworkState::Unknown);
+    }
+
+    #[test]
+    fn dry_run_snapshot_reads_real_state_while_writes_stay_gated() {
+        let mock = MockRunner::new()
+            .available("ddcutil")
+            .available("localsend")
+            .on_fail("brightnessctl -c backlight -m info", "No devices")
+            .on("ddcutil detect", "Display 1\n   DRM connector: card1-DP-4\n")
+            .on("ddcutil --display 1 getvcp 10", "VCP 10 C 45 100\n")
+            .on("pactl get-sink-volume @DEFAULT_SINK@",
+                "Volume: front-left: 65536 / 100% / 0.00 dB\n")
+            .on("pactl get-sink-mute @DEFAULT_SINK@", "Mute: no\n")
+            .on("nmcli radio wifi", "disabled\n")
+            .on("nmcli -t -f TYPE,STATE device status",
+                "ethernet:connected\nwifi:unavailable\n")
+            .on("bluetoothctl show", "Controller AA\n\tPowered: yes\n")
+            .on("gsettings get org.gnome.desktop.interface color-scheme",
+                "'prefer-dark'\n")
+            .on("brightnessctl --list -m", "");
+        let mut c = Controls::with_runner(Box::new(mock.clone()), false);
+        let s = c.snapshot();
+        assert_eq!(s.brightness, Some(0.45));
+        assert_eq!(s.volume, Some(1.0));
+        assert_eq!(s.muted, Some(false));
+        assert_eq!(s.wifi, Some(false));
+        assert_eq!(s.network_state, NetworkState::Ethernet);
+        assert_eq!(s.bluetooth, Some(true));
+        assert_eq!(s.dark, Some(true));
+        assert_eq!(s.keyboard, None);
+        assert!(s.keyboard_absent);
+        assert!(s.localsend_available && s.localsend_known);
+
+        // Writes remain dry-run and record zero additional calls.
+        let calls_before = mock.calls().len();
+        assert!(!c.set_brightness(0.8).unwrap().executed);
+        assert!(!c.set_volume(0.2).unwrap().executed);
+        assert!(!c.set_wifi(true).unwrap().executed);
+        assert!(!c.set_bluetooth(false).unwrap().executed);
+        assert!(!c.launch_localsend().unwrap().executed);
+        assert_eq!(mock.calls().len(), calls_before);
+        assert!(mock.spawned().is_empty());
     }
 }
